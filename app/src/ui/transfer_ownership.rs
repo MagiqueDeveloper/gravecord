@@ -32,6 +32,20 @@ pub(super) const PINCODE_KEY: &str = "guild-transfer-pincode";
 pub(super) const PINCODE_RESEND_KEY: &str = "guild-transfer-pincode-resend";
 /// `NEW_OWNER_INELIGIBLE_FOR_SERVER_SUBSCRIPTION` (module 922269 / 652215).
 pub const ERR_INELIGIBLE_MONETIZATION: u64 = 50164;
+
+fn classify_transfer_ownership_response(envelope: &Value) -> Result<(), (Option<u64>, String)> {
+    let (ok, inner) = super::unwrap_rest_response(envelope);
+    if ok {
+        return Ok(());
+    }
+    let err_code = inner["code"].as_u64();
+    let msg = inner["message"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .unwrap_or("Failed to transfer ownership.")
+        .to_owned();
+    Err((err_code, msg))
+}
 const MONETIZATION_ARTICLE: &str =
     "https://creator-support.discord.com/hc/en-us/articles/12653663868823";
 const COMMUNITY_TICKET_URL: &str =
@@ -166,11 +180,16 @@ impl Root {
         body: &Value,
         cx: &mut Context<Self>,
     ) {
+        let (ok, inner) = super::unwrap_rest_response(body);
         if key == PINCODE_RESEND_KEY {
-            if body.get("code").is_none() {
+            if ok {
                 // `84yeoz`: "Verification code sent."
                 self.put_app_toast(dc_intl::t("84yeoz").to_owned(), true, cx);
-            } else if let Some(msg) = body["message"].as_str() {
+            } else {
+                let msg = inner["message"]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("Failed to resend verification code.");
                 self.put_app_toast(msg.to_owned(), false, cx);
             }
             return;
@@ -178,7 +197,16 @@ impl Root {
         if key == PINCODE_KEY {
             if let Some(m) = self.transfer_ownership_modal.as_mut() {
                 m.busy = false;
-                m.step = TransferStep::Pincode;
+                if ok {
+                    m.step = TransferStep::Pincode;
+                    m.error = None;
+                } else {
+                    let msg = inner["message"]
+                        .as_str()
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or("Failed to send verification code.");
+                    m.error = Some(msg.to_owned());
+                }
                 cx.notify();
             }
             return;
@@ -187,21 +215,19 @@ impl Root {
             return;
         };
         m.busy = false;
-        let err_code = body["code"].as_u64();
-        if err_code == Some(ERR_INELIGIBLE_MONETIZATION) {
-            m.step = TransferStep::IneligibleAlert;
-            m.error = None;
-        } else if err_code.is_some() || body.is_null() {
-            m.error = Some(
-                body["message"]
-                    .as_str()
-                    .unwrap_or("Failed to transfer ownership.")
-                    .to_owned(),
-            );
-        } else {
-            // Success (`jH()` closes guild settings & modal).
-            self.transfer_ownership_modal = None;
-            self.server_settings = None;
+        match classify_transfer_ownership_response(body) {
+            Ok(()) => {
+                // Success (`jH()` closes guild settings & modal).
+                self.transfer_ownership_modal = None;
+                self.server_settings = None;
+            }
+            Err((Some(ERR_INELIGIBLE_MONETIZATION), _)) => {
+                m.step = TransferStep::IneligibleAlert;
+                m.error = None;
+            }
+            Err((_, msg)) => {
+                m.error = Some(msg);
+            }
         }
         cx.notify();
     }
@@ -914,5 +940,41 @@ mod tests {
         };
         assert_eq!(method, reqwest::Method::PUT);
         assert_eq!(route, "/guilds/42/pincode");
+    }
+
+    #[test]
+    fn classify_transfer_ownership_response_unwraps_rest_envelopes() {
+        assert_eq!(
+            classify_transfer_ownership_response(&json!({
+                "ok": true,
+                "status": 200,
+                "body": {"id": "42"}
+            })),
+            Ok(())
+        );
+        assert_eq!(
+            classify_transfer_ownership_response(&json!({
+                "ok": false,
+                "status": 400,
+                "body": {"code": ERR_INELIGIBLE_MONETIZATION, "message": "Ineligible"}
+            })),
+            Err((Some(ERR_INELIGIBLE_MONETIZATION), "Ineligible".to_owned()))
+        );
+        assert_eq!(
+            classify_transfer_ownership_response(&json!({
+                "ok": false,
+                "status": 403,
+                "body": {"code": 50013, "message": "Missing Permissions"}
+            })),
+            Err((Some(50013), "Missing Permissions".to_owned()))
+        );
+        assert_eq!(
+            classify_transfer_ownership_response(&json!({
+                "ok": false,
+                "status": 0,
+                "body": null
+            })),
+            Err((None, "Failed to transfer ownership.".to_owned()))
+        );
     }
 }

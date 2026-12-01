@@ -71,9 +71,13 @@ impl Root {
             return;
         };
         modal.busy = false;
-        let failed = body["error"].is_string() || body["status"].as_u64().is_some_and(|s| s >= 400);
-        if failed {
-            modal.error = Some(dc_intl::t("5mlOCW").to_owned());
+        let (ok, inner) = super::unwrap_rest_response(body);
+        if !ok {
+            let msg = inner["message"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| dc_intl::t("5mlOCW"));
+            modal.error = Some(msg.to_owned());
         } else {
             modal.error = None;
             modal.step = BoostUncancelStep::Saved;

@@ -1033,6 +1033,9 @@ impl Guild {
             self.name = name;
         }
         self.icon = text(&value["icon"]);
+        if value.get("banner").is_some() {
+            self.banner = text(&value["banner"]);
+        }
         if value.get("splash").is_some() {
             self.splash = text(&value["splash"]);
         }
@@ -5314,6 +5317,35 @@ mod tests {
         assert_eq!(guild.features, ["MEMBER_VERIFICATION_GATE_ENABLED"]);
         assert_eq!(guild.premium_tier, 2);
         assert_eq!(guild.channels.len(), 1);
+    }
+
+    #[test]
+    fn guild_update_sets_preserves_and_clears_banner() {
+        let mut stores = super::Stores::default();
+        stores.dispatch(
+            "GUILD_CREATE",
+            &serde_json::json!({"id": "5", "name": "old", "banner": "b1", "channels": []}),
+        );
+        assert_eq!(stores.guild(5).unwrap().banner.as_deref(), Some("b1"));
+
+        // Omitting `banner` on GUILD_UPDATE keeps the existing banner hash intact.
+        stores.dispatch(
+            "GUILD_UPDATE",
+            &serde_json::json!({"id": "5", "name": "renamed"}),
+        );
+        assert_eq!(stores.guild(5).unwrap().banner.as_deref(), Some("b1"));
+
+        stores.dispatch(
+            "GUILD_UPDATE",
+            &serde_json::json!({"id": "5", "name": "renamed", "banner": "b2"}),
+        );
+        assert_eq!(stores.guild(5).unwrap().banner.as_deref(), Some("b2"));
+
+        stores.dispatch(
+            "GUILD_UPDATE",
+            &serde_json::json!({"id": "5", "name": "renamed", "banner": null}),
+        );
+        assert_eq!(stores.guild(5).unwrap().banner, None);
     }
 
     use super::*;

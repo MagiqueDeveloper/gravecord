@@ -9,6 +9,7 @@
 use super::modal::{self, Tone};
 use super::{Root, color, icon};
 use crate::net::Request;
+use base64::Engine as _;
 use gpui::{
     AnyElement, Context, FontWeight, IntoElement, SharedString, deferred, div, prelude::*, px, rgba,
 };
@@ -417,6 +418,74 @@ impl SpendingCapModal {
     }
 }
 
+fn push_proto_varint(buf: &mut Vec<u8>, mut v: u64) {
+    loop {
+        let byte = (v & 0x7f) as u8;
+        v >>= 7;
+        if v == 0 {
+            buf.push(byte);
+            break;
+        } else {
+            buf.push(byte | 0x80);
+        }
+    }
+}
+
+fn spending_cap_currency_code(symbol: &str) -> &'static str {
+    match symbol.trim() {
+        "€" => "eur",
+        "£" => "gbp",
+        "¥" => "jpy",
+        "₺" => "try",
+        _ => "usd",
+    }
+}
+
+/// Encodes `PreloadedUserSettings` with `safety_settings.spending_limit_settings`
+/// (`discord_protos.discord_users.v1`, field 21 -> field 3 -> field 1) as standard base64.
+pub(crate) fn encode_spending_cap_settings_proto(cap: Option<(u64, &str)>) -> String {
+    let mut spending_limit_settings = Vec::new();
+    if let Some((amount_minor, currency)) = cap {
+        let mut limit = Vec::new();
+        if amount_minor != 0 {
+            limit.push(0x08);
+            push_proto_varint(&mut limit, amount_minor);
+        }
+        if !currency.is_empty() {
+            limit.push(0x12);
+            push_proto_varint(&mut limit, currency.len() as u64);
+            limit.extend_from_slice(currency.as_bytes());
+        }
+        spending_limit_settings.push(0x0A);
+        push_proto_varint(&mut spending_limit_settings, limit.len() as u64);
+        spending_limit_settings.extend_from_slice(&limit);
+    }
+
+    let mut safety_settings = Vec::with_capacity(2 + spending_limit_settings.len());
+    safety_settings.push(0x1A);
+    push_proto_varint(&mut safety_settings, spending_limit_settings.len() as u64);
+    safety_settings.extend_from_slice(&spending_limit_settings);
+
+    let mut preloaded = Vec::with_capacity(3 + safety_settings.len());
+    preloaded.extend_from_slice(&[0xAA, 0x01]);
+    push_proto_varint(&mut preloaded, safety_settings.len() as u64);
+    preloaded.extend_from_slice(&safety_settings);
+
+    base64::engine::general_purpose::STANDARD.encode(&preloaded)
+}
+
+/// Unwraps a `Request::Rest` wrapper (`{"ok", "status", "body"}`) or raw API JSON into `(ok, code, message)`.
+pub(crate) fn unwrap_fc_rest_response(body: &serde_json::Value) -> (bool, Option<u64>, Option<&str>) {
+    if let Some(ok_val) = body.get("ok").and_then(serde_json::Value::as_bool) {
+        let inner = &body["body"];
+        (ok_val, inner["code"].as_u64(), inner["message"].as_str())
+    } else {
+        let code = body["code"].as_u64();
+        let msg = body["message"].as_str();
+        (code.is_none(), code, msg)
+    }
+}
+
 /// Module 270915 (`Rsh.FAMILY_CENTER_TEEN_SETTINGS`): `PATCH /family-center/{teenId}/settings-proto`.
 pub(crate) fn family_center_spending_cap_request(
     teen_id: &str,
@@ -674,11 +743,16 @@ impl Root {
 
     fn active_family_link_code(&self) -> Option<String> {
         self.family_center.link_code.clone().or_else(|| {
-            self.fetched
-                .get(LINK_CODE_KEY)
-                .and_then(|v| v["link_code"].as_str())
-                .filter(|s| !s.is_empty())
-                .map(str::to_owned)
+            self.fetched.get(LINK_CODE_KEY).and_then(|v| {
+                if v.get("ok").and_then(serde_json::Value::as_bool) == Some(false) {
+                    return None;
+                }
+                v["body"]["link_code"]
+                    .as_str()
+                    .or_else(|| v["link_code"].as_str())
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+            })
         })
     }
 
@@ -1012,20 +1086,23 @@ impl Root {
         a || b || c || d || e || f
     }
 
-    /// Handles REST responses for `POST /users/@me/linked-users` (module 41527) and
-    /// `PATCH /users/@me/linked-users` (modules 58144 & 179950), mapping API error codes.
+    /// Handles REST responses for `POST /users/@me/linked-users` (module 41527),
+    /// `PATCH /users/@me/linked-users` (modules 58144 & 179950), spending cap, and downtime schedules.
     pub(super) fn handle_family_center_fetched(
         &mut self,
         key: &str,
         body: &serde_json::Value,
         cx: &mut Context<Self>,
     ) -> bool {
+        let (ok, api_code, api_msg) = unwrap_fc_rest_response(body);
         if key.starts_with("family-center:send-link:") {
             if let Some(m) = self.family_center.request_connection.as_mut() {
                 m.submitting = false;
-                if let Some(code) = body["code"].as_u64() {
+                if !ok {
                     m.phase = RequestConnectionPhase::Error(
-                        RequestConnectionFailure::from_api_code(code),
+                        api_code
+                            .map(RequestConnectionFailure::from_api_code)
+                            .unwrap_or(RequestConnectionFailure::GenericError),
                     );
                 } else {
                     m.phase = RequestConnectionPhase::Sent;
@@ -1037,7 +1114,7 @@ impl Root {
         if key.starts_with("family-center:accept-link:") {
             if let Some(m) = self.family_center.accept_link.as_mut() {
                 m.submitting = false;
-                if body["code"].as_u64().is_some() {
+                if !ok {
                     m.has_error = true;
                 } else {
                     self.family_center.accept_link = None;
@@ -1049,7 +1126,7 @@ impl Root {
         if key.starts_with("family-center:disconnect-link:") {
             if let Some(m) = self.family_center.disconnect_link.as_mut() {
                 m.submitting = false;
-                if body["code"].as_u64().is_some() {
+                if !ok {
                     m.has_error = true;
                     // Official 179950 catch handler resets both acknowledgement checkboxes on error.
                     m.ack1 = false;
@@ -1064,7 +1141,7 @@ impl Root {
         if key.starts_with("family-center:spending-cap:") {
             if let Some(m) = self.family_center.spending_cap.as_mut() {
                 m.submitting = false;
-                if body["code"].as_u64().is_some() {
+                if !ok {
                     self.show_app_toast(dc_intl::t("Wu8BK2"), cx);
                 } else {
                     self.family_center.spending_cap = None;
@@ -1072,6 +1149,22 @@ impl Root {
                 }
                 cx.notify();
             }
+            return true;
+        }
+        if key.starts_with("family-center:downtime-create:")
+            || key.starts_with("family-center:downtime-update:")
+            || key.starts_with("family-center:downtime-delete:")
+        {
+            if ok {
+                self.family_center.downtime_schedule = None;
+            } else {
+                if let Some(m) = self.family_center.downtime_schedule.as_mut() {
+                    m.submitting = false;
+                }
+                let toast_msg = api_msg.unwrap_or_else(|| dc_intl::t("Wu8BK2")).to_owned();
+                self.put_app_toast(toast_msg, false, cx);
+            }
+            cx.notify();
             return true;
         }
         false
@@ -1532,8 +1625,6 @@ impl Root {
                                                     &teen_id, &link_code,
                                                 ),
                                             );
-                                            m.submitting = false;
-                                            m.phase = RequestConnectionPhase::Sent;
                                         }
                                         cx.notify();
                                     })),
@@ -1803,11 +1894,12 @@ impl Root {
                                                     }
                                                     m.has_error = false;
                                                     m.submitting = true;
+                                                } else {
+                                                    return;
                                                 }
                                                 let _ = this.requests.send(
                                                     family_center_accept_link_request(&other_id),
                                                 );
-                                                this.family_center.accept_link = None;
                                                 cx.notify();
                                             })),
                                     ),
@@ -2461,19 +2553,33 @@ impl Root {
                                             .text_color(color("--white"))
                                             .child(primary_label)
                                             .on_click(cx.listener(move |this, _, _, cx| {
-                                                if let Some(m) =
+                                                let settings_b64 = if let Some(m) =
                                                     this.family_center.spending_cap.as_mut()
                                                 {
                                                     if !m.can_save() {
                                                         return;
                                                     }
                                                     m.submitting = true;
+                                                    let cap = if m.is_clearing_cap() {
+                                                        None
+                                                    } else {
+                                                        m.parsed_minor().map(|amt| {
+                                                            (
+                                                                amt,
+                                                                spending_cap_currency_code(
+                                                                    &m.currency_symbol,
+                                                                ),
+                                                            )
+                                                        })
+                                                    };
+                                                    encode_spending_cap_settings_proto(cap)
                                                 } else {
                                                     return;
-                                                }
+                                                };
                                                 let _ = this.requests.send(
                                                     family_center_spending_cap_request(
-                                                        &teen_id, "",
+                                                        &teen_id,
+                                                        &settings_b64,
                                                     ),
                                                 );
                                                 cx.notify();
@@ -2771,6 +2877,7 @@ impl Root {
     ) -> Option<AnyElement> {
         let modal = self.family_center.downtime_schedule.as_deref()?;
         let is_edit = modal.editing_rule_id.is_some();
+        let submitting = modal.submitting;
         let enabled = modal.enabled;
         let start = modal.start;
         let end = modal.end;
@@ -2783,7 +2890,7 @@ impl Root {
         );
         let can_submit = !modal.selected_days.is_empty()
             && start.total_minutes() != end.total_minutes()
-            && !modal.submitting;
+            && !submitting;
         let teen_id = modal.teen_id.clone();
         let edit_id = modal.editing_rule_id.clone();
         let days_snapshot = modal.selected_days.clone();
@@ -2802,9 +2909,11 @@ impl Root {
                     .p(px(24.))
                     .on_mouse_down(
                         gpui::MouseButton::Left,
-                        cx.listener(|this, _, _, cx| {
-                            this.family_center.downtime_schedule = None;
-                            cx.notify();
+                        cx.listener(move |this, _, _, cx| {
+                            if !submitting {
+                                this.family_center.downtime_schedule = None;
+                                cx.notify();
+                            }
                         }),
                     )
                     .child(
@@ -2860,8 +2969,10 @@ impl Root {
                                             .id("fc-dt-close")
                                             .size(px(28.))
                                             .rounded(px(6.))
-                                            .cursor_pointer()
-                                            .hover(|s| s.bg(color("--background-mod-subtle")))
+                                            .when(!submitting, |d| {
+                                                d.cursor_pointer()
+                                                    .hover(|s| s.bg(color("--background-mod-subtle")))
+                                            })
                                             .flex()
                                             .items_center()
                                             .justify_center()
@@ -2870,9 +2981,11 @@ impl Root {
                                                 16.,
                                                 "--interactive-icon-default",
                                             ))
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                this.family_center.downtime_schedule = None;
-                                                cx.notify();
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                if !submitting {
+                                                    this.family_center.downtime_schedule = None;
+                                                    cx.notify();
+                                                }
                                             })),
                                     ),
                             )
@@ -3229,7 +3342,8 @@ impl Root {
                                             } else {
                                                 color("--control-secondary-background-default")
                                             })
-                                            .cursor_pointer()
+                                            .when(submitting, |d| d.opacity(0.5))
+                                            .when(!submitting, |d| d.cursor_pointer())
                                             .flex()
                                             .items_center()
                                             .justify_center()
@@ -3249,12 +3363,29 @@ impl Root {
                                                 let tid = teen_id.clone();
                                                 let rid = edit_id.clone();
                                                 move |this, _, _, cx| {
-                                                    if let Some(r) = rid.as_deref() {
-                                                        let _ = this.requests.send(
-                                                            delete_downtime_rule_request(&tid, r),
-                                                        );
+                                                    let Some(r) = rid.as_deref() else {
+                                                        if !submitting {
+                                                            this.family_center.downtime_schedule =
+                                                                None;
+                                                            cx.notify();
+                                                        }
+                                                        return;
+                                                    };
+                                                    if let Some(m) = this
+                                                        .family_center
+                                                        .downtime_schedule
+                                                        .as_deref_mut()
+                                                    {
+                                                        if m.submitting {
+                                                            return;
+                                                        }
+                                                        m.submitting = true;
+                                                    } else {
+                                                        return;
                                                     }
-                                                    this.family_center.downtime_schedule = None;
+                                                    let _ = this.requests.send(
+                                                        delete_downtime_rule_request(&tid, r),
+                                                    );
                                                     cx.notify();
                                                 }
                                             })),
@@ -3283,6 +3414,18 @@ impl Root {
                                                 if !can_submit {
                                                     return;
                                                 }
+                                                if let Some(m) = this
+                                                    .family_center
+                                                    .downtime_schedule
+                                                    .as_deref_mut()
+                                                {
+                                                    if m.submitting {
+                                                        return;
+                                                    }
+                                                    m.submitting = true;
+                                                } else {
+                                                    return;
+                                                }
                                                 let req = if let Some(rid) = edit_id.as_deref() {
                                                     update_downtime_rule_request(
                                                         &teen_id,
@@ -3302,7 +3445,6 @@ impl Root {
                                                     )
                                                 };
                                                 let _ = this.requests.send(req);
-                                                this.family_center.downtime_schedule = None;
                                                 cx.notify();
                                             })),
                                     ),
@@ -3702,5 +3844,50 @@ mod tests {
                 if method == reqwest::Method::DELETE
                     && route == "/family-center/t1/restricted-schedule/rules/r1"
         ));
+    }
+
+    #[test]
+    fn family_center_spending_cap_proto_and_rest_unwrap() {
+        assert_eq!(encode_spending_cap_settings_proto(None), "qgECGgA=");
+
+        let encoded = encode_spending_cap_settings_proto(Some((2550, "usd")));
+        let decoded = base64::engine::general_purpose::STANDARD
+            .decode(&encoded)
+            .unwrap();
+        // field 21 (0xAA 0x01) -> SafetySettings field 3 (0x1A) -> SpendingLimitSettings field 1 (0x0A)
+        // -> SpendingLimit field 1 varint 2550 (0x08 0xF6 0x13), field 2 "usd" (0x12 0x03 'u' 's' 'd').
+        assert_eq!(
+            decoded,
+            vec![
+                0xAA, 0x01, 0x0C, 0x1A, 0x0A, 0x0A, 0x08, 0x08, 0xF6, 0x13, 0x12, 0x03, b'u',
+                b's', b'd',
+            ]
+        );
+
+        let ok_wrapped = serde_json::json!({ "ok": true, "status": 200, "body": { "rules": [] } });
+        assert_eq!(unwrap_fc_rest_response(&ok_wrapped), (true, None, None));
+
+        let err_wrapped = serde_json::json!({
+            "ok": false,
+            "status": 400,
+            "body": { "code": 290_005, "message": "pending" }
+        });
+        assert_eq!(
+            unwrap_fc_rest_response(&err_wrapped),
+            (false, Some(290_005), Some("pending"))
+        );
+
+        let err_no_code = serde_json::json!({
+            "ok": false,
+            "status": 500,
+            "body": { "message": "internal" }
+        });
+        assert_eq!(
+            unwrap_fc_rest_response(&err_no_code),
+            (false, None, Some("internal"))
+        );
+
+        let raw_ok = serde_json::json!({ "linked": true });
+        assert_eq!(unwrap_fc_rest_response(&raw_ok), (true, None, None));
     }
 }

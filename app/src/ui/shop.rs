@@ -624,8 +624,13 @@ impl Root {
         self.shop_toggle_wishlist(sku, cx);
     }
 
-    pub(super) fn shop_open_gift(&mut self, sku: &str, cx: &mut Context<Self>) {
-        self.shop_buy(sku, true, cx);
+    pub(super) fn shop_open_gift(
+        &mut self,
+        sku: &str,
+        recipient_id: Option<dc_state::Id>,
+        cx: &mut Context<Self>,
+    ) {
+        self.shop_buy_for(sku, true, recipient_id, cx);
     }
 
     /// Asks for a read again after an error.

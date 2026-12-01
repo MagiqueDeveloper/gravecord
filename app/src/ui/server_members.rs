@@ -16,15 +16,16 @@ use super::motion::{PopKind, PopSide, Popout as _};
 use super::{Root, avatar_source, color, icon};
 use crate::editor::{Editor, EditorEvent};
 use crate::net::Request;
-use dc_state::{Id, User, permissions};
+use dc_state::{Id, RoleInfo, User, permissions};
 use gpui::{
     AnyElement, App, Context, Entity, FontWeight, IntoElement, SharedString, Subscription,
     deferred, div, img, prelude::*, px, rgba,
 };
 use serde_json::Value;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 pub(super) const MEMBERS_PREFIX: &str = "guild-members-search:";
+pub(super) const BULK_BAN_PREFIX: &str = "guild-bulk-ban:";
 /// `GET /guilds/{id}/invites` for the join-method menu's invite rows.
 const INVITES_PREFIX: &str = "guild-members-search:invites:";
 /// `MANAGE_GUILD`: module 920360 only gives the column headers their filters with it.
@@ -107,9 +108,12 @@ pub(crate) struct MembersState {
     join_typed: u64,
     /// The server's invite codes, newest first.
     invites: Vec<String>,
-    /// Module 749060 pagination state (`pageSize`, `currentPage`, page-size dropdown, loading).
+    /// Module 749060 pagination state (`pageSize`, `currentPage`, page-size dropdown, loading, ES cursor chunks).
     pub(super) page_size: u64,
     pub(super) current_page: u64,
+    chunk_index: usize,
+    cursor_before: Option<Value>,
+    cursor_after: Option<Value>,
     page_size_open: bool,
     loading: bool,
     /// Module 856768 / 587426: selected actionable member IDs for bulk moderation actions.
@@ -314,6 +318,91 @@ struct Prune {
     count: Option<u64>,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct MemberSignals {
+    pub unusual_dm: bool,
+    pub timed_out: bool,
+    pub spammer: bool,
+    pub quarantined: bool,
+}
+
+/// Module 920360 (`e7`): resolves a member's highest non-`@everyone` role `(name, color)` and count of additional roles.
+fn member_role_summary(
+    guild: Id,
+    guild_roles: &HashMap<Id, String>,
+    role_info: &HashMap<Id, RoleInfo>,
+    role_ids: &[Id],
+) -> (Option<(String, u32)>, usize) {
+    let mut best: Option<(i64, Id, String, u32)> = None;
+    let mut matched = 0usize;
+    for &rid in role_ids {
+        if rid == guild {
+            continue;
+        }
+        let Some(name) = guild_roles.get(&rid) else {
+            continue;
+        };
+        matched += 1;
+        let info = role_info.get(&rid).copied().unwrap_or_default();
+        let take = match &best {
+            None => true,
+            Some((best_pos, best_id, _, _)) => {
+                info.position > *best_pos || (info.position == *best_pos && rid < *best_id)
+            }
+        };
+        if take {
+            best = Some((info.position, rid, name.clone(), info.color));
+        }
+    }
+    let highest = best.map(|(_, _, name, color)| (name, color));
+    (highest, matched.saturating_sub(1))
+}
+
+/// Module 920360 (`e9`): safety signals displayed in the Signals column.
+fn member_safety_signals(entry: &Value, now_secs: i64) -> MemberSignals {
+    let parse_ts = |s: Option<&str>| -> Option<i64> {
+        s.and_then(|v| chrono::DateTime::parse_from_rfc3339(v).ok())
+            .map(|dt| dt.timestamp())
+    };
+    let unusual_dm = parse_ts(
+        entry["unusual_dm_activity_until"]
+            .as_str()
+            .or_else(|| entry["member"]["unusual_dm_activity_until"].as_str()),
+    )
+    .is_some_and(|ts| ts >= now_secs - 86_400);
+    let timed_out = parse_ts(entry["member"]["communication_disabled_until"].as_str())
+        .is_some_and(|ts| ts > now_secs);
+    let u_flags = entry["member"]["user"]["public_flags"]
+        .as_u64()
+        .unwrap_or(0)
+        | entry["member"]["user"]["flags"].as_u64().unwrap_or(0);
+    let spammer = (u_flags & (1 << 20)) != 0;
+    let m_flags = entry["member"]["flags"].as_u64().unwrap_or(0);
+    // Module 229527 (`340837.D`): AUTOMOD_QUARANTINED_USERNAME_OR_GUILD_NICKNAME | BIO | SERVER_TAG.
+    let quarantined = (m_flags & ((1 << 7) | (1 << 8) | (1 << 10))) != 0;
+    MemberSignals {
+        unusual_dm,
+        timed_out,
+        spammer,
+        quarantined,
+    }
+}
+
+/// Module 70738 (`vf`): cursor `{guild_joined_at, user_id}` for elastic-search chunk pagination.
+fn es_cursor_for_entry(entry: &Value) -> Option<Value> {
+    let joined_ms = entry["member"]["joined_at"]
+        .as_str()
+        .and_then(|at| chrono::DateTime::parse_from_rfc3339(at).ok())
+        .map(|dt| dt.timestamp_millis())?;
+    let user_id = entry["member"]["user"]["id"]
+        .as_str()
+        .filter(|s| !s.is_empty())?;
+    Some(serde_json::json!({
+        "guild_joined_at": joined_ms,
+        "user_id": user_id,
+    }))
+}
+
 /// Relative times as the table's cells read: "12 hrs ago", "3 years ago", with moment's rounding thresholds.
 pub(super) fn from_now(seconds: i64) -> String {
     let seconds = seconds.max(0) as f64;
@@ -478,6 +567,9 @@ impl Root {
             invites: Vec::new(),
             page_size: PAGE_SIZES[0],
             current_page: 1,
+            chunk_index: 0,
+            cursor_before: None,
+            cursor_after: None,
             page_size_open: false,
             loading: false,
             selected_user_ids: HashSet::new(),
@@ -570,6 +662,9 @@ impl Root {
             state.last_body = body.clone();
             state.loading = true;
             state.current_page = 1;
+            state.chunk_index = 0;
+            state.cursor_before = None;
+            state.cursor_after = None;
         }
         let _ = self.requests.send(Request::Rest {
             key: Some(format!("{MEMBERS_PREFIX}{guild}")),
@@ -747,11 +842,19 @@ impl Root {
             cx.notify();
             return;
         }
+        let members_slice = report["body"]["members"].as_array();
+        let cursor_before = members_slice
+            .and_then(|arr| arr.first())
+            .and_then(es_cursor_for_entry);
+        let cursor_after = members_slice
+            .and_then(|arr| arr.last())
+            .and_then(es_cursor_for_entry);
         if let Some(state) = self.members_state_mut() {
             state.loading = false;
+            state.cursor_before = cursor_before;
+            state.cursor_after = cursor_after;
         }
-        let users: Vec<User> = report["body"]["members"]
-            .as_array()
+        let users: Vec<User> = members_slice
             .into_iter()
             .flatten()
             .filter_map(|entry| User::from_value(&entry["member"]["user"]))
@@ -760,6 +863,91 @@ impl Root {
             let (key, url) = avatar_source(&user);
             self.request_image(key, url);
         }
+        cx.notify();
+    }
+
+    /// Navigates Member Safety pagination across client-side slices and elastic-search chunks > 250.
+    fn goto_members_page(&mut self, guild: Id, next_page: u64, cx: &mut Context<Self>) {
+        let Some(state) = self.members_state_mut() else {
+            return;
+        };
+        let next_page = next_page.max(1);
+        let chunk_size = (state.page_size.saturating_mul(5)).max(PAGE_SIZE);
+        let target_chunk =
+            ((next_page.saturating_sub(1).saturating_mul(state.page_size)) / chunk_size) as usize;
+        if target_chunk == state.chunk_index {
+            state.current_page = next_page;
+            cx.notify();
+            return;
+        }
+        let mut body = state.last_body.clone();
+        if let Some(obj) = body.as_object_mut() {
+            obj.remove("after");
+            obj.remove("before");
+            if target_chunk > state.chunk_index {
+                if let Some(after) = state.cursor_after.clone() {
+                    obj.insert("after".into(), after);
+                }
+            } else if target_chunk > 0
+                && let Some(before) = state.cursor_before.clone()
+            {
+                obj.insert("before".into(), before);
+            }
+        }
+        state.current_page = next_page;
+        state.chunk_index = target_chunk;
+        state.loading = true;
+        state.last_body = body.clone();
+        let _ = self.requests.send(Request::Rest {
+            key: Some(format!("{MEMBERS_PREFIX}{guild}")),
+            method: reqwest::Method::POST,
+            route: format!("/guilds/{guild}/members-search"),
+            body: Some(body),
+        });
+        cx.notify();
+    }
+
+    /// Handles `POST /guilds/{guild}/bulk-ban/v2` response (success vs failure).
+    pub(super) fn bulk_ban_answered(&mut self, key: &str, report: &Value, cx: &mut Context<Self>) {
+        let Some(guild) = key
+            .strip_prefix(BULK_BAN_PREFIX)
+            .and_then(|s| s.parse::<Id>().ok())
+        else {
+            return;
+        };
+        if report["ok"] == true {
+            let count = self
+                .members_state()
+                .map_or(0, |st| st.selected_user_ids.len());
+            if let Some(st) = self.members_state_mut() {
+                st.selected_user_ids.clear();
+                st.bulk_ban = None;
+                st.bulk_demo_override = false;
+            }
+            let msg = if count == 1 {
+                "Banned 1 member.".to_owned()
+            } else {
+                format!("Banned {count} members.")
+            };
+            self.show_success_toast(msg, cx);
+            self.research_members(guild, cx);
+            cx.notify();
+            return;
+        }
+        if let Some(modal) = self
+            .members_state_mut()
+            .and_then(|st| st.bulk_ban.as_mut())
+        {
+            modal.submitting = false;
+        }
+        self.put_app_toast(
+            report["body"]["message"]
+                .as_str()
+                .unwrap_or("Failed to ban selected members.")
+                .to_owned(),
+            false,
+            cx,
+        );
         cx.notify();
     }
 
@@ -840,10 +1028,16 @@ impl Root {
                     this.child(icon("checkbox_check", 16., "--white"))
                 })
         };
-        let owner = self.stores.guild(guild).and_then(|g| g.owner_id);
+        let guild_data = self.stores.guild(guild);
+        let owner = guild_data.and_then(|g| g.owner_id);
+        let guild_roles = guild_data.map(|g| &g.roles);
+        let guild_role_info = guild_data.map(|g| &g.role_info);
+        let can_manage_guild = self.my_permission(guild, None, MANAGE_GUILD);
         let me = self.stores.me().map(|u| u.id);
         let page_size = state.page_size.max(1) as usize;
-        let skip = (state.current_page.saturating_sub(1) as usize).saturating_mul(page_size);
+        let chunk_size = (state.page_size.saturating_mul(5)).max(PAGE_SIZE) as usize;
+        let global_skip = (state.current_page.saturating_sub(1) as usize).saturating_mul(page_size);
+        let skip = global_skip.saturating_sub(state.chunk_index.saturating_mul(chunk_size));
         let visible_actionable: Vec<Id> = members
             .iter()
             .skip(skip)
@@ -897,6 +1091,19 @@ impl Root {
                         .text_color(color("--text-default"))
                         .child(text)
                 };
+                let role_ids: Vec<Id> = member["roles"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|v| v.as_str()?.parse::<Id>().ok())
+                    .collect();
+                let (highest_role, extra_roles) =
+                    if let (Some(roles), Some(info)) = (guild_roles, guild_role_info) {
+                        member_role_summary(guild, roles, info, &role_ids)
+                    } else {
+                        (None, 0)
+                    };
+                let signals = member_safety_signals(entry, now);
                 div()
                     .id(SharedString::from(format!("server-member-{id}")))
                     .h(px(43.))
@@ -971,16 +1178,100 @@ impl Root {
                             .pl(px(4.))
                             .child(cell(from_now(now - created))),
                     )
+                    .when(can_manage_guild, |row| {
+                        row.child(
+                            div()
+                                .w(px(100.))
+                                .flex_none()
+                                .pl(px(4.))
+                                .text_size(px(14.))
+                                .line_height(px(18.))
+                                .font_weight(FontWeight(500.))
+                                .text_color(color("--text-muted"))
+                                .child(join_method(entry)),
+                        )
+                    })
+                    .child(
+                        div()
+                            .w(px(190.))
+                            .flex_none()
+                            .px(px(8.))
+                            .flex()
+                            .items_center()
+                            .gap(px(4.))
+                            .overflow_hidden()
+                            .when_some(highest_role, |col, (rname, rcolor)| {
+                                col.child(
+                                    div()
+                                        .max_w(px(136.))
+                                        .px(px(6.))
+                                        .py(px(2.))
+                                        .rounded(px(4.))
+                                        .bg(color("--background-surface-higher"))
+                                        .border_1()
+                                        .border_color(color("--border-subtle"))
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(5.))
+                                        .child(div().size(px(8.)).flex_none().rounded_full().bg(
+                                            if rcolor != 0 {
+                                                gpui::rgb(rcolor)
+                                            } else {
+                                                color("--text-muted")
+                                            },
+                                        ))
+                                        .child(
+                                            div()
+                                                .min_w_0()
+                                                .overflow_hidden()
+                                                .whitespace_nowrap()
+                                                .text_ellipsis()
+                                                .text_size(px(12.))
+                                                .line_height(px(16.))
+                                                .font_weight(FontWeight(500.))
+                                                .text_color(color("--text-strong"))
+                                                .child(rname),
+                                        ),
+                                )
+                            })
+                            .when(extra_roles > 0, |col| {
+                                col.child(
+                                    div()
+                                        .flex_none()
+                                        .px(px(5.))
+                                        .py(px(2.))
+                                        .rounded(px(4.))
+                                        .bg(color("--background-surface-higher"))
+                                        .border_1()
+                                        .border_color(color("--border-subtle"))
+                                        .text_size(px(11.))
+                                        .line_height(px(16.))
+                                        .font_weight(FontWeight(600.))
+                                        .text_color(color("--text-muted"))
+                                        .child(format!("+{extra_roles}")),
+                                )
+                            }),
+                    )
                     .child(
                         div()
                             .w(px(100.))
                             .flex_none()
-                            .pl(px(4.))
-                            .text_size(px(14.))
-                            .line_height(px(18.))
-                            .font_weight(FontWeight(500.))
-                            .text_color(color("--text-muted"))
-                            .child(join_method(entry)),
+                            .px(px(8.))
+                            .flex()
+                            .items_center()
+                            .gap(px(6.))
+                            .when(signals.unusual_dm, |row| {
+                                row.child(icon("warning_triangle", 16., "--text-muted"))
+                            })
+                            .when(signals.timed_out, |row| {
+                                row.child(icon("webhook_clock", 16., "--text-feedback-critical"))
+                            })
+                            .when(signals.spammer, |row| {
+                                row.child(icon("safety_warning", 16., "--text-feedback-critical"))
+                            })
+                            .when(signals.quarantined, |row| {
+                                row.child(icon("menu_flag", 16., "--text-muted"))
+                            }),
                     )
                     .into_any_element()
             })
@@ -1127,7 +1418,9 @@ impl Root {
                                             .child(column(195.).child(head("Name")))
                                             .child(column(100.).child(self.members_filter_header(guild, FilterMenu::Joined, "xcKP1P", cx)))
                                             .child(column(100.).child(self.members_filter_header(guild, FilterMenu::Account, "sPph4O", cx)))
-                                            .child(column(100.).child(self.members_join_header(guild, cx)))
+                                            .when(can_manage_guild, |h| {
+                                                h.child(column(100.).child(self.members_join_header(guild, cx)))
+                                            })
                                             .child(column(190.).child(self.members_filter_header(guild, FilterMenu::Roles, "2SZsWX", cx)))
                                             .child(column(100.).child(self.members_filter_header(guild, FilterMenu::Signals, "7V3759", cx))),
                                     )
@@ -1395,19 +1688,24 @@ impl Root {
                             .px(px(16.))
                             .rounded(px(8.))
                             .bg(color("--control-secondary-background-default"))
-                            .hover(|s| s.bg(color("--control-secondary-background-hover")))
-                            .cursor_pointer()
+                            .when(!submitting, |d| {
+                                d.hover(|s| s.bg(color("--control-secondary-background-hover")))
+                                    .cursor_pointer()
+                            })
+                            .when(submitting, |d| d.opacity(0.6))
                             .flex()
                             .items_center()
                             .text_size(px(14.))
                             .font_weight(FontWeight(600.))
                             .text_color(color("--control-secondary-text-default"))
                             .child(dc_intl::t("ETE/oC"))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                if let Some(st) = this.members_state_mut() {
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                if !submitting
+                                    && let Some(st) = this.members_state_mut()
+                                {
                                     st.bulk_ban = None;
+                                    cx.notify();
                                 }
-                                cx.notify();
                             })),
                     )
                     .child(
@@ -1431,25 +1729,31 @@ impl Root {
                             .text_color(color("--white"))
                             .child(dc_intl::t("5MBJ5M"))
                             .on_click(cx.listener(move |this, _, _, cx| {
-                                let Some(st) = this.members_state_mut() else {
-                                    return;
+                                let ids: Vec<Id> = {
+                                    let Some(st) = this.members_state_mut() else {
+                                        return;
+                                    };
+                                    let Some(modal) = st.bulk_ban.as_mut() else {
+                                        return;
+                                    };
+                                    if modal.submitting {
+                                        return;
+                                    }
+                                    modal.submitting = true;
+                                    st.selected_user_ids.iter().copied().collect()
                                 };
-                                let ids: Vec<Id> = st.selected_user_ids.iter().copied().collect();
                                 let reason_key = BULK_BAN_REASONS
                                     .get(reason_idx)
                                     .copied()
                                     .unwrap_or("IrYX1y");
                                 let reason = dc_intl::t(reason_key);
-                                st.selected_user_ids.clear();
-                                st.bulk_ban = None;
-                                st.bulk_demo_override = false;
                                 let _ =
                                     this.requests.send(super::member_actions::bulk_ban_request(
                                         guild,
                                         &ids,
                                         delete_seconds,
                                         reason,
-                                        format!("guild-bulk-ban:{guild}"),
+                                        format!("{BULK_BAN_PREFIX}{guild}"),
                                     ));
                                 cx.notify();
                             })),
@@ -1466,11 +1770,13 @@ impl Root {
                     .flex()
                     .items_center()
                     .justify_center()
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        if let Some(st) = this.members_state_mut() {
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if !submitting
+                            && let Some(st) = this.members_state_mut()
+                        {
                             st.bulk_ban = None;
+                            cx.notify();
                         }
-                        cx.notify();
                     }))
                     .child(card),
             )
@@ -1748,11 +2054,10 @@ impl Root {
                             b.cursor_pointer()
                                 .hover(|s| s.bg(color("--background-mod-subtle")))
                                 .on_click(cx.listener(move |this, _, _, cx| {
-                                    if let Some(state) = this.members_state_mut() {
-                                        state.current_page =
-                                            state.current_page.saturating_sub(1).max(1);
-                                    }
-                                    cx.notify();
+                                    let prev = this
+                                        .members_state()
+                                        .map_or(1, |s| s.current_page.saturating_sub(1).max(1));
+                                    this.goto_members_page(guild, prev, cx);
                                 }))
                         })
                         .child("Back"),
@@ -1779,10 +2084,7 @@ impl Root {
                                 .hover(|s| s.bg(color("--background-mod-subtle")))
                         })
                         .on_click(cx.listener(move |this, _, _, cx| {
-                            if let Some(state) = this.members_state_mut() {
-                                state.current_page = page;
-                            }
-                            cx.notify();
+                            this.goto_members_page(guild, page, cx);
                         }))
                         .child(page.to_string())
                 }))
@@ -1806,11 +2108,10 @@ impl Root {
                             b.cursor_pointer()
                                 .hover(|s| s.bg(color("--background-mod-subtle")))
                                 .on_click(cx.listener(move |this, _, _, cx| {
-                                    if let Some(state) = this.members_state_mut() {
-                                        state.current_page =
-                                            (state.current_page + 1).min(total_pages);
-                                    }
-                                    cx.notify();
+                                    let next = this
+                                        .members_state()
+                                        .map_or(1, |s| (s.current_page + 1).min(total_pages));
+                                    this.goto_members_page(guild, next, cx);
                                 }))
                         })
                         .child("Next"),
@@ -2942,5 +3243,58 @@ mod tests {
             body.as_ref().unwrap()["user_ids"],
             serde_json::json!(["101", "202"])
         );
+    }
+
+    #[test]
+    fn member_role_summary_signals_and_es_cursor() {
+        let mut guild_roles = HashMap::new();
+        guild_roles.insert(10, "@everyone".to_owned());
+        guild_roles.insert(11, "Helper".to_owned());
+        guild_roles.insert(12, "Moderator".to_owned());
+        let mut role_info = HashMap::new();
+        role_info.insert(
+            11,
+            RoleInfo {
+                position: 2,
+                color: 0x3498DB,
+                ..Default::default()
+            },
+        );
+        role_info.insert(
+            12,
+            RoleInfo {
+                position: 5,
+                color: 0xE74C3C,
+                ..Default::default()
+            },
+        );
+
+        let (best, extra) = member_role_summary(10, &guild_roles, &role_info, &[10, 11, 12]);
+        assert_eq!(best, Some(("Moderator".to_owned(), 0xE74C3C)));
+        assert_eq!(extra, 1);
+
+        let (empty_role, empty_extra) = member_role_summary(10, &guild_roles, &role_info, &[10]);
+        assert_eq!(empty_role, None);
+        assert_eq!(empty_extra, 0);
+
+        let now_secs = 1_750_000_000;
+        let entry = serde_json::json!({
+            "unusual_dm_activity_until": "2025-06-15T12:00:00Z",
+            "member": {
+                "joined_at": "2025-06-14T10:00:00.000Z",
+                "communication_disabled_until": "2026-01-01T00:00:00Z",
+                "flags": (1u64 << 7),
+                "user": { "id": "555666", "public_flags": (1u64 << 20) }
+            }
+        });
+        let sigs = member_safety_signals(&entry, now_secs);
+        assert!(sigs.unusual_dm);
+        assert!(sigs.timed_out);
+        assert!(sigs.spammer);
+        assert!(sigs.quarantined);
+
+        let cursor = es_cursor_for_entry(&entry).unwrap();
+        assert_eq!(cursor["user_id"], "555666");
+        assert!(cursor["guild_joined_at"].as_i64().unwrap() > 1_700_000_000_000);
     }
 }

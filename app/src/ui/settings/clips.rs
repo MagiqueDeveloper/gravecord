@@ -635,6 +635,12 @@ impl ClipsState {
             .collect()
     }
 
+    /// Active `SAVE_CLIP` keybind label, or `None` when unbound.
+    pub(in crate::ui) fn keybind_label(&self) -> Option<String> {
+        let text = shortcut_text(&self.keybind);
+        (!text.is_empty()).then_some(text)
+    }
+
     /// `canShowReminders()`: the Reminders switch.
     pub(in crate::ui) fn reminders_enabled(&self) -> bool {
         self.store.settings.reminders_enabled

@@ -76,6 +76,8 @@ pub(crate) enum Target {
     PollAnswer(usize),
     /// "Add emoji confetti" of Gift Nitro (module 354972, `EmojiIntention.GIFT`).
     GiftConfetti,
+    /// Forum Tag Editor modal (`950989`, `EmojiIntention.COMMUNITY_CONTENT`).
+    ForumTagEmoji,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -818,6 +820,7 @@ impl Root {
                     | Target::StickerEmoji
                     | Target::OnboardingEmoji
                     | Target::GiftConfetti
+                    | Target::ForumTagEmoji
                     | Target::ReasonEmoji(_)
                     | Target::PollAnswer(_) => "Find the perfect emoji",
                     Target::Reaction { .. } | Target::InventoryReply(_) => {
@@ -1149,6 +1152,15 @@ impl Root {
                         *animated,
                         cx,
                     ),
+                }
+            }
+            Target::ForumTagEmoji => {
+                self.emoji_used.push((usage_key, now_ms()));
+                match &item {
+                    Item::Unicode(_) => self.set_forum_tag_emoji(None, Some(reaction.clone()), cx),
+                    Item::Custom { id, name, .. } => {
+                        self.set_forum_tag_emoji(Some(id.to_string()), Some(name.clone()), cx)
+                    }
                 }
             }
             Target::ReasonEmoji(index) => {
@@ -1922,6 +1934,7 @@ impl Root {
                 | Target::StickerEmoji
                 | Target::OnboardingEmoji
                 | Target::GiftConfetti
+                | Target::ForumTagEmoji
                 | Target::ReasonEmoji(_)
                 | Target::PollAnswer(_)
         );
@@ -2714,17 +2727,17 @@ impl Root {
                             )
                     })),
             )
-            // Over the "Set your status" modal (5) and over Shop gift checkout / Create Poll modals (priority 3).
-            .with_priority(
-                if status_target
-                    || matches!(picker.target, Target::PollAnswer(_))
-                    || (self.shop.fiat_checkout.is_some() && gift_confetti)
-                {
-                    5
-                } else {
-                    1
-                },
-            )
+            // Over Forum Tag Editor (6), "Set your status" (5), and Shop gift checkout / Create Poll modals (3).
+            .with_priority(if matches!(picker.target, Target::ForumTagEmoji) {
+                7
+            } else if status_target
+                || matches!(picker.target, Target::PollAnswer(_))
+                || (self.shop.fiat_checkout.is_some() && gift_confetti)
+            {
+                5
+            } else {
+                1
+            })
             .into_any_element(),
         )
     }

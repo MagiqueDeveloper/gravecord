@@ -456,6 +456,19 @@ impl BillingAddressModal {
     }
 }
 
+fn parse_billing_invoice_response(envelope: &Value) -> Result<(), String> {
+    let (ok, inner) = super::unwrap_rest_response(envelope);
+    if ok {
+        return Ok(());
+    }
+    let msg = inner["message"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+        .unwrap_or_else(|| dc_intl::t("4eT6rr").to_owned());
+    Err(msg)
+}
+
 impl Root {
     /// Handles `POST /users/@me/billing/invoice` responses (module 206049).
     pub(super) fn handle_billing_invoice_response(&mut self, body: &Value, cx: &mut Context<Self>) {
@@ -466,12 +479,7 @@ impl Root {
             return;
         };
         receipt.loading = false;
-        if body.get("code").is_some() || body.is_null() {
-            let msg = body["message"]
-                .as_str()
-                .filter(|s| !s.is_empty())
-                .map(ToOwned::to_owned)
-                .unwrap_or_else(|| dc_intl::t("4eT6rr").to_owned());
+        if let Err(msg) = parse_billing_invoice_response(body) {
             receipt.error = Some(msg);
             cx.notify();
             return;
@@ -1114,5 +1122,31 @@ mod tests {
         assert_eq!(ov["line_1"], "1 Main St");
         assert_eq!(ov["postal_code"], "94107");
         assert_eq!(ov["country"], "US");
+    }
+
+    #[test]
+    fn parse_billing_invoice_response_unwraps_rest_envelopes() {
+        assert_eq!(
+            parse_billing_invoice_response(&json!({
+                "ok": true,
+                "status": 200,
+                "body": {"url": "https://cdn.discordapp.com/receipt.pdf"}
+            })),
+            Ok(())
+        );
+        assert_eq!(
+            parse_billing_invoice_response(&json!({
+                "ok": false,
+                "status": 400,
+                "body": {"code": 50035, "message": "Invalid address"}
+            })),
+            Err("Invalid address".to_owned())
+        );
+        assert!(parse_billing_invoice_response(&json!({
+            "ok": false,
+            "status": 0,
+            "body": null
+        }))
+        .is_err());
     }
 }

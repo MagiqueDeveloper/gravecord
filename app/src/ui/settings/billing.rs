@@ -604,9 +604,14 @@ impl Root {
                             .flex_col()
                             .gap(px(8.))
                             .when_some(
-                                self.fetched
-                                    .get("user-offer")
-                                    .and_then(|v| v["body"]["user_discount_offer"]["discount"]["amount"].as_u64()),
+                                self.fetched.get("user-offer").and_then(|v| {
+                                    v["user_discount_offer"]["discount"]["amount"]
+                                        .as_u64()
+                                        .or_else(|| {
+                                            v["body"]["user_discount_offer"]["discount"]["amount"]
+                                                .as_u64()
+                                        })
+                                }),
                                 |col, pct| {
                                     col.child(super::nitro_mgmt::render_discount_offer_card(
                                         (pct as u32).max(1),

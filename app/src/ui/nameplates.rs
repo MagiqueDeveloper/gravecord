@@ -27,11 +27,16 @@ const CLIP_BUDGET: usize = 64 * 1024 * 1024;
 /// Maximum total bytes of composed animated `RenderImage` frames kept resident across playing plates.
 const COMPOSED_BUDGET: usize = 12 * 1024 * 1024;
 
+/// The user slot ID reserved for the bottom-left account panel nameplate so its animation and
+/// composed frame cache never collide with member-list rows for the same user.
+const ACCOUNT_PANEL_SLOT: Id = u64::MAX;
+
 /// Where the nameplate is placed (module 88686 / 351952).
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub(super) enum Placement {
     MemberList,
     Channel,
+    Account { light: bool },
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
@@ -498,6 +503,12 @@ fn clip_bytes(clip: &Clip) -> usize {
 }
 
 fn gradient_alpha(position: f32, hovered: bool, selected: bool, placement: Placement) -> f32 {
+    if let Placement::Account { light } = placement {
+        // `351952.js` (`ACCOUNT` placement): `linear-gradient(90deg, ${o}1A 0%, ${o}${light ? "4D" : "66"} 100%)`.
+        let start = 26. / 255.;
+        let end = if light { 77. / 255. } else { 102. / 255. };
+        return start + (end - start) * position;
+    }
     let middle = 20. / 255.;
     let end = if selected {
         128. / 255.
@@ -540,12 +551,17 @@ fn compose_scaled(picture: &RgbaImage, spec: Spec) -> RgbaImage {
         } else {
             Rgba([0; 4])
         };
-        let mask = if spec.tint.is_some() {
+        let mask = if spec.tint.is_some() && !matches!(spec.placement, Placement::Account { .. }) {
             0.3 + 0.7 * ((x as f32 + 0.5 - start) / transition).clamp(0., 1.)
         } else {
             1.
         };
-        let image_alpha = pixel[3] as f32 / 255. * mask * if spec.selected { 0.9 } else { 0.6 };
+        let opacity = match spec.placement {
+            Placement::Account { .. } => 0.4,
+            _ if spec.selected => 0.9,
+            _ => 0.6,
+        };
+        let image_alpha = pixel[3] as f32 / 255. * mask * opacity;
         let backdrop = if spec.tint.is_some() {
             gradient_alpha(
                 (x as f32 + 0.5) / spec.width as f32,
@@ -595,6 +611,13 @@ impl Root {
             self.hovered_nameplate = None;
         }
         if old != self.hovered_nameplate {
+            cx.notify();
+        }
+    }
+
+    pub(super) fn account_panel_hover(&mut self, inside: bool, cx: &mut Context<Self>) {
+        if self.account_panel_hovered != inside {
+            self.account_panel_hovered = inside;
             cx.notify();
         }
     }
@@ -715,6 +738,11 @@ impl Root {
                 }
             }
         }
+        if let Some(me) = &self.stores.current_user
+            && let Some(plate) = &me.nameplate
+        {
+            members.push((ACCOUNT_PANEL_SLOT, plate.sku_id));
+        }
         let can_animate = window.is_window_active() && !crate::ui::motion::reduced();
         // Not in the pinned client: AlwaysAnimate's `nameplates` (`animate:true,loop:true`, `plugin_hooks/always_animate.rs`).
         let always =
@@ -722,9 +750,13 @@ impl Root {
         let active: Vec<_> = members
             .iter()
             .filter_map(|(user, sku)| {
-                let hovered =
-                    self.hovered_nameplate == Some(*user) || dm_hovered_user == Some(*user);
-                let selected = selected_profile == Some(*user) || dm_selected_user == Some(*user);
+                let hovered = if *user == ACCOUNT_PANEL_SLOT {
+                    self.account_panel_hovered
+                } else {
+                    self.hovered_nameplate == Some(*user) || dm_hovered_user == Some(*user)
+                };
+                let selected = *user != ACCOUNT_PANEL_SLOT
+                    && (selected_profile == Some(*user) || dm_selected_user == Some(*user));
                 (always || (can_animate && (hovered || selected))).then_some((
                     *user,
                     *sku,
@@ -848,6 +880,7 @@ impl Root {
             selected,
             Placement::MemberList,
             text_width,
+            Corners::all(px(8.)),
             probe,
         )
     }
@@ -867,10 +900,40 @@ impl Root {
             selected,
             Placement::Channel,
             text_width,
+            Corners::all(px(8.)),
             probe,
         )
     }
 
+    /// Bottom-left account panel nameplate (modules 993382, 351952 `ACCOUNT` placement).
+    pub(super) fn account_nameplate(
+        &self,
+        user: &User,
+        hovered: bool,
+        top_rounded: bool,
+        probe: bool,
+    ) -> Option<AnyElement> {
+        let light = theme() == dc_tokens::Theme::Light;
+        self.render_nameplate(
+            user,
+            hovered,
+            false,
+            Placement::Account { light },
+            Rc::new(Cell::new(0.)),
+            Corners {
+                top_left: px(if top_rounded { 7. } else { 0. }),
+                top_right: px(if top_rounded { 7. } else { 0. }),
+                bottom_right: px(7.),
+                bottom_left: px(7.),
+            },
+            probe,
+        )
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Placement-specific rounding and mask width stay explicit per nameplate surface"
+    )]
     fn render_nameplate(
         &self,
         user: &User,
@@ -878,6 +941,7 @@ impl Root {
         selected: bool,
         placement: Placement,
         text_width: Rc<Cell<f32>>,
+        corners: Corners<gpui::Pixels>,
         probe: bool,
     ) -> Option<AnyElement> {
         if super::plugin_hooks::declutter::hides_nameplate() {
@@ -893,16 +957,24 @@ impl Root {
             }
         };
         let sku = plate.sku_id;
-        let user_id = user.id;
+        let cache_id = match placement {
+            Placement::Account { .. } => ACCOUNT_PANEL_SLOT,
+            Placement::MemberList | Placement::Channel => user.id,
+        };
         let tint = plate.background(theme() == dc_tokens::Theme::Light);
         let cache = self.nameplates.clone();
         let mask_adjust = match placement {
             Placement::MemberList => 10.,
-            Placement::Channel => -5.,
+            Placement::Channel | Placement::Account { .. } => -5.,
         };
         Some(
             div()
-                .when(probe, |this| this.parity("member-nameplate"))
+                .when(probe, |this| {
+                    this.parity(match placement {
+                        Placement::Account { .. } => "account-nameplate",
+                        Placement::MemberList | Placement::Channel => "member-nameplate",
+                    })
+                })
                 .absolute()
                 .top_0()
                 .left_0()
@@ -921,13 +993,18 @@ impl Root {
                             if width == 0 || height == 0 {
                                 return;
                             }
+                            let mask_start = if matches!(placement, Placement::Account { .. }) {
+                                0
+                            } else {
+                                ((text_width.get() + 32. + 12. + mask_adjust) * scale)
+                                    .max(0.)
+                                    .to_bits()
+                            };
                             let spec = Spec {
                                 width,
                                 height,
                                 // Content includes 8px left padding + 32px avatar + 12px gap + measured text + placement offset (351952).
-                                mask_start: ((text_width.get() + 32. + 12. + mask_adjust) * scale)
-                                    .max(0.)
-                                    .to_bits(),
+                                mask_start,
                                 scale: scale.to_bits(),
                                 tint,
                                 hovered,
@@ -937,8 +1014,8 @@ impl Root {
                             let frame = {
                                 let mut cache = cache.borrow_mut();
                                 // The view painting it now: a tick redraws this view alone.
-                                cache.drawn_in.insert(user_id, Some(window.current_view()));
-                                cache.frame(user_id, sku, image.bytes(), spec)
+                                cache.drawn_in.insert(cache_id, Some(window.current_view()));
+                                cache.frame(cache_id, sku, image.bytes(), spec)
                             };
                             if let Some(frame) = frame {
                                 if let Some(retired) = frame.retired {
@@ -953,7 +1030,7 @@ impl Root {
                                 let _ = window.paint_image(
                                     bounds,
                                     bounds,
-                                    Corners::all(px(8.)),
+                                    corners,
                                     frame.image,
                                     0,
                                     false,
@@ -1397,5 +1474,47 @@ mod tests {
         assert_eq!(cleanup.retired.len(), 1);
         assert!(Arc::ptr_eq(&f3.image, &cleanup.retired[0]));
         assert!(cache.composed.is_empty());
+    }
+
+    #[test]
+    fn account_placement_uses_full_width_gradient_and_account_artwork_opacity() {
+        let dark_left = gradient_alpha(0.0, false, false, Placement::Account { light: false });
+        let dark_right = gradient_alpha(1.0, false, false, Placement::Account { light: false });
+        let light_right = gradient_alpha(1.0, false, false, Placement::Account { light: true });
+        assert!((dark_left - 26. / 255.).abs() < 1e-6);
+        assert!((dark_right - 102. / 255.).abs() < 1e-6);
+        assert!((light_right - 77. / 255.).abs() < 1e-6);
+
+        // Hovered account placement keeps the same gradient alpha rather than member-list hover ramps.
+        assert_eq!(
+            gradient_alpha(0.5, true, false, Placement::Account { light: false }),
+            gradient_alpha(0.5, false, false, Placement::Account { light: false })
+        );
+
+        let art = RgbaImage::from_fn(2, 1, |x, _| {
+            if x == 1 {
+                Rgba([200, 100, 50, 255])
+            } else {
+                Rgba([0, 0, 0, 0])
+            }
+        });
+        let spec = Spec {
+            width: 4,
+            height: 1,
+            mask_start: 0,
+            scale: 1f32.to_bits(),
+            tint: Some(0x336699),
+            hovered: false,
+            selected: false,
+            placement: Placement::Account { light: false },
+        };
+        let out = compose_scaled(&art, spec);
+        // Far left has no artwork pixel yet, so its alpha is solely the account gradient (~0x1A..0x24).
+        assert!(out.get_pixel(0, 0)[3] >= 26 && out.get_pixel(0, 0)[3] <= 40);
+        // Rightmost pixel blends opaque artwork at 0.4 opacity over the end-stop tint.
+        let right = out.get_pixel(3, 0);
+        let backdrop = gradient_alpha(3.5 / 4.0, false, false, spec.placement);
+        let expected_alpha = ((0.4f32 + backdrop * 0.6) * 255.).round() as u8;
+        assert!((right[3] as i16 - expected_alpha as i16).abs() <= 1);
     }
 }

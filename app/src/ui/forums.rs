@@ -2467,6 +2467,8 @@ impl Root {
         // `canCreatePost`: `canChatInGuild` (false while membership screening is pending) and the permission.
         let can_post = !self.screening_pending()
             && self.can_in_channel(&channel, dc_state::permissions::SEND_MESSAGES);
+        let can_manage_channel =
+            self.can_in_channel(&channel, dc_state::permissions::MANAGE_CHANNELS);
         let guidelines = view.guidelines;
         let tags = view.tags.clone();
         // The tag list (`.tagList_BkGrJJ`) is what is left of the row after the sort button, the divider (16px
@@ -2652,7 +2654,8 @@ impl Root {
                                             .flex()
                                             .items_center()
                                             .gap(px(8.))
-                                            .child({
+                                            .when(can_manage_channel, |row| {
+                                                row.child({
                                                 let guild_id = self.guild.unwrap_or(1);
                                                 div()
                                                     .id("forum-post-perms-trigger")
@@ -2688,7 +2691,8 @@ impl Root {
                                                     .on_click(cx.listener(move |this, _, _, cx| {
                                                         this.open_forum_default_reaction(id, cx);
                                                     })),
-                                            )
+                                                )
+                                            })
                                             .child(
                                                 div()
                                                     .id("forum-guidelines-close")

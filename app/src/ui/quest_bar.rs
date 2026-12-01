@@ -1068,7 +1068,7 @@ impl Root {
                 self.trigger_quest_claim(quest_id, cx);
             }
             CtaAction::ViewReward | CtaAction::SeeCode => {
-                self.open_quests(cx);
+                self.open_quest_reward_modal(quest_id, cx);
             }
             CtaAction::CheckForLaunches | CtaAction::CheckConnection => {
                 self.quests.store.clear_error_hints(quest_id);

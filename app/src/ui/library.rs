@@ -246,6 +246,8 @@ pub(super) struct Library {
     action_overrides: std::collections::BTreeMap<String, AppButtonState>,
     /// Local override of an entry's `LibraryApplicationFlags` after toggling in `game-context` (module 873079).
     flag_overrides: std::collections::BTreeMap<String, u64>,
+    /// Previous `(flag_overrides, action_overrides)` before optimistic `library:flags:*` PATCH, for rollback.
+    pending_flags: std::collections::HashMap<String, (Option<u64>, Option<AppButtonState>)>,
     /// Active launch option per `(app_id, branch_id)` (module 980411, `LIBRARY_APPLICATION_ACTIVE_LAUNCH_OPTION_UPDATE`).
     pub(super) active_launch_options: std::collections::BTreeMap<(String, String), String>,
     /// Open `launch-context` menu (module 980411).
@@ -258,6 +260,51 @@ pub(super) struct Library {
     pub(super) uninstall_confirm: Option<LibraryUninstallConfirm>,
     /// Tracks `hasRemovedLibraryApplicationThisSession` (module 873079).
     removed_this_session: bool,
+}
+
+impl Library {
+    fn effective_flags_of(&self, entry: &Value) -> u64 {
+        let app_id = entry["application"]["id"].as_str().unwrap_or("0");
+        self.flag_overrides
+            .get(app_id)
+            .copied()
+            .unwrap_or_else(|| entry["flags"].as_u64().unwrap_or(0))
+    }
+
+    fn apply_flags_response(&mut self, app_id: &str, body: &Value) {
+        if body["ok"] == true {
+            self.pending_flags.remove(app_id);
+            if let Some(server_flags) = body["body"]["flags"].as_u64() {
+                self.flag_overrides
+                    .insert(app_id.to_owned(), server_flags);
+            }
+            return;
+        }
+        if let Some((prev_flag, prev_action)) = self.pending_flags.remove(app_id) {
+            match prev_flag {
+                Some(f) => {
+                    self.flag_overrides.insert(app_id.to_owned(), f);
+                }
+                None => {
+                    self.flag_overrides.remove(app_id);
+                }
+            }
+            match prev_action {
+                Some(a) => {
+                    self.action_overrides.insert(app_id.to_owned(), a);
+                }
+                None => {
+                    self.action_overrides.remove(app_id);
+                }
+            }
+            if let Some(m) = self.game_menu.as_mut()
+                && m.app_id == app_id
+                && let Some(f) = prev_flag
+            {
+                m.flags = f;
+            }
+        }
+    }
 }
 
 /// A library entry's 64px icon (`getIconURL`).
@@ -525,8 +572,13 @@ impl Root {
             && !self.message_requests.open
     }
 
-    /// The library answer: its games' icons are asked for.
+    /// The library answer and flag mutation answers: fetches game icons or reconciles `PATCH` flags.
     pub(super) fn library_fetched(&mut self, key: &str, body: &Value) -> bool {
+        if let Some(rest) = key.strip_prefix("library:flags:") {
+            let app_id = rest.split(':').next().unwrap_or_default();
+            self.library.apply_flags_response(app_id, body);
+            return true;
+        }
         if key != LIBRARY_KEY {
             return false;
         }
@@ -1176,6 +1228,11 @@ impl Root {
         let desktop = self.pref_on("library_install_shortcut_desktop", false);
         let start_menu = self.pref_on("library_install_shortcut_start_menu", true);
         let divider = || div().h(px(2.)).bg(color("--border-subtle"));
+        let hidden_entries: Vec<Value> = self
+            .library_entries()
+            .into_iter()
+            .filter(|entry| (self.library.effective_flags_of(entry) & LIB_FLAG_HIDDEN) != 0)
+            .collect();
         let rows: Vec<AnyElement> = locations
             .paths
             .iter()
@@ -1249,7 +1306,67 @@ impl Root {
                                     cx,
                                 )),
                             ),
-                    ),
+                    )
+                    .when(!hidden_entries.is_empty(), |col| {
+                        col.child(divider()).child(
+                            div()
+                                .mt(px(24.))
+                                .flex()
+                                .flex_col()
+                                .gap(px(8.))
+                                .child(
+                                    div()
+                                        .text_size(px(16.))
+                                        .line_height(px(20.))
+                                        .font_weight(FontWeight(500.))
+                                        .text_color(color("--text-strong"))
+                                        .child("Hidden Games"),
+                                )
+                                .children(hidden_entries.into_iter().map(|entry| {
+                                    let app = &entry["application"];
+                                    let app_id = app["id"].as_str().unwrap_or("0").to_owned();
+                                    let branch_id = entry["branch_id"]
+                                        .as_str()
+                                        .unwrap_or(&app_id)
+                                        .to_owned();
+                                    let name = app["name"].as_str().unwrap_or("Game").to_owned();
+                                    let next_flags =
+                                        self.library.effective_flags_of(&entry) & !LIB_FLAG_HIDDEN;
+                                    div()
+                                        .py(px(10.))
+                                        .px(px(12.))
+                                        .rounded(px(8.))
+                                        .bg(color("--background-surface-high"))
+                                        .flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .gap(px(12.))
+                                        .child(
+                                            div()
+                                                .text_size(px(14.))
+                                                .font_weight(FontWeight(600.))
+                                                .text_color(color("--text-strong"))
+                                                .child(name),
+                                        )
+                                        .child(Self::library_button(
+                                            SharedString::from(format!("library-restore-{app_id}")),
+                                            "Restore",
+                                            "secondary",
+                                            30.,
+                                            true,
+                                            move |this, _, cx| {
+                                                this.library_apply_flags(
+                                                    app_id.clone(),
+                                                    branch_id.clone(),
+                                                    next_flags,
+                                                    cx,
+                                                );
+                                            },
+                                            cx,
+                                        ))
+                                })),
+                        )
+                    }),
             )
             .into_any_element()
     }
@@ -1432,6 +1549,8 @@ impl Root {
             _ => state,
         };
         let id_click = app_id.clone();
+        let branch_click = entry["branch_id"].as_str().unwrap_or(&app_id).to_owned();
+        let restore_flags = self.library.effective_flags_of(entry) & !LIB_FLAG_HIDDEN;
         let entry_overflow = entry.clone();
 
         div()
@@ -1462,7 +1581,14 @@ impl Root {
                         32.,
                         is_actionable,
                         move |this, _, cx| {
-                            if next_state != state {
+                            if state == AppButtonState::AddToLibrary {
+                                this.library_apply_flags(
+                                    id_click.clone(),
+                                    branch_click.clone(),
+                                    restore_flags,
+                                    cx,
+                                );
+                            } else if next_state != state {
                                 this.library
                                     .action_overrides
                                     .insert(id_click.clone(), next_state);
@@ -1596,6 +1722,11 @@ impl Root {
         next_flags: u64,
         cx: &mut Context<Self>,
     ) {
+        let prev_flag = self.library.flag_overrides.get(&app_id).copied();
+        let prev_action = self.library.action_overrides.get(&app_id).copied();
+        self.library
+            .pending_flags
+            .insert(app_id.clone(), (prev_flag, prev_action));
         self.library
             .flag_overrides
             .insert(app_id.clone(), next_flags);
@@ -2353,6 +2484,7 @@ impl Root {
                 let query = self.library.query.to_lowercase();
                 let shown: Vec<Value> = entries
                     .into_iter()
+                    .filter(|entry| (self.library.effective_flags_of(entry) & LIB_FLAG_HIDDEN) == 0)
                     .filter(|entry| {
                         query.is_empty()
                             || entry["application"]["name"]
@@ -2454,5 +2586,46 @@ mod tests {
                 name: "Vulkan".into(),
             },
         ]));
+    }
+
+    #[test]
+    fn library_hidden_flag_filtering_and_error_rollback() {
+        let mut lib = Library::default();
+        let entry_visible = json!({
+            "application": { "id": "10", "name": "Visible Game" },
+            "flags": 0
+        });
+        let entry_hidden = json!({
+            "application": { "id": "20", "name": "Hidden Game" },
+            "flags": LIB_FLAG_HIDDEN
+        });
+        assert_eq!(lib.effective_flags_of(&entry_visible) & LIB_FLAG_HIDDEN, 0);
+        assert_ne!(lib.effective_flags_of(&entry_hidden) & LIB_FLAG_HIDDEN, 0);
+
+        // Optimistic hide with prior state, then server error rolls back cleanly.
+        lib.flag_overrides.insert("10".into(), LIB_FLAG_PRIVATE);
+        lib.action_overrides.insert("10".into(), AppButtonState::Play);
+        lib.pending_flags
+            .insert("10".into(), (Some(LIB_FLAG_PRIVATE), Some(AppButtonState::Play)));
+        lib.flag_overrides
+            .insert("10".into(), LIB_FLAG_PRIVATE | LIB_FLAG_HIDDEN);
+        lib.action_overrides
+            .insert("10".into(), AppButtonState::AddToLibrary);
+
+        lib.apply_flags_response("10", &json!({ "ok": false, "status": 500, "body": {} }));
+        assert_eq!(lib.flag_overrides.get("10"), Some(&LIB_FLAG_PRIVATE));
+        assert_eq!(lib.action_overrides.get("10"), Some(&AppButtonState::Play));
+        assert!(lib.pending_flags.is_empty());
+
+        // Server success adopts returned flags and clears pending entry.
+        lib.pending_flags
+            .insert("20".into(), (None, Some(AppButtonState::AddToLibrary)));
+        lib.apply_flags_response(
+            "20",
+            &json!({ "ok": true, "status": 200, "body": { "flags": 0 } }),
+        );
+        assert_eq!(lib.flag_overrides.get("20"), Some(&0));
+        assert_eq!(lib.effective_flags_of(&entry_hidden), 0);
+        assert!(lib.pending_flags.is_empty());
     }
 }

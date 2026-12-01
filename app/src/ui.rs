@@ -878,6 +878,8 @@ pub struct Root {
     channel_browser: Option<channel_browser::Browser>,
     onboarding_flow: Option<member_onboarding::OnboardingFlow>,
     hovered_nameplate: Option<Id>,
+    /// The pointer is over the bottom-left user panel row (renders animated nameplate + username roll).
+    account_panel_hovered: bool,
     /// The pointer is on a DM's welcome block (891522 animates the styled name then).
     hovered_welcome: bool,
     /// The pointer is over the group name in the channel header (its pencil is laid out only then).
@@ -1224,6 +1226,7 @@ pub struct Root {
     avatar_over: Option<String>,
     display_member_requests: HashMap<(Id, Id), std::time::Instant>,
     selection: SharedSelection,
+    selection_scroll_running: bool,
     hovered: Option<Id>,
     /// The message being edited, with its own field. Enter saves, Escape cancels.
     editing: Option<(Id, Entity<Editor>)>,
@@ -1307,6 +1310,8 @@ pub struct Root {
     /// for that Stage channel.
     stage_leave_menu: bool,
     stage_end_confirm: Option<Id>,
+    stage_speakers_collapsed: bool,
+    stage_audience_collapsed: bool,
     /// The open voice, Stage or stream alert (`voice_alerts`), and the streams whose "Stream is Full" was shown.
     voice_alert: Option<voice_alerts::VoiceAlert>,
     stream_full_seen: std::collections::HashSet<String>,
@@ -1770,6 +1775,7 @@ impl Root {
             channel_browser: None,
             onboarding_flow: None,
             hovered_nameplate: None,
+            account_panel_hovered: false,
             hovered_welcome: false,
             group_header_hover: false,
             slowmode_emphasis: None,
@@ -1973,6 +1979,7 @@ impl Root {
             avatar_over: None,
             display_member_requests: HashMap::new(),
             selection: SharedSelection::default(),
+            selection_scroll_running: false,
             hovered: None,
             editing: None,
             replying: None,
@@ -2035,6 +2042,8 @@ impl Root {
             third_party_promos: third_party_promos::State::default(),
             stage_leave_menu: false,
             stage_end_confirm: None,
+            stage_speakers_collapsed: false,
+            stage_audience_collapsed: false,
             voice_alert: None,
             stream_full_seen: Default::default(),
             blocked_in_voice: Default::default(),
@@ -3428,8 +3437,8 @@ impl Root {
                     return;
                 }
                 if key.starts_with(premium_uncancel::UNCANCEL_KEY) {
-                    let ok = !body.is_null() && body.get("code").is_none();
-                    self.handle_premium_uncancel_response(ok, Some(&body), cx);
+                    let (ok, inner) = unwrap_rest_response(&body);
+                    self.handle_premium_uncancel_response(ok, Some(inner), cx);
                     return;
                 }
                 if key == claim_account::CLAIM_KEY {
@@ -3515,6 +3524,12 @@ impl Root {
                     self.handle_monetization_terms_response(&body, cx);
                     return;
                 }
+                if key.starts_with(server_monetization::ONBOARDING_ACCEPT_TERMS_PREFIX)
+                    || key.starts_with(server_monetization::ONBOARDING_ENABLE_REQUEST_PREFIX)
+                {
+                    self.handle_monetization_onboarding_response(&key, &body, cx);
+                    return;
+                }
                 if key == forum_default_reaction::DEFAULT_REACTION_PATCH_KEY {
                     self.handle_forum_default_reaction_response(&body, cx);
                     return;
@@ -3526,6 +3541,7 @@ impl Root {
                 if key == orb_wallet::TOTAL_REDEEMED_KEY
                     || key == orb_wallet::ACHIEVEMENTS_LIST_KEY
                     || key.starts_with(orb_wallet::ACHIEVEMENTS_CLAIM_PREFIX)
+                    || key.starts_with(orb_wallet::REDEEM_SKU_PREFIX)
                 {
                     self.handle_orb_wallet_response(&key, &body, cx);
                     return;
@@ -3761,6 +3777,11 @@ impl Root {
                     self.activity_shelf_fetched(&key, cx);
                     return;
                 }
+                if key == activity_shelf::MINI_SHELF_COLLECTIONS_KEY {
+                    self.fetched.insert(key, body);
+                    self.activity_voice_banner_fetched(cx);
+                    return;
+                }
                 if key.starts_with("soundboard:") {
                     self.soundboard_fetched(&key, &body, cx);
                     return;
@@ -3918,6 +3939,10 @@ impl Root {
                     self.engagement_fetched(&key, cx);
                     return;
                 }
+                if key.starts_with(server_members::BULK_BAN_PREFIX) {
+                    self.bulk_ban_answered(&key, &body, cx);
+                    return;
+                }
                 if key.starts_with(server_members::MEMBERS_PREFIX) {
                     self.fetched.insert(key.clone(), body.clone());
                     self.members_fetched(&key, cx);
@@ -4042,6 +4067,17 @@ impl Root {
                 if key == saved::SAVED_KEY {
                     self.stores.load_saved(&body);
                 }
+                let body = if key == "user-offer" {
+                    match nitro::normalize_user_offer_payload(&body) {
+                        Some(unwrapped) => unwrapped,
+                        None => {
+                            cx.notify();
+                            return;
+                        }
+                    }
+                } else {
+                    body
+                };
                 self.fetched.insert(key.clone(), body);
                 if key.starts_with(badge_modal::CATALOG_PREFIX) {
                     self.badge_catalog_fetched(&key);
@@ -4599,6 +4635,7 @@ impl Root {
         self.hovered_dm = None;
         self.hovered_rail_dm = None;
         self.hovered_nameplate = None;
+        self.account_panel_hovered = false;
         self.group_header_hover = false;
         self.hovered_welcome = false;
     }
@@ -5003,7 +5040,7 @@ impl Root {
             || self.app_test_mode_modal.take().is_some()
             || self.accept_invite_modal.take().is_some()
             || self.app_widget_state_overlay.take().is_some()
-            || self.forum_tag_editor.take().is_some()
+            || self.close_forum_tag_editor_if_open()
             || self.game_leaderboard_overlay.take().is_some()
             || self.verify_email_modal.take().is_some()
             || self.server_shop_purchase_success.take().is_some()
@@ -5067,9 +5104,18 @@ impl Root {
     fn sync_guild_icon(&mut self, guild_id: Id) {
         let requests = &self.requests;
         let guild = self.stores.guild(guild_id);
-        sync_guild_icon_in(guild, guild_id, &mut self.images, &mut self.requested, |req| {
+        let mut send = |req| {
             let _ = requests.send(req);
-        });
+        };
+        sync_guild_icon_in(guild, guild_id, &mut self.images, &mut self.requested, &mut send);
+        sync_guild_banner_in(
+            guild,
+            guild_id,
+            self.guild,
+            &mut self.images,
+            &mut self.requested,
+            &mut send,
+        );
     }
 
     /// Failed downloads of `key` since it last arrived (harness state lines).
@@ -5548,6 +5594,29 @@ impl Root {
                     .group_hover(group, |style| style.opacity(1.)),
             )
             .into_any_element()
+    }
+
+    fn selectable_author_name(&self, message: &Message) -> AnyElement {
+        let author = &message.author;
+        div()
+            .relative()
+            .child(crate::inline::selectable_label(
+                (message.id, crate::inline::AUTHOR_BLOCK),
+                self.author_selection_name(author),
+                self.selection.clone(),
+                hsla_from(SELECTION),
+            ))
+            .child(self.author_name(format!("author-{}", message.id), author))
+            .into_any_element()
+    }
+
+    fn author_selection_name(&self, author: &User) -> String {
+        self.smyn_plain_name(
+            author,
+            self.guild,
+            plugin_hooks::show_me_your_name::Place::Messages,
+        )
+        .unwrap_or_else(|| self.guild_display_name(author))
     }
 
     fn styled_author_name(&self, key: String, user: &User) -> AnyElement {
@@ -6688,7 +6757,14 @@ impl Root {
         };
         let piece = self.piece(&span, hsla("--channels-default"), size, 500., size);
         inline(vec![piece], px(line)).selectable(
-            (id, crate::inline::TIMESTAMP_BLOCK),
+            (
+                id,
+                if self.compact_messages() {
+                    crate::inline::COMPACT_TIMESTAMP_BLOCK
+                } else {
+                    crate::inline::TIMESTAMP_BLOCK
+                },
+            ),
             self.selection.clone(),
             hsla_from(SELECTION),
         )
@@ -6707,19 +6783,98 @@ impl Root {
         }
     }
 
-    /// The selected text across messages, one block per line.
+    fn update_chat_selection_drag(
+        &mut self,
+        point: gpui::Point<gpui::Pixels>,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let changed = {
+            let mut selection = self.selection.borrow_mut();
+            selection.drag_pointer = Some(point);
+            selection.drag_to_point(point)
+        };
+        if !self.selection_scroll_running
+            && chat_selection_scroll_delta(self.list.viewport_bounds(), point) != px(0.)
+        {
+            self.selection_scroll_running = true;
+            cx.spawn(async move |this, cx| {
+                loop {
+                    cx.background_executor()
+                        .timer(std::time::Duration::from_millis(16))
+                        .await;
+                    let keep_going = this
+                        .update(cx, |this, cx| {
+                            let point = this.selection.borrow().drag_pointer;
+                            if let Some(point) = point {
+                                let delta =
+                                    chat_selection_scroll_delta(this.list.viewport_bounds(), point);
+                                if delta != px(0.) {
+                                    this.selection.borrow_mut().drag_to_point(point);
+                                    this.list.scroll_by(delta);
+                                    cx.notify();
+                                    return true;
+                                }
+                            }
+                            this.selection_scroll_running = false;
+                            false
+                        })
+                        .unwrap_or(false);
+                    if !keep_going {
+                        break;
+                    }
+                }
+            })
+            .detach();
+        }
+        changed
+    }
+
+    /// The selected text across messages, with visible headers and one block per line.
     pub fn selected_text(&self) -> String {
+        use crate::inline::{AUTHOR_BLOCK, COMPACT_TIMESTAMP_BLOCK, TIMESTAMP_BLOCK};
         let selection = self.selection.borrow();
         if let Some(stamp) = selection.selected_timestamp() {
             return stamp;
         }
-        let empty = Vec::new();
-        let messages = self
+        let Some(messages) = self
             .channel
             .and_then(|channel| self.stores.messages.get(&channel))
-            .unwrap_or(&empty);
+        else {
+            return String::new();
+        };
+        let compact = self.compact_messages();
         let mut lines = Vec::new();
-        for message in messages {
+        for row in &self.rows {
+            let Row::Message { index, head } = row else {
+                continue;
+            };
+            let Some(message) = messages.get(*index) else {
+                continue;
+            };
+            if *head || compact {
+                let (name, stamp) = self.chat_header_copy_labels(message, compact);
+                let name = selection.selected_header((message.id, AUTHOR_BLOCK), &name);
+                let stamp = selection.selected_header(
+                    (
+                        message.id,
+                        if compact {
+                            COMPACT_TIMESTAMP_BLOCK
+                        } else {
+                            TIMESTAMP_BLOCK
+                        },
+                    ),
+                    &stamp,
+                );
+                let parts = if compact {
+                    [stamp, name]
+                } else {
+                    [name, stamp]
+                };
+                let header = parts.into_iter().flatten().collect::<Vec<_>>().join(" ");
+                if !header.is_empty() {
+                    lines.push(header);
+                }
+            }
             for (index, block) in parse(&message.content).iter().enumerate() {
                 let text = self.rendered_block_text(block);
                 if let Some((from, to)) = selection.range_in((message.id, index as u32), text.len())
@@ -6733,6 +6888,19 @@ impl Root {
             }
         }
         lines.join("\n")
+    }
+
+    fn chat_header_copy_labels(&self, message: &Message, compact: bool) -> (String, String) {
+        let time = message.local_time();
+        let now = chrono::Local::now();
+        let stamp = plugin_hooks::custom_header_time(time, now, compact).unwrap_or_else(|| {
+            if compact {
+                settings::prefs::clock(&time)
+            } else {
+                header_time(time, now)
+            }
+        });
+        (self.author_selection_name(&message.author), stamp)
     }
 
     /// For test scripts: where the app is now.
@@ -8946,6 +9114,27 @@ impl Root {
         } else {
             (None, None)
         };
+        let guild_banner = guild.and_then(|known| {
+            let hash = known.banner.as_deref()?;
+            let key = format!("guild-banner:{}", known.id);
+            if let Some(image) = self.images.get(&key) {
+                Some(image.clone())
+            } else {
+                self.images.want(key, guild_banner_url(known.id, hash));
+                None
+            }
+        });
+        let has_banner = guild.is_some_and(|known| known.banner.is_some());
+        let header_fg = if has_banner {
+            gpui::rgba(0xffffffff)
+        } else {
+            color("--text-strong")
+        };
+        let header_hover = if has_banner {
+            gpui::rgba(0x00000044)
+        } else {
+            color("--background-mod-subtle")
+        };
         div()
             .parity("sidebar")
             .relative()
@@ -8966,14 +9155,50 @@ impl Root {
             .child(
                 div()
                     .parity_below("guild-header", 1.)
+                    .relative()
                     .flex_none()
-                    .h(px(49.))
-                    .border_b_1()
-                    .border_color(color("--background-mod-subtle"))
+                    .h(px(if has_banner { 130. } else { 49. }))
+                    .when(has_banner, |header| {
+                        // `--custom-guild-banner-height: 130px` (`container_XH4OpX`, modules 182179/486506).
+                        // Inset 1px from the left so the sidebar's 1px border stays visible along the rounded corner.
+                        header.child(
+                            div()
+                                .absolute()
+                                .top_0()
+                                .left(px(1.))
+                                .right_0()
+                                .h(px(130.))
+                                .rounded_tl(px(11.))
+                                .overflow_hidden()
+                                .bg(color("--interactive-background-active"))
+                                .children(guild_banner.map(|image| {
+                                    img(image).size_full().object_fit(gpui::ObjectFit::Cover)
+                                }))
+                                .child(
+                                    div()
+                                        .absolute()
+                                        .top_0()
+                                        .left_0()
+                                        .right_0()
+                                        .h(px(64.))
+                                        .bg(gpui::linear_gradient(
+                                            180.,
+                                            gpui::linear_color_stop(gpui::rgba(0x000000a8), 0.),
+                                            gpui::linear_color_stop(gpui::rgba(0x00000000), 1.),
+                                        )),
+                                ),
+                        )
+                    })
+                    .when(!has_banner, |header| {
+                        header
+                            .border_b_1()
+                            .border_color(color("--background-mod-subtle"))
+                    })
                     .px(px(8.))
                     .pt(px(8.))
                     .child(
                         div()
+                            .relative()
                             .h(px(32.))
                             .flex()
                             .items_center()
@@ -8993,7 +9218,7 @@ impl Root {
                                     .h(px(32.))
                                     .px(px(8.))
                                     .rounded(px(8.))
-                                    .hover(|style| style.bg(color("--background-mod-subtle")))
+                                    .hover(move |style| style.bg(header_hover))
                                     .cursor_pointer()
                                     .on_click(
                                         cx.listener(|this, _, _, cx| this.toggle_guild_menu(cx)),
@@ -9009,7 +9234,7 @@ impl Root {
                                             .text_size(px(16.))
                                             .line_height(px(20.))
                                             .font_weight(FontWeight(600.))
-                                            .text_color(color("--text-strong"))
+                                            .text_color(header_fg)
                                             .child(name),
                                     )
                                     // Open, the chevron points up (`chevron_up` in the capture's header).
@@ -9018,7 +9243,7 @@ impl Root {
                                             gpui::svg()
                                                 .path("icons/chevron_down.svg")
                                                 .size(px(16.))
-                                                .text_color(color("--text-strong"))
+                                                .text_color(header_fg)
                                                 .when(self.guild_menu, |this| {
                                                     this.with_transformation(
                                                         gpui::Transformation::rotate(
@@ -9040,7 +9265,7 @@ impl Root {
                                     .size(px(32.))
                                     .rounded(px(8.))
                                     // `.inviteButton_XH4OpX:hover` (fdfe0d4e5e8803).
-                                    .hover(|style| style.bg(color("--background-mod-subtle")))
+                                    .hover(move |style| style.bg(header_hover))
                                     .cursor_pointer()
                                     .flex()
                                     .items_center()
@@ -9049,7 +9274,10 @@ impl Root {
                                         this.tip = None;
                                         this.header_invite(cx)
                                     }))
-                                    .child(icon("invite", 20., "--text-strong")),
+                                    .child(
+                                        icon("invite", 20., "--text-strong")
+                                            .when(has_banner, |svg| svg.text_color(header_fg)),
+                                    ),
                                 cx,
                             )),
                     ),
@@ -9060,10 +9288,10 @@ impl Root {
             .children(self.guild_guide_rows(cx))
             .children(self.hub_sidebar_action_rows(cx))
             .children(self.boost_progress_row(cx))
-            .children(self.channel_browser_row(cx))
             .when(self.sidebar_has_events(), |sidebar| {
                 sidebar.child(self.guild_events_row(cx))
             })
+            .children(self.channel_browser_row(cx))
             .children(self.member_safety_row(cx))
             .children(self.guild_game_shop_row(cx))
             .when(self.sidebar_has_boosts(), |sidebar| {
@@ -9256,9 +9484,60 @@ impl Root {
                 })
                 .is_some_and(|channel| channel.kind == ChannelKind::Other(13))
         });
+        let quest_bar = self.quest_bar(cx);
+        let activity_panel = self.activity_panel(cx);
+        let clips_panels = self.clips_panels(cx);
+        let music_panels = self.music_controls_panels(cx);
+        let voice_panel = self.voice_panel(cx);
+        let has_upper_panel = quest_bar.is_some()
+            || activity_panel.is_some()
+            || clips_panels.is_some()
+            || !music_panels.is_empty()
+            || voice_panel.is_some();
+        let top_rounded = !has_upper_panel;
+        let light = theme() == Theme::Light;
+        let panel_nameplate =
+            self.account_nameplate(&user, self.account_panel_hovered, top_rounded, false);
+        let has_panel_nameplate = panel_nameplate.is_some();
+        let nameplate_hover = (!plugin_hooks::declutter::hides_nameplate())
+            .then_some(user.nameplate.as_ref())
+            .flatten()
+            .and_then(|plate| plate.background(light))
+            .map(|rgb| gpui::rgba((rgb << 8) | 0x33));
+        let nameplate_neutral = if light {
+            gpui::rgba(0xffffff38)
+        } else {
+            gpui::rgba(0x00000038)
+        };
+        let nameplate_neutral_hover = if light {
+            gpui::rgba(0xffffff54)
+        } else {
+            gpui::rgba(0x00000054)
+        };
+        let plate_pair_hover = nameplate_neutral;
+        let plate_item_hover = nameplate_hover.unwrap_or(nameplate_neutral_hover);
+        let panel_icon_tint = if has_panel_nameplate {
+            if light {
+                gpui::rgba(0x000000e6)
+            } else {
+                gpui::rgba(0xffffffe6)
+            }
+        } else {
+            color("--icon-subtle")
+        };
+        let button_hover = if has_panel_nameplate {
+            plate_item_hover
+        } else {
+            color("--control-secondary-background-hover")
+        };
+        let button_idle_icon = if has_panel_nameplate {
+            panel_icon_tint
+        } else {
+            color("--interactive-text-default")
+        };
         // `button_Y-8oZW.enabled:hover`: `--control-secondary-background-hover` and the hovered text colour, over
         // `background-color .2s ease` (718878).
-        let button = |name: &str| {
+        let button = move |name: &str| {
             div()
                 .id("settings-button")
                 .group("settings-button")
@@ -9267,13 +9546,14 @@ impl Root {
                 .flex()
                 .items_center()
                 .justify_center()
-                .hover(|style| style.bg(color("--control-secondary-background-hover")))
+                .hover(move |style| style.bg(button_hover))
                 .transition(
                     motion::Props::BACKGROUND,
                     motion::css(200., motion::Ease::Ease),
                 )
                 .child(
                     icon(name, 20., "--interactive-text-default")
+                        .text_color(button_idle_icon)
                         .group_hover("settings-button", |style| {
                             style.text_color(color("--interactive-text-hover"))
                         }),
@@ -9283,14 +9563,26 @@ impl Root {
         // pair both take `--background-mod-muted`, the one under it `--interactive-background-selected` and the hovered
         // text colour; when muted (`redGlow_Y-8oZW`) the hovered one is `--opacity-red-24` instead. Open audio
         // popouts keep `.popoutOpen_gKpIZP` applied on both the pair and the chevron (993382 / 718878).
-        let audio_look = |this: gpui::Stateful<gpui::Div>,
-                          muted: bool,
-                          parent: &'static str,
-                          open: bool,
-                          is_chevron: bool| {
+        let audio_look = move |this: gpui::Stateful<gpui::Div>,
+                               muted: bool,
+                               parent: &'static str,
+                               open: bool,
+                               is_chevron: bool| {
             if muted {
                 this.bg(color("--background-voice-muted"))
                     .hover(|style| style.bg(color("--opacity-red-24")))
+            } else if has_panel_nameplate {
+                if open {
+                    this.bg(if is_chevron {
+                        plate_item_hover
+                    } else {
+                        plate_pair_hover
+                    })
+                    .hover(move |style| style.bg(plate_item_hover))
+                } else {
+                    this.group_hover(parent, move |style| style.bg(plate_pair_hover))
+                        .hover(move |style| style.bg(plate_item_hover))
+                }
             } else if open {
                 this.bg(color(if is_chevron {
                     "--interactive-background-selected"
@@ -9340,11 +9632,11 @@ impl Root {
                 anim,
                 Some(state),
                 20.,
-                color(match (muted, hovered) {
-                    (true, _) => "--icon-voice-muted",
-                    (false, true) => "--interactive-text-hover",
-                    (false, false) => "--icon-subtle",
-                }),
+                match (muted, hovered) {
+                    (true, _) => color("--icon-voice-muted"),
+                    (false, true) => color("--interactive-text-hover"),
+                    (false, false) => panel_icon_tint,
+                },
                 anim == lottie_icon::Anim::Microphone && ptt_indicator,
             ))
             .when(
@@ -9375,12 +9667,12 @@ impl Root {
                 audio_menu::Side::Output => ("headphones-chevron", "headphones-pair"),
             };
             let open = audio_menu_side == Some(side);
-            let chevron_tint = if muted {
-                "--icon-voice-muted"
+            let chevron_color = if muted {
+                color("--icon-voice-muted")
             } else if open {
-                "--interactive-text-hover"
+                color("--interactive-text-hover")
             } else {
-                "--icon-subtle"
+                panel_icon_tint
             };
             audio_look(div().id(probe), muted, parent, open, true)
                 .relative()
@@ -9394,15 +9686,18 @@ impl Root {
                 .flex()
                 .items_center()
                 .justify_center()
-                .child(icon(
-                    if open {
-                        "clips_chevron_up"
-                    } else {
-                        "audio_chevron"
-                    },
-                    12.,
-                    chevron_tint,
-                ))
+                .child(
+                    icon(
+                        if open {
+                            "clips_chevron_up"
+                        } else {
+                            "audio_chevron"
+                        },
+                        12.,
+                        "--icon-subtle",
+                    )
+                    .text_color(chevron_color),
+                )
         };
         let mic_muted = self.engine_mute();
         let show_audio_menus = !plugin_hooks::declutter::hides_audio_menus();
@@ -9414,10 +9709,24 @@ impl Root {
         let random_voice_btn = self.random_voice_button(cx);
         let extra = if game_toggle.is_some() { 40. } else { 0. }
             + if random_voice_btn.is_some() { 40. } else { 0. };
-        let account_hovered = motion::hovered(motion::key("panel-who-roll"));
+        let account_hovered =
+            self.account_panel_hovered || motion::hovered(motion::key("panel-who-roll"));
+        let account_hover_bg = if has_panel_nameplate {
+            plate_item_hover
+        } else {
+            color("--background-mod-normal")
+        };
         let row = div()
+            .id("user-panel-row")
             .relative()
             .h(px(56.))
+            .rounded_b(px(7.))
+            .when(top_rounded, |this| this.rounded_t(px(7.)))
+            .overflow_hidden()
+            .on_hover(cx.listener(|this, inside: &bool, _, cx| {
+                this.account_panel_hover(*inside, cx);
+            }))
+            .children(panel_nameplate)
             .flex()
             .items_center()
             .pl(px(11.))
@@ -9433,7 +9742,7 @@ impl Root {
                     .top(px(6.))
                     .h(px(42.))
                     .rounded(px(4.))
-                    .hover(|style| style.bg(color("--background-mod-normal")))
+                    .hover(move |style| style.bg(account_hover_bg))
                     .transition(
                         motion::Props::BACKGROUND,
                         motion::css(200., motion::Ease::Ease),
@@ -9801,11 +10110,11 @@ impl Root {
             .flex_col()
             .children(settings::client_theme::panels_cover())
             .child(measure)
-            .children(self.quest_bar(cx))
-            .children(self.activity_panel(cx))
-            .children(self.clips_panels(cx))
-            .children(self.music_controls_panels(cx))
-            .children(self.voice_panel(cx))
+            .children(quest_bar)
+            .children(activity_panel)
+            .children(clips_panels)
+            .children(music_panels)
+            .children(voice_panel)
             .child(row)
     }
 
@@ -12817,7 +13126,7 @@ impl Root {
             Row::PostActions => self.forum_post_actions(cx),
             Row::Blocked { first, count, kind } => self.blocked_row(*first, *count, *kind, cx),
             Row::Welcome => if self.voice_view_open() {
-                self.voice_welcome()
+                self.voice_welcome(cx)
             } else if let Some(thread) = self.current_thread() {
                 Some(self.thread_welcome(&thread))
             } else if self.current_dm().is_none() {
@@ -13447,10 +13756,7 @@ impl Root {
                                                                         ),
                                                                     )
                                                                     .line_height(px(22.))
-                                                                    .child(self.author_name(
-                                                                        format!("author-{id}"),
-                                                                        &message.author,
-                                                                    )),
+                                                                    .child(self.selectable_author_name(message)),
                                                                 cx,
                                                             ),
                                                         ),
@@ -13549,10 +13855,7 @@ impl Root {
                                                         "--text-strong",
                                                     ))
                                                     .line_height(px(22.))
-                                                    .child(self.author_name(
-                                                        format!("author-{id}"),
-                                                        &message.author,
-                                                    )),
+                                                    .child(self.selectable_author_name(message)),
                                                 cx,
                                             ),
                                         ),
@@ -15420,6 +15723,23 @@ fn pill(padding: f32, radius: f32, background: &str) -> BoxStyle {
 }
 
 /// `<t:...>` styles, formatted for en-US as the official client does.
+fn chat_selection_scroll_delta(
+    view: gpui::Bounds<gpui::Pixels>,
+    point: gpui::Point<gpui::Pixels>,
+) -> gpui::Pixels {
+    if view.size.height <= px(0.) {
+        return px(0.);
+    }
+    let edge = px(28.);
+    if point.y < view.top() + edge {
+        -((view.top() + edge - point.y).min(px(24.)))
+    } else if point.y > view.bottom() - edge {
+        (point.y - (view.bottom() - edge)).min(px(24.))
+    } else {
+        px(0.)
+    }
+}
+
 fn format_timestamp(unix: i64, style: char) -> String {
     let Some(time) = chrono::DateTime::from_timestamp(unix, 0) else {
         return unix.to_string();
@@ -16724,7 +17044,16 @@ impl Render for Root {
                         && bans.open.is_some()
                     {
                         bans.open = None;
+                    } else if this.server_settings_dirty(cx) {
+                        // Keep settings open while unsaved changes exist (including Onboarding Edit mode).
                     } else {
+                        if this
+                            .server_settings
+                            .as_ref()
+                            .is_some_and(|open| open.page == server_settings::Page::Onboarding)
+                        {
+                            this.onboarding_leave(cx);
+                        }
                         this.server_settings = None;
                     }
                     cx.notify();
@@ -17096,32 +17425,10 @@ impl Render for Root {
                                     if this.sidebar_chat_resizing() {
                                         this.sidebar_chat_resize_move(event, cx);
                                     }
-                                    if this.selection.borrow().is_dragging() {
-                                        let mut changed = this
-                                            .selection
-                                            .borrow_mut()
-                                            .drag_to_point(event.position);
-                                        let bounds = this.list.viewport_bounds();
-                                        if bounds.size.height > px(0.) {
-                                            let edge = px(28.);
-                                            let delta = if event.position.y < bounds.top() + edge {
-                                                -((bounds.top() + edge - event.position.y)
-                                                    .min(px(24.)))
-                                            } else if event.position.y > bounds.bottom() - edge {
-                                                (event.position.y - (bounds.bottom() - edge))
-                                                    .min(px(24.))
-                                            } else {
-                                                px(0.)
-                                            };
-                                            if delta != px(0.) {
-                                                this.list.scroll_by(delta);
-                                                changed = true;
-                                                cx.notify();
-                                            }
-                                        }
-                                        if changed {
-                                            window.refresh();
-                                        }
+                                    if this.selection.borrow().is_dragging()
+                                        && this.update_chat_selection_drag(event.position, cx)
+                                    {
+                                        window.refresh();
                                     }
                                 });
                             },
@@ -18811,6 +19118,10 @@ pub(super) fn guild_icon_url(guild_id: Id, hash: &str) -> String {
     format!("https://cdn.discordapp.com/icons/{guild_id}/{hash}.webp?size=96")
 }
 
+pub(super) fn guild_banner_url(guild_id: Id, hash: &str) -> String {
+    format!("https://cdn.discordapp.com/banners/{guild_id}/{hash}.webp?size=512")
+}
+
 fn request_image_in(
     images: &mut image_retry::Images,
     requested: &mut HashSet<String>,
@@ -18840,6 +19151,35 @@ fn request_image_in(
     }
 }
 
+fn sync_guild_asset_in(
+    key: String,
+    url: Option<String>,
+    track_untracked: bool,
+    images: &mut image_retry::Images,
+    requested: &mut HashSet<String>,
+    send: impl FnMut(Request),
+) {
+    let tracked = track_untracked
+        || images.remembered_url(&key).is_some()
+        || requested.contains(&key);
+    match url {
+        Some(url) if tracked => {
+            if images.remembered_url(&key) != Some(url.as_str()) {
+                images.retries.forget(&key);
+                requested.remove(&key);
+                request_image_in(images, requested, send, key, url);
+            } else if !images.contains_key(&key) {
+                request_image_in(images, requested, send, key, url);
+            }
+        }
+        Some(_) => {}
+        None => {
+            images.invalidate(&key);
+            requested.remove(&key);
+        }
+    }
+}
+
 fn sync_guild_icon_in(
     guild: Option<&Guild>,
     guild_id: Id,
@@ -18851,21 +19191,53 @@ fn sync_guild_icon_in(
     let url = guild
         .and_then(|known| known.icon.as_deref())
         .map(|hash| guild_icon_url(guild_id, hash));
-    match url {
-        Some(url) => {
-            if images.remembered_url(&key) != Some(url.as_str()) {
-                images.retries.forget(&key);
-                requested.remove(&key);
-                request_image_in(images, requested, send, key, url);
-            } else if !images.contains_key(&key) {
-                request_image_in(images, requested, send, key, url);
-            }
-        }
-        None => {
-            images.invalidate(&key);
-            requested.remove(&key);
-        }
+    sync_guild_asset_in(key, url, true, images, requested, send);
+}
+
+fn sync_guild_banner_in(
+    guild: Option<&Guild>,
+    guild_id: Id,
+    active_guild: Option<Id>,
+    images: &mut image_retry::Images,
+    requested: &mut HashSet<String>,
+    send: impl FnMut(Request),
+) {
+    let key = format!("guild-banner:{guild_id}");
+    let url = guild
+        .and_then(|known| known.banner.as_deref())
+        .map(|hash| guild_banner_url(guild_id, hash));
+    sync_guild_asset_in(
+        key,
+        url,
+        active_guild == Some(guild_id),
+        images,
+        requested,
+        send,
+    );
+}
+
+/// Unwraps `Request::Rest`'s `{"ok", "status", "body"}` envelope (`net.rs`).
+/// Also tolerates raw unwrapped JSON payloads in unit tests.
+pub(super) fn unwrap_rest_response(envelope: &serde_json::Value) -> (bool, &serde_json::Value) {
+    if let Some(ok) = envelope.get("ok").and_then(serde_json::Value::as_bool) {
+        let inner = envelope.get("body").unwrap_or(&serde_json::Value::Null);
+        let status_bad = envelope
+            .get("status")
+            .and_then(serde_json::Value::as_u64)
+            .is_some_and(|s| s >= 400);
+        return (ok && !status_bad, inner);
     }
+    let failed = envelope.is_null()
+        || envelope
+            .get("error")
+            .is_some_and(serde_json::Value::is_string)
+        || envelope
+            .get("status")
+            .and_then(serde_json::Value::as_u64)
+            .is_some_and(|s| s >= 400)
+        || envelope.get("code").is_some();
+    let inner = envelope.get("body").unwrap_or(envelope);
+    (!failed, inner)
 }
 
 #[cfg(test)]
@@ -19059,6 +19431,82 @@ mod tests {
     }
 
     #[test]
+    fn sync_guild_banner_fetches_updates_and_clears_removed_banner() {
+        let mut stores = dc_state::Stores::default();
+        let mut images = super::image_retry::Images::default();
+        let mut requested = std::collections::HashSet::new();
+        let sync = |stores: &dc_state::Stores,
+                    active_guild: Option<dc_state::Id>,
+                    images: &mut super::image_retry::Images,
+                    requested: &mut std::collections::HashSet<String>| {
+            let mut sent = Vec::new();
+            super::sync_guild_banner_in(stores.guild(555), 555, active_guild, images, requested, |req| {
+                if let super::Request::Image { key, url } = req {
+                    sent.push((key, url));
+                } else {
+                    panic!("unexpected non-Image request");
+                }
+            });
+            sent
+        };
+
+        stores.dispatch(
+            "GUILD_CREATE",
+            &serde_json::json!({
+                "id": "555",
+                "name": "Banner Guild",
+                "banner": "ban_v1",
+                "channels": [],
+                "roles": []
+            }),
+        );
+        // Untracked/unopened guild banners are not eagerly fetched on GUILD_CREATE.
+        assert!(sync(&stores, None, &mut images, &mut requested).is_empty());
+
+        // Viewing the guild triggers the fetch for its current banner.
+        assert_eq!(
+            sync(&stores, Some(555), &mut images, &mut requested),
+            vec![(
+                "guild-banner:555".to_owned(),
+                "https://cdn.discordapp.com/banners/555/ban_v1.webp?size=512".to_owned()
+            )]
+        );
+        let ban_v1 = std::sync::Arc::new(gpui::Image::from_bytes(gpui::ImageFormat::Png, vec![2; 32]));
+        images.insert("guild-banner:555".to_owned(), ban_v1);
+
+        // Even after switching away, updating the banner re-fetches because it is tracked.
+        stores.dispatch(
+            "GUILD_UPDATE",
+            &serde_json::json!({
+                "id": "555",
+                "name": "Banner Guild",
+                "banner": "ban_v2"
+            }),
+        );
+        assert_eq!(
+            sync(&stores, None, &mut images, &mut requested),
+            vec![(
+                "guild-banner:555".to_owned(),
+                "https://cdn.discordapp.com/banners/555/ban_v2.webp?size=512".to_owned()
+            )]
+        );
+
+        // Clearing the banner clears cached/remembered state.
+        stores.dispatch(
+            "GUILD_UPDATE",
+            &serde_json::json!({
+                "id": "555",
+                "name": "Banner Guild",
+                "banner": null
+            }),
+        );
+        assert!(sync(&stores, Some(555), &mut images, &mut requested).is_empty());
+        assert!(!requested.contains("guild-banner:555"));
+        assert!(!images.contains_key("guild-banner:555"));
+        assert_eq!(images.remembered_url("guild-banner:555"), None);
+    }
+
+    #[test]
     fn sidebar_width_cap_scales_with_viewport_and_clamps() {
         assert_eq!(super::Root::sidebar_width_cap(0.), 432.);
         assert_eq!(super::Root::sidebar_width_cap(500.), 264.);
@@ -19091,5 +19539,47 @@ mod tests {
             "https://cdn.discordapp.com/attachments/1/2/a.png".to_owned(),
         );
         assert_eq!(sent.len(), 1);
+    }
+
+    #[test]
+    fn unwrap_rest_response_handles_envelopes_and_unwrapped_bodies() {
+        use serde_json::{Value, json};
+
+        let ok_body = json!({"ok": true, "status": 200, "body": {"id": "1"}});
+        assert_eq!(
+            super::unwrap_rest_response(&ok_body),
+            (true, &json!({"id": "1"}))
+        );
+
+        let ok_empty = json!({"ok": true, "status": 200, "body": null});
+        assert_eq!(super::unwrap_rest_response(&ok_empty), (true, &Value::Null));
+
+        let http_err =
+            json!({"ok": false, "status": 400, "body": {"code": 50035, "message": "Invalid"}});
+        assert_eq!(
+            super::unwrap_rest_response(&http_err),
+            (false, &json!({"code": 50035, "message": "Invalid"}))
+        );
+
+        let transport_err = json!({"ok": false, "status": 0, "body": null});
+        assert_eq!(
+            super::unwrap_rest_response(&transport_err),
+            (false, &Value::Null)
+        );
+
+        let refused = json!({"ok": false, "status": 0, "body": null, "refused": true});
+        assert_eq!(super::unwrap_rest_response(&refused), (false, &Value::Null));
+
+        let raw_ok = json!({"id": "1"});
+        assert_eq!(super::unwrap_rest_response(&raw_ok), (true, &raw_ok));
+
+        let raw_code = json!({"code": 50013});
+        assert_eq!(super::unwrap_rest_response(&raw_code), (false, &raw_code));
+
+        let raw_status = json!({"status": 403, "body": {"message": "no"}});
+        assert_eq!(
+            super::unwrap_rest_response(&raw_status),
+            (false, &json!({"message": "no"}))
+        );
     }
 }

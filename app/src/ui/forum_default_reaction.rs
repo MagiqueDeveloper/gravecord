@@ -88,8 +88,8 @@ impl Root {
             return;
         };
         modal.saving = false;
-        let failed = body["error"].is_string() || body["status"].as_u64().is_some_and(|s| s >= 400);
-        if failed {
+        let (ok, _) = super::unwrap_rest_response(body);
+        if !ok {
             modal.failed = true;
         } else {
             self.forum_default_reaction_modal = None;

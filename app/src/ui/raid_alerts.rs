@@ -290,14 +290,16 @@ impl Root {
         body: &Value,
         cx: &mut Context<Self>,
     ) {
-        let failed = body["error"].is_string() || body["status"].as_u64().is_some_and(|s| s >= 400);
+        let (ok, inner) = super::unwrap_rest_response(body);
+        let failed = !ok;
         if key == INCIDENT_ACTIONS_KEY {
             if let Some(modal) = self.security_actions_modal.as_mut() {
                 modal.busy = false;
                 if failed {
                     modal.error = Some(
-                        body["body"]["message"]
+                        inner["message"]
                             .as_str()
+                            .filter(|s| !s.is_empty())
                             .unwrap_or_else(|| dc_intl::t("5mlOCW"))
                             .to_owned(),
                     );
@@ -317,8 +319,13 @@ impl Root {
             }
             cx.notify();
         } else if key == FALSE_ALARM_KEY {
-            if !failed
-                && let Some(guild_id) = self.guild
+            if failed {
+                let msg = inner["message"]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| dc_intl::t("5mlOCW"));
+                self.put_app_toast(msg.to_owned(), false, cx);
+            } else if let Some(guild_id) = self.guild
                 && let Some(guild) = self.stores.guilds.iter_mut().find(|g| g.id == guild_id)
             {
                 guild.raid_detected_at = None;

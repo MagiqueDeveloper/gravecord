@@ -3109,6 +3109,33 @@ impl Root {
         });
     }
 
+    /// Filters `role_members` by the `"Search Members"` input against display name, username, global name, and nick.
+    fn filter_role_members<'a, F>(
+        members: &'a [dc_state::User],
+        nick_of: F,
+        query: &str,
+    ) -> Vec<&'a dc_state::User>
+    where
+        F: Fn(Id) -> Option<&'a str>,
+    {
+        let q = query.trim().to_lowercase();
+        if q.is_empty() {
+            return members.iter().collect();
+        }
+        members
+            .iter()
+            .filter(|user| {
+                user.display_name().to_lowercase().contains(&q)
+                    || user.username.to_lowercase().contains(&q)
+                    || user
+                        .global_name
+                        .as_deref()
+                        .is_some_and(|name| name.to_lowercase().contains(&q))
+                    || nick_of(user.id).is_some_and(|nick| nick.to_lowercase().contains(&q))
+            })
+            .collect()
+    }
+
     /// Manage Members (`xz`): search, Add Members, the members with the role or the empty line.
     fn role_members_tab(
         &self,
@@ -3134,6 +3161,12 @@ impl Root {
         else {
             return div().into_any_element();
         };
+        let member_query = state.member_search.read(cx).text().trim().to_owned();
+        let filtered = Self::filter_role_members(
+            members,
+            |uid| self.stores.members.get(guild, uid).and_then(|m| m.nick.as_deref()),
+            &member_query,
+        );
         div()
             .flex()
             .flex_col()
@@ -3209,7 +3242,7 @@ impl Root {
                     )
                 },
             )
-            .when(members.is_empty(), |this| {
+            .when(filtered.is_empty(), |this| {
                 this.child(
                     div()
                         .mt(px(32.))
@@ -3224,9 +3257,11 @@ impl Root {
                                 .line_height(px(18.))
                                 .font_weight(FontWeight(500.))
                                 .text_color(color("--text-muted"))
-                                // `xB`: a locked list drops the Add members link (its hook renders nothing).
-                                .when(members_locked, |this| this.child("No members were found. "))
-                                .when(!members_locked, |this| {
+                                // `xB`: a locked list (or non-empty search) drops the Add members link (its hook renders nothing).
+                                .when(members_locked || !member_query.is_empty(), |this| {
+                                    this.child("No members were found. ")
+                                })
+                                .when(!members_locked && member_query.is_empty(), |this| {
                                     this.child(self.text_with_link(
                                         "server-role-members-empty",
                                         "No members were found. ",
@@ -3241,7 +3276,7 @@ impl Root {
                         ),
                 )
             })
-            .children(members.iter().enumerate().map(|(index, user)| {
+            .children(filtered.iter().enumerate().map(|(index, user)| {
                 let id = user.id;
                 let picture = self.images.get(&super::avatar_source(user).0).cloned();
                 // `memberRow_mssHMP`: 24px under the search, a 24px avatar, name, tag, and the X on hover.
@@ -3569,5 +3604,46 @@ mod tests {
         assert_eq!(gradient_stop_label(0, 2), "Custom Gradient Start Color");
         assert_eq!(gradient_stop_label(1, 2), "Custom Gradient End Color");
         assert_eq!(gradient_stop_label(2, 3), "Custom Gradient Color 3");
+    }
+
+    #[test]
+    fn filter_role_members_matches_username_global_name_and_nick() {
+        let alice = dc_state::User {
+            id: 1,
+            username: "alice_dev".to_owned(),
+            global_name: Some("Alice Wonder".to_owned()),
+            ..Default::default()
+        };
+        let bob = dc_state::User {
+            id: 2,
+            username: "bob_ops".to_owned(),
+            global_name: Some("Bob Builder".to_owned()),
+            ..Default::default()
+        };
+        let members = vec![alice, bob];
+        let nick_of = |uid: Id| (uid == 2).then_some("CaptainBob");
+
+        assert_eq!(
+            Root::filter_role_members(&members, nick_of, "")
+                .into_iter()
+                .map(|u| u.id)
+                .collect::<Vec<_>>(),
+            vec![1, 2]
+        );
+        assert_eq!(
+            Root::filter_role_members(&members, nick_of, "wonder")
+                .into_iter()
+                .map(|u| u.id)
+                .collect::<Vec<_>>(),
+            vec![1]
+        );
+        assert_eq!(
+            Root::filter_role_members(&members, nick_of, "captain")
+                .into_iter()
+                .map(|u| u.id)
+                .collect::<Vec<_>>(),
+            vec![2]
+        );
+        assert!(Root::filter_role_members(&members, nick_of, "nobody").is_empty());
     }
 }

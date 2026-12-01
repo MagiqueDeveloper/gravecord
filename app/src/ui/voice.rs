@@ -181,14 +181,7 @@ static VOICE_GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::Atomi
 
 impl Root {
     fn voice_flags(&self) -> u64 {
-        let allowed = match self
-            .setting_choices
-            .get("clips_allow_voice_recording_setting")
-        {
-            Some(super::settings::Choice::On(on)) => *on,
-            // The captured Data & Privacy page has it on.
-            _ => true,
-        };
+        let allowed = self.pref_on("clips_allow_voice_recording_setting", true);
         if allowed { ALLOW_VOICE_RECORDING } else { 0 }
     }
 

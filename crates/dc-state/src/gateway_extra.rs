@@ -80,12 +80,14 @@ impl Stores {
     /// `USER_UPDATE`: the account's own user object changed (name, avatar, banner, flags, premium). The cached copy
     /// every list reads is replaced too, and the private half the account settings read is refreshed.
     pub(crate) fn user_update(&mut self, data: &Value) {
-        let Some(user) = User::from_value(data) else {
+        let Some(incoming) = User::from_value(data) else {
             return;
         };
-        if self.current_user.as_ref().map(|me| me.id) != Some(user.id) {
+        let Some(prev) = self.current_user.as_ref().filter(|me| me.id == incoming.id) else {
             return;
-        }
+        };
+        let mut user = prev.clone();
+        user.merge_value(data);
         let mine: Id = user.id;
         self.current_user = Some(user.clone());
         self.users.insert(mine, user);
@@ -255,5 +257,54 @@ mod tests {
         );
         assert_eq!(stores.current_user.as_ref().unwrap().username, "new");
         assert!(!stores.users.contains_key(&11));
+    }
+
+    #[test]
+    fn user_update_preserves_nameplate_when_collectibles_omitted_and_clears_when_null() {
+        let mut stores = Stores::default();
+        stores.dispatch(
+            "READY",
+            &json!({
+                "user": {
+                    "id": "10",
+                    "username": "old",
+                    "discriminator": "0",
+                    "collectibles": {
+                        "nameplate": {
+                            "sku_id": "99",
+                            "asset": "nameplates/starlight/",
+                            "label": "Starlight",
+                            "palette": "cobalt"
+                        }
+                    }
+                },
+                "guilds": [],
+                "private_channels": [],
+            }),
+        );
+        assert_eq!(
+            stores
+                .current_user
+                .as_ref()
+                .and_then(|u| u.nameplate.as_ref())
+                .map(|n| n.sku_id),
+            Some(99)
+        );
+
+        // Partial USER_UPDATE without `collectibles` keeps existing nameplate intact.
+        stores.dispatch(
+            "USER_UPDATE",
+            &json!({"id": "10", "username": "renamed", "discriminator": "0"}),
+        );
+        let kept = stores.current_user.as_ref().unwrap();
+        assert_eq!(kept.username, "renamed");
+        assert_eq!(kept.nameplate.as_ref().map(|n| n.sku_id), Some(99));
+
+        // Explicit `collectibles: { nameplate: null }` clears it.
+        stores.dispatch(
+            "USER_UPDATE",
+            &json!({"id": "10", "username": "renamed", "discriminator": "0", "collectibles": {"nameplate": null}}),
+        );
+        assert!(stores.current_user.as_ref().unwrap().nameplate.is_none());
     }
 }

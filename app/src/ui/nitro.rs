@@ -10,12 +10,59 @@ use super::{Root, color, icon};
 use crate::net::Request;
 use dc_state::premium::{self, Plan, PremiumType, Price, sku};
 use gpui::{
-    AnyElement, Context, FontWeight, Hsla, IntoElement, ScrollHandle, Window, canvas, div, img,
-    linear_color_stop, linear_gradient, prelude::*, px, rgba,
+    AnyElement, Context, FontWeight, Hsla, IntoElement, ScrollHandle, SharedString, Window, canvas,
+    div, img, linear_color_stop, linear_gradient, prelude::*, px, rgba,
 };
 use serde_json::Value;
 use std::cell::Cell;
 use std::rc::Rc;
+
+const YOUTUBE_PROMO_TERMS_URL: &str = "https://support.discord.com/hc/en-us/articles/39188406147479-Nitro-Rewards#h_01M28JF5GNHD4FAYCE01XS5GA1";
+
+#[derive(Clone, Copy)]
+enum BentoAction {
+    ThirdPartyPromo(super::third_party_promos::PartnerId),
+    Quests,
+    Profiles,
+    Appearance,
+}
+
+/// Unwraps `Request::Rest` responses (`{"ok", "status", "body"}`) for `"user-offer"`.
+pub(in crate::ui) fn normalize_user_offer_payload(body: &Value) -> Option<Value> {
+    if body.get("ok").is_some() && body.get("body").is_some() {
+        (body["ok"] == true).then(|| body["body"].clone())
+    } else {
+        Some(body.clone())
+    }
+}
+
+fn user_offer_discount(offer: &Value) -> Option<&Value> {
+    offer
+        .get("user_discount_offer")
+        .and_then(|d| d.get("discount"))
+        .filter(|v| v.is_object())
+        .or_else(|| offer.get("discount").filter(|v| v.is_object()))
+}
+
+fn user_offer_trial(offer: &Value) -> Option<&Value> {
+    offer
+        .get("user_trial_offer")
+        .and_then(|t| t.get("subscription_trial"))
+        .filter(|v| v.is_object())
+        .or_else(|| offer.get("subscription_trial").filter(|v| v.is_object()))
+}
+
+fn user_offer_discount_expires_at(offer: &Value) -> Option<&str> {
+    offer["user_discount_offer"]["expires_at"]
+        .as_str()
+        .or_else(|| offer["expires_at"].as_str())
+}
+
+fn user_offer_trial_expires_at(offer: &Value) -> Option<&str> {
+    offer["user_trial_offer"]["expires_at"]
+        .as_str()
+        .or_else(|| offer["expires_at"].as_str())
+}
 
 pub(in crate::ui) mod home;
 mod perk_card;
@@ -548,6 +595,12 @@ pub(super) fn format_nitro_terms(kind: &NitroTermsKind) -> gpui::StyledText {
     gpui::StyledText::new(text).with_highlights(highlights)
 }
 
+fn offer_expired(expires_at: Option<&str>) -> bool {
+    expires_at
+        .and_then(|iso| chrono::DateTime::parse_from_rfc3339(iso).ok())
+        .is_some_and(|dt| dt.with_timezone(&chrono::Utc) <= chrono::Utc::now())
+}
+
 impl Root {
     /// Resolves the `222719` trial/discount terms line for a plan card (`sku::TIER_0` or `sku::TIER_2`).
     pub(super) fn plan_card_terms(&self, sku_id: u64) -> Option<NitroTermsKind> {
@@ -576,7 +629,9 @@ impl Root {
                 });
             }
             if let Some(offer) = self.fetched.get("user-offer")
-                && let Some(pct) = offer["discount"]["amount"].as_u64()
+                && !offer_expired(user_offer_discount_expires_at(offer))
+                && let Some(discount) = user_offer_discount(offer)
+                && let Some(pct) = discount["amount"].as_u64()
             {
                 let is_yearly_t2 = sub
                     .premium_item()
@@ -594,10 +649,7 @@ impl Root {
                         renewal_date,
                     });
                 }
-                let num_months = offer["discount"]["user_usage_limit"]
-                    .as_u64()
-                    .unwrap_or(1)
-                    .max(1) as u32;
+                let num_months = discount["user_usage_limit"].as_u64().unwrap_or(1).max(1) as u32;
                 return Some(NitroTermsKind::ActiveMonthlyDiscount {
                     percent: pct as u32,
                     regular_price,
@@ -608,11 +660,11 @@ impl Root {
         if sku_id == sku::TIER_2
             && let Some(offer) = self.fetched.get("user-offer")
         {
-            if let Some(pct) = offer["discount"]["amount"].as_u64() {
-                let num_months = offer["discount"]["user_usage_limit"]
-                    .as_u64()
-                    .unwrap_or(1)
-                    .max(1) as u32;
+            if !offer_expired(user_offer_discount_expires_at(offer))
+                && let Some(discount) = user_offer_discount(offer)
+                && let Some(pct) = discount["amount"].as_u64()
+            {
+                let num_months = discount["user_usage_limit"].as_u64().unwrap_or(1).max(1) as u32;
                 let base_cents = self
                     .plan_price(sku_id, false)
                     .map(|p| p.amount)
@@ -626,8 +678,11 @@ impl Root {
                     regular_price,
                 });
             }
-            if offer.get("subscription_trial").is_some() || offer.get("user_trial_offer").is_some()
-            {
+            let has_trial = user_offer_trial(offer).is_some()
+                || offer
+                    .get("user_trial_offer")
+                    .is_some_and(|v| !v.is_null());
+            if has_trial && !offer_expired(user_offer_trial_expires_at(offer)) {
                 return Some(NitroTermsKind::EligibleTrial {
                     plan_name: "Nitro".to_owned(),
                     duration: "1 month".to_owned(),
@@ -1150,10 +1205,29 @@ impl Root {
                         } else {
                             dc_intl::tr(link)
                         };
-                        div().text_color(color("--text-link")).child(link_label)
+                        let url = (item.id == "bento-youtube").then_some(YOUTUBE_PROMO_TERMS_URL);
+                        div()
+                            .id(SharedString::from(format!("{}-link", item.id)))
+                            .text_color(color("--text-link"))
+                            .when_some(url, |d, url| {
+                                d.cursor_pointer()
+                                    .hover(|s| s.underline())
+                                    .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| {
+                                        cx.stop_propagation();
+                                    })
+                                    .on_click(cx.listener(move |_, _, _, cx| {
+                                        cx.stop_propagation();
+                                        cx.open_url(url);
+                                    }))
+                            })
+                            .child(link_label)
                     })),
             )
             .children(item.button.map(|label| {
+                let clickable = matches!(
+                    item.id,
+                    "bento-youtube" | "bento-cod" | "bento-orbs" | "bento-style" | "bento-space"
+                );
                 div()
                     .mt(px(24.))
                     .h(px(40.))
@@ -1162,6 +1236,10 @@ impl Root {
                     .w_auto()
                     .self_start()
                     .bg(color("--control-secondary-background-default"))
+                    .when(clickable, |d| {
+                        d.cursor_pointer()
+                            .hover(|s| s.bg(color("--control-secondary-background-hover")))
+                    })
                     .flex()
                     .items_center()
                     .text_size(px(16.))
@@ -1182,19 +1260,31 @@ impl Root {
                     .size_full()
                     .object_fit(gpui::ObjectFit::Cover)
             }));
-        let promo_partner = match item.id {
-            "bento-youtube" => Some(super::third_party_promos::PartnerId::YouTube),
-            "bento-cod" => Some(super::third_party_promos::PartnerId::CallOfDuty),
+        let bento_action = match item.id {
+            "bento-youtube" => Some(BentoAction::ThirdPartyPromo(
+                super::third_party_promos::PartnerId::YouTube,
+            )),
+            "bento-cod" => Some(BentoAction::ThirdPartyPromo(
+                super::third_party_promos::PartnerId::CallOfDuty,
+            )),
+            "bento-orbs" => Some(BentoAction::Quests),
+            "bento-style" => Some(BentoAction::Profiles),
+            "bento-space" => Some(BentoAction::Appearance),
             _ => None,
         };
         div()
             .id(item.id)
             .relative()
             .flex_none()
-            .when_some(promo_partner, |el, partner| {
+            .when_some(bento_action, |el, action| {
                 el.cursor_pointer()
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.open_third_party_promo_modal(partner, cx);
+                    .on_click(cx.listener(move |this, _, _, cx| match action {
+                        BentoAction::ThirdPartyPromo(partner) => {
+                            this.open_third_party_promo_modal(partner, cx);
+                        }
+                        BentoAction::Quests => this.open_quests(cx),
+                        BentoAction::Profiles => this.open_profile_editor(cx),
+                        BentoAction::Appearance => this.open_settings_section("Appearance", cx),
                     }))
             })
             .rounded(px(16.))
@@ -2874,5 +2964,59 @@ mod tests {
             two,
             dc_intl::format("c7ETJH", &[("username", "Alice".into())])
         );
+    }
+
+    #[test]
+    fn user_offer_wrapper_normalization_and_nested_parsing() {
+        let raw_discount = serde_json::json!({
+            "user_discount_offer": {
+                "id": "d1",
+                "expires_at": "2099-01-01T00:00:00Z",
+                "discount": { "amount": 30, "user_usage_limit": 2 }
+            }
+        });
+        let rest_ok = serde_json::json!({
+            "ok": true,
+            "status": 200,
+            "body": raw_discount
+        });
+        let rest_err = serde_json::json!({
+            "ok": false,
+            "status": 500,
+            "body": { "message": "error" }
+        });
+        assert_eq!(
+            normalize_user_offer_payload(&rest_ok).as_ref(),
+            Some(&raw_discount)
+        );
+        assert_eq!(
+            normalize_user_offer_payload(&raw_discount).as_ref(),
+            Some(&raw_discount)
+        );
+        assert!(normalize_user_offer_payload(&rest_err).is_none());
+
+        let disc = user_offer_discount(&raw_discount).unwrap();
+        assert_eq!(disc["amount"].as_u64(), Some(30));
+        assert_eq!(disc["user_usage_limit"].as_u64(), Some(2));
+        assert_eq!(
+            user_offer_discount_expires_at(&raw_discount),
+            Some("2099-01-01T00:00:00Z")
+        );
+
+        let raw_trial = serde_json::json!({
+            "user_trial_offer": {
+                "id": "t1",
+                "expires_at": "2099-02-01T00:00:00Z",
+                "subscription_trial": { "sku_id": "521847234246082599", "interval": 1, "interval_count": 1 }
+            }
+        });
+        let trial = user_offer_trial(&raw_trial).unwrap();
+        assert_eq!(trial["sku_id"].as_str(), Some("521847234246082599"));
+        assert_eq!(
+            user_offer_trial_expires_at(&raw_trial),
+            Some("2099-02-01T00:00:00Z")
+        );
+        assert!(!offer_expired(user_offer_trial_expires_at(&raw_trial)));
+        assert!(offer_expired(Some("2020-01-01T00:00:00Z")));
     }
 }

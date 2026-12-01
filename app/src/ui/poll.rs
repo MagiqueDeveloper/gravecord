@@ -133,6 +133,20 @@ fn with_vote_counts(mut model: Model) -> Model {
     model
 }
 
+/// Timeouts and pending membership screening block submitting or removing votes; open polls also become non-interactive.
+fn with_member_restrictions(mut model: Model, restricted: bool) -> Model {
+    if !restricted {
+        return model;
+    }
+    model.can_submit = false;
+    model.can_remove = false;
+    if !model.show_counts {
+        model.can_tap = false;
+        model.interaction = Interaction::List;
+    }
+    model
+}
+
 fn model(poll: &Poll, view: &View, now: chrono::DateTime<chrono::Utc>) -> Model {
     let expired = poll.is_expired(now);
     let time_left = poll.time_left(now);
@@ -484,6 +498,10 @@ impl Root {
         } else {
             model(&poll, &view, now)
         };
+        let model = with_member_restrictions(
+            model,
+            self.poll_member_restricted(message.channel_id, now),
+        );
         let (channel, id) = (message.channel_id, message.id);
         let animate = view.submitting && !motion::reduced();
         let answers: Vec<AnyElement> = if poll.layout == LAYOUT_IMAGE_ONLY_ANSWERS {
@@ -773,6 +791,8 @@ impl Root {
                 .bg(fill)
         });
 
+        let can_open_voters = !currently_voting && model.show_counts && model.can_tap;
+        let interactive_row = currently_voting || can_open_voters;
         let border = match (selected && currently_voting, outline) {
             (true, _) => color("--control-brand-foreground"),
             (false, Some(outline)) => outline,
@@ -780,7 +800,7 @@ impl Root {
         };
         let hover_border = if selected || outline.is_some() {
             border
-        } else if currently_voting {
+        } else if interactive_row {
             color("--border-strong")
         } else {
             border
@@ -800,7 +820,7 @@ impl Root {
             .rounded(px(8.))
             .bg(color("--background-mod-muted"))
             .text_color(color("--text-default"))
-            .when(currently_voting, |this| this.cursor_pointer())
+            .when(interactive_row, |this| this.cursor_pointer())
             .children(bar)
             .children(
                 poll.emoji[index]
@@ -839,6 +859,11 @@ impl Root {
                 cx.notify();
             }))
             .into_any_element()
+        } else if can_open_voters {
+            row.on_click(cx.listener(move |this, _, _, cx| {
+                this.poll_open_voters(channel, id, answer_id, cx);
+            }))
+            .into_any_element()
         } else {
             row.into_any_element()
         }
@@ -863,6 +888,7 @@ impl Root {
                 let did_vote = model.has_voted && poll.me_voted[index];
                 let victor = model.expired && poll.is_leader(index);
                 let currently_voting = model.interaction != Interaction::List;
+                let can_open_voters = !currently_voting && model.show_counts && model.can_tap;
                 let (background, fill) = match look {
                     Look::Victor => (
                         color("--background-feedback-mod-warning"),
@@ -897,7 +923,7 @@ impl Root {
                     .justify_center()
                     .rounded(px(4.))
                     .bg(background)
-                    .when(currently_voting, |this| {
+                    .when(currently_voting || can_open_voters, |this| {
                         this.cursor_pointer().hover(|style| {
                             style.shadow(vec![gpui::BoxShadow {
                                 color: gpui::hsla(0., 0., 0., 0.2),
@@ -978,6 +1004,11 @@ impl Root {
                         cx.notify();
                     }))
                     .into_any_element()
+                } else if can_open_voters {
+                    tile.on_click(cx.listener(move |this, _, _, cx| {
+                        this.poll_open_voters(channel, id, answer_id, cx);
+                    }))
+                    .into_any_element()
                 } else {
                     tile.into_any_element()
                 }
@@ -1036,8 +1067,28 @@ impl Root {
         view.show_results = !view.show_results;
     }
 
+    fn poll_member_restricted(&self, channel: Id, now: chrono::DateTime<chrono::Utc>) -> bool {
+        let now_ms = now.timestamp_millis();
+        self.stores
+            .guilds
+            .iter()
+            .find(|guild| {
+                guild.channels.iter().any(|ch| ch.id == channel)
+                    || guild.threads.iter().any(|th| th.id == channel)
+            })
+            .is_some_and(|guild| {
+                guild.my_pending
+                    || guild
+                        .my_timeout_until
+                        .is_some_and(|until| until > now_ms)
+            })
+    }
+
     /// "Vote": the ticked answers go to the server and show at once.
     fn poll_submit(&mut self, channel: Id, message: Id, cx: &mut Context<Self>) {
+        if self.poll_member_restricted(channel, chrono::Utc::now()) {
+            return;
+        }
         let answers = self
             .polls
             .views
@@ -1049,6 +1100,9 @@ impl Root {
 
     /// "Remove Vote": the same call with no answers.
     fn poll_remove_vote(&mut self, channel: Id, message: Id, cx: &mut Context<Self>) {
+        if self.poll_member_restricted(channel, chrono::Utc::now()) {
+            return;
+        }
         self.poll_send_votes(channel, message, Vec::new(), cx);
     }
 
@@ -2085,5 +2139,34 @@ mod tests {
         assert_eq!(ui.selected(1, 2), [2, 3]);
         tap(&mut ui, true, 2);
         assert_eq!(ui.selected(1, 2), [3]);
+    }
+
+    #[test]
+    fn member_restrictions_disable_voting_and_remove_but_keep_voters_clickable_on_results() {
+        let mut poll = poll(false);
+        let ticked = View {
+            selected: vec![1],
+            ..View::default()
+        };
+        let open = with_member_restrictions(model(&poll, &ticked, now()), true);
+        assert!(!open.can_submit);
+        assert!(!open.can_tap);
+        assert_eq!(open.interaction, Interaction::List);
+
+        let results = View {
+            show_results: true,
+            ..View::default()
+        };
+        let shown = with_member_restrictions(model(&poll, &results, now()), true);
+        assert!(shown.show_counts);
+        assert!(shown.can_tap);
+        assert!(!shown.can_submit);
+
+        poll.set_my_votes(&[1]);
+        let voted = with_member_restrictions(model(&poll, &View::default(), now()), true);
+        assert!(voted.has_voted);
+        assert!(!voted.can_remove);
+        assert!(!voted.can_submit);
+        assert!(voted.can_tap);
     }
 }

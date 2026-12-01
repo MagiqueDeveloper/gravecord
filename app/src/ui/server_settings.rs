@@ -481,7 +481,7 @@ impl Root {
         })
     }
 
-    fn server_settings_dirty(&self, cx: &Context<Self>) -> bool {
+    pub(super) fn server_settings_dirty(&self, cx: &Context<Self>) -> bool {
         let Some(open) = self.server_settings.as_ref() else {
             return false;
         };
@@ -1581,6 +1581,10 @@ impl Root {
                     .justify_center()
                     .child(icon("settings_esc_close", 18., "--icon-subtle"))
                     .on_click(cx.listener(|this, _, _, cx| {
+                        if this.server_settings_dirty(cx) {
+                            cx.notify();
+                            return;
+                        }
                         if this
                             .server_settings
                             .as_ref()

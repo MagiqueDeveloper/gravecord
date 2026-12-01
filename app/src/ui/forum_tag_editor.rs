@@ -10,10 +10,14 @@
 //!   - Update: `PUT /channels/{channelId}/tags/{tagId}`
 //!   - Delete: `DELETE /channels/{channelId}/tags/{tagId}`
 
-use super::{Root, color, icon};
+use super::{Root, color, editor_style, icon};
+use crate::editor::{Editor, EditorEvent};
 use crate::net::Request;
 use dc_state::Id;
-use gpui::{AnyElement, Context, FontWeight, SharedString, div, prelude::*, px, rgba};
+use gpui::{
+    AnyElement, Context, Entity, FontWeight, IntoElement, ObjectFit, SharedString, Subscription,
+    div, img, prelude::*, px, rgba,
+};
 use serde_json::{Value, json};
 
 pub(super) const TAG_SAVE_KEY: &str = "forum-tag-editor:save";
@@ -21,13 +25,15 @@ pub(super) const TAG_DELETE_KEY: &str = "forum-tag-editor:delete";
 
 const MAX_TAG_LEN: usize = 20;
 
-#[derive(Clone, Debug)]
 pub(super) struct ForumTagEditorModal {
     pub channel_id: Id,
     pub tag_id: Option<String>,
     pub name: String,
     pub initial_name: String,
+    pub name_editor: Entity<Editor>,
+    pub _name_sub: Subscription,
     pub emoji_id: Option<String>,
+    pub initial_emoji_id: Option<String>,
     pub emoji_name: Option<String>,
     pub initial_emoji: Option<String>,
     pub moderated: bool,
@@ -78,23 +84,149 @@ pub fn tag_error_message(is_delete: bool, body: &Value) -> String {
 }
 
 impl Root {
+    /// Closes the Forum Tag Editor modal and any attached tag emoji picker.
+    pub(super) fn close_forum_tag_editor_if_open(&mut self) -> bool {
+        if self.forum_tag_editor.take().is_some() {
+            if self
+                .picker
+                .as_ref()
+                .is_some_and(|p| p.target == super::picker::Target::ForumTagEmoji)
+            {
+                self.picker = None;
+            }
+            true
+        } else {
+            false
+        }
+    }
+
+    pub(super) fn close_forum_tag_editor(&mut self, cx: &mut Context<Self>) {
+        if self.close_forum_tag_editor_if_open() {
+            cx.notify();
+        }
+    }
+
+    /// Updates the selected emoji from the emoji picker (`950989`).
+    pub(super) fn set_forum_tag_emoji(
+        &mut self,
+        emoji_id: Option<String>,
+        emoji_name: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(eid) = emoji_id.as_deref() {
+            self.request_image(
+                format!("custom:{eid}"),
+                format!("https://cdn.discordapp.com/emojis/{eid}.webp?size=32"),
+            );
+        }
+        if let Some(modal) = self.forum_tag_editor.as_mut() {
+            modal.emoji_id = emoji_id;
+            modal.emoji_name = emoji_name;
+            modal.error = None;
+            cx.notify();
+        }
+    }
+
+    fn submit_forum_tag_editor(&mut self, cx: &mut Context<Self>) {
+        let Some(m) = self.forum_tag_editor.as_mut() else {
+            return;
+        };
+        let is_edit = m.tag_id.is_some();
+        let dirty = m.name != m.initial_name
+            || m.emoji_id != m.initial_emoji_id
+            || m.emoji_name != m.initial_emoji
+            || m.moderated != m.initial_moderated;
+        if m.busy || m.name.trim().is_empty() || (is_edit && !dirty) {
+            return;
+        }
+        m.busy = true;
+        m.error = None;
+        let body = tag_payload(
+            &m.name,
+            m.emoji_id.as_deref(),
+            m.emoji_name.as_deref(),
+            m.moderated,
+        );
+        let (method, route) = match m.tag_id.as_deref() {
+            Some(tid) => (
+                reqwest::Method::PUT,
+                format!("/channels/{}/tags/{tid}", m.channel_id),
+            ),
+            None => (
+                reqwest::Method::POST,
+                format!("/channels/{}/tags", m.channel_id),
+            ),
+        };
+        let _ = self.requests.send(Request::Rest {
+            key: Some(TAG_SAVE_KEY.to_owned()),
+            method,
+            route,
+            body: Some(body),
+        });
+        cx.notify();
+    }
+
     /// Opens the Create Tag or Edit Tag modal (module `950989`).
     #[allow(dead_code)]
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn open_forum_tag_editor(
         &mut self,
         channel_id: Id,
         tag_id: Option<String>,
         name: String,
+        emoji_id: Option<String>,
         emoji_name: Option<String>,
         moderated: bool,
         cx: &mut Context<Self>,
     ) {
+        if let Some(eid) = emoji_id.as_deref() {
+            self.request_image(
+                format!("custom:{eid}"),
+                format!("https://cdn.discordapp.com/emojis/{eid}.webp?size=32"),
+            );
+        }
+        let clamped_name: String = name.chars().take(MAX_TAG_LEN).collect();
+        let name_editor = cx.new(|cx| {
+            let mut editor = Editor::new(editor_style(), cx);
+            editor.set_single_line(true);
+            editor.set_keeps_text(true);
+            editor.set_max_utf16(MAX_TAG_LEN);
+            editor.set_placeholder(dc_intl::t("5vpeb4").to_owned());
+            editor.set_text(&clamped_name);
+            editor
+        });
+        let name_sub = cx.subscribe(&name_editor, |this, editor, event: &EditorEvent, cx| {
+            match event {
+                EditorEvent::Edited => {
+                    let typed = editor.read(cx).text().chars().take(MAX_TAG_LEN).collect();
+                    if let Some(m) = this.forum_tag_editor.as_mut() {
+                        m.name = typed;
+                        m.error = None;
+                    }
+                    cx.notify();
+                }
+                EditorEvent::Submit(submitted) => {
+                    let typed: String = submitted.chars().take(MAX_TAG_LEN).collect();
+                    editor.update(cx, |e, _| e.set_text(&typed));
+                    if let Some(m) = this.forum_tag_editor.as_mut() {
+                        m.name = typed;
+                    }
+                    this.submit_forum_tag_editor(cx);
+                }
+                EditorEvent::Cancel => {
+                    this.close_forum_tag_editor(cx);
+                }
+            }
+        });
         self.forum_tag_editor = Some(ForumTagEditorModal {
             channel_id,
             tag_id,
-            initial_name: name.clone(),
-            name,
-            emoji_id: None,
+            initial_name: clamped_name.clone(),
+            name: clamped_name,
+            name_editor,
+            _name_sub: name_sub,
+            initial_emoji_id: emoji_id.clone(),
+            emoji_id,
             initial_emoji: emoji_name.clone(),
             emoji_name,
             moderated,
@@ -117,12 +249,13 @@ impl Root {
         };
         modal.busy = false;
         let is_delete = key == TAG_DELETE_KEY;
-        if body.get("code").is_some() || body.is_null() {
-            modal.error = Some(tag_error_message(is_delete, body));
+        let (ok, inner) = super::unwrap_rest_response(body);
+        if !ok {
+            modal.error = Some(tag_error_message(is_delete, inner));
+            cx.notify();
         } else {
-            self.forum_tag_editor = None;
+            self.close_forum_tag_editor(cx);
         }
-        cx.notify();
     }
 
     /// Renders module `950989` Create/Edit Forum Tag modal.
@@ -130,12 +263,31 @@ impl Root {
         let modal = self.forum_tag_editor.as_ref()?;
         let is_edit = modal.tag_id.is_some();
         let dirty = modal.name != modal.initial_name
+            || modal.emoji_id != modal.initial_emoji_id
             || modal.emoji_name != modal.initial_emoji
             || modal.moderated != modal.initial_moderated;
         let can_save = !modal.busy && !modal.name.trim().is_empty() && (!is_edit || dirty);
-        let has_clearable = !modal.name.is_empty() || modal.emoji_name.is_some();
+        let has_clearable =
+            !modal.name.is_empty() || modal.emoji_id.is_some() || modal.emoji_name.is_some();
         let moderated = modal.moderated;
         let _extra_key = dc_intl::t("imcb5u");
+
+        let custom_emoji_img = modal
+            .emoji_id
+            .as_deref()
+            .and_then(|eid| self.images.get(&format!("custom:{eid}")).cloned());
+        let emoji_btn_content: AnyElement = if let Some(picture) = custom_emoji_img {
+            img(picture)
+                .size(px(18.))
+                .object_fit(ObjectFit::Contain)
+                .into_any_element()
+        } else if modal.emoji_id.is_none()
+            && let Some(em) = modal.emoji_name.as_ref().filter(|s| !s.is_empty())
+        {
+            SharedString::from(em.clone()).into_any_element()
+        } else {
+            icon("pm_emoji", 16., "--icon-subtle").into_any_element()
+        };
 
         let card = div()
             .id("forum-tag-editor-modal")
@@ -197,8 +349,7 @@ impl Root {
                                     .justify_center()
                                     .cursor_pointer()
                                     .on_click(cx.listener(|this, _, _, cx| {
-                                        this.forum_tag_editor = None;
-                                        cx.notify();
+                                        this.close_forum_tag_editor(cx);
                                     }))
                                     .child(icon("modal_close", 16., "--icon-subtle")),
                             ),
@@ -241,37 +392,20 @@ impl Root {
                                     .items_center()
                                     .justify_center()
                                     .text_size(px(15.))
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        if let Some(m) = this.forum_tag_editor.as_mut() {
-                                            m.emoji_name = if m.emoji_name.is_some() {
-                                                None
-                                            } else {
-                                                Some("🏷️".into())
-                                            };
-                                            cx.notify();
-                                        }
-                                    }))
-                                    .child(SharedString::from(
-                                        modal.emoji_name.clone().unwrap_or_else(|| "✨".to_owned()),
-                                    )),
+                                    .on_click(cx.listener(
+                                        |this, event: &gpui::ClickEvent, window, cx| {
+                                            this.open_picker(
+                                                super::picker::Target::ForumTagEmoji,
+                                                event.position(),
+                                                window,
+                                                cx,
+                                            );
+                                            cx.stop_propagation();
+                                        },
+                                    ))
+                                    .child(emoji_btn_content),
                             )
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .truncate()
-                                    .text_size(px(14.))
-                                    .text_color(if modal.name.is_empty() {
-                                        color("--text-muted")
-                                    } else {
-                                        color("--text-default")
-                                    })
-                                    .child(if modal.name.is_empty() {
-                                        SharedString::from(dc_intl::t("5vpeb4"))
-                                    } else {
-                                        SharedString::from(modal.name.clone())
-                                    }),
-                            )
+                            .child(div().flex_1().min_w_0().child(modal.name_editor.clone()))
                             .when(has_clearable, |row| {
                                 row.child(
                                     div()
@@ -284,10 +418,18 @@ impl Root {
                                         .items_center()
                                         .justify_center()
                                         .on_click(cx.listener(|this, _, _, cx| {
+                                            let editor = this
+                                                .forum_tag_editor
+                                                .as_ref()
+                                                .map(|m| m.name_editor.clone());
+                                            if let Some(editor) = editor {
+                                                editor.update(cx, |e, _| e.set_text(""));
+                                            }
                                             if let Some(m) = this.forum_tag_editor.as_mut() {
                                                 m.name.clear();
                                                 m.emoji_id = None;
                                                 m.emoji_name = None;
+                                                m.error = None;
                                                 cx.notify();
                                             }
                                         }))
@@ -405,8 +547,7 @@ impl Root {
                                     .text_size(px(14.))
                                     .text_color(color("--control-secondary-text-default"))
                                     .on_click(cx.listener(|this, _, _, cx| {
-                                        this.forum_tag_editor = None;
-                                        cx.notify();
+                                        this.close_forum_tag_editor(cx);
                                     }))
                                     .child(dc_intl::t("ETE/oC")),
                             )
@@ -425,39 +566,7 @@ impl Root {
                                     .font_weight(FontWeight(600.))
                                     .text_color(color("--white"))
                                     .on_click(cx.listener(move |this, _, _, cx| {
-                                        if !can_save {
-                                            return;
-                                        }
-                                        if let Some(m) = this.forum_tag_editor.as_mut() {
-                                            m.busy = true;
-                                            m.error = None;
-                                            let body = tag_payload(
-                                                &m.name,
-                                                m.emoji_id.as_deref(),
-                                                m.emoji_name.as_deref(),
-                                                m.moderated,
-                                            );
-                                            let (method, route) = match m.tag_id.as_deref() {
-                                                Some(tid) => (
-                                                    reqwest::Method::PUT,
-                                                    format!(
-                                                        "/channels/{}/tags/{tid}",
-                                                        m.channel_id
-                                                    ),
-                                                ),
-                                                None => (
-                                                    reqwest::Method::POST,
-                                                    format!("/channels/{}/tags", m.channel_id),
-                                                ),
-                                            };
-                                            let _ = this.requests.send(Request::Rest {
-                                                key: Some(TAG_SAVE_KEY.to_owned()),
-                                                method,
-                                                route,
-                                                body: Some(body),
-                                            });
-                                            cx.notify();
-                                        }
+                                        this.submit_forum_tag_editor(cx);
                                     }))
                                     .child(dc_intl::t("R3BPH+")),
                             ),
@@ -478,8 +587,7 @@ impl Root {
                     .items_center()
                     .justify_center()
                     .on_click(cx.listener(|this, _, _, cx| {
-                        this.forum_tag_editor = None;
-                        cx.notify();
+                        this.close_forum_tag_editor(cx);
                     }))
                     .child(card),
             )
@@ -497,6 +605,7 @@ impl Root {
                     100,
                     Some("tag_42".into()),
                     "Bug Report".into(),
+                    None,
                     Some("🐛".into()),
                     true,
                     cx,
@@ -508,12 +617,11 @@ impl Root {
                 "forum-tag-editor: edit".into()
             }
             "close" => {
-                self.forum_tag_editor = None;
-                cx.notify();
+                self.close_forum_tag_editor(cx);
                 "forum-tag-editor: closed".into()
             }
             _ => {
-                self.open_forum_tag_editor(100, None, String::new(), None, false, cx);
+                self.open_forum_tag_editor(100, None, String::new(), None, None, false, cx);
                 "forum-tag-editor: create".into()
             }
         }
@@ -539,5 +647,36 @@ mod tests {
         let custom = tag_payload("Guides", Some("12345"), Some("ignored"), false);
         assert_eq!(custom["emoji_id"], "12345");
         assert!(custom.get("emoji_name").is_none());
+    }
+
+    #[test]
+    fn maps_unwrapped_rest_tag_errors_for_save_and_delete() {
+        let env_validation = json!({
+            "ok": false,
+            "status": 400,
+            "body": {"code": 50035}
+        });
+        let (ok, inner) = super::super::unwrap_rest_response(&env_validation);
+        assert!(!ok);
+        assert_eq!(tag_error_message(false, inner), dc_intl::t("aHt1Bd"));
+
+        let env_forbidden = json!({
+            "ok": false,
+            "status": 403,
+            "body": {"code": 50013, "message": "Missing Permissions"}
+        });
+        let (ok, inner) = super::super::unwrap_rest_response(&env_forbidden);
+        assert!(!ok);
+        assert_eq!(tag_error_message(true, inner), "Missing Permissions");
+
+        let env_transport = json!({
+            "ok": false,
+            "status": 0,
+            "body": null
+        });
+        let (ok, inner) = super::super::unwrap_rest_response(&env_transport);
+        assert!(!ok);
+        assert_eq!(tag_error_message(false, inner), dc_intl::t("T8sBLJ"));
+        assert_eq!(tag_error_message(true, inner), dc_intl::t("0ZkNDU"));
     }
 }

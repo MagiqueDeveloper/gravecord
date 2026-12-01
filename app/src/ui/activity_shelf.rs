@@ -24,8 +24,55 @@ const RECENTS_KEY: &str = "activities.recent";
 const PROMOTED_FLAG: u64 = 1 << 29;
 /// Module 807067 (`APP_LAUNCHER_IN_VOICE_BANNER`): static application-directory collections route.
 pub(super) const APP_LAUNCHER_COLLECTIONS_ROUTE: &str = "/application-directory-static/collections";
+pub(super) const MINI_SHELF_COLLECTIONS_KEY: &str = "app-launcher-collections:voice-banner";
 /// Module 807067: maximum number of `13:11` cards shown in the Activities Mini Shelf row.
 pub(super) const MINI_SHELF_MAX_CARDS: usize = 5;
+
+/// Module 807067 (`U`) + 487899 (`APPLICATION_BANNER = 3`): first in-voice banner item.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct VoiceBannerItem {
+    pub item_id: String,
+    pub app_id: String,
+    pub image_hash: String,
+    pub description: String,
+}
+
+pub(crate) fn parse_voice_banner(body: &Value) -> Option<VoiceBannerItem> {
+    if crate::net::is_fetch_failure(body) {
+        return None;
+    }
+    let item = body
+        .as_array()?
+        .first()?
+        .get("application_directory_collection_items")?
+        .as_array()?
+        .first()?;
+    if item["type"].as_u64() != Some(3) {
+        return None;
+    }
+    let item_id = item["id"].as_str().filter(|s| !s.is_empty())?.to_owned();
+    let image_hash = item["image_hash"]
+        .as_str()
+        .filter(|s| !s.is_empty())?
+        .to_owned();
+    let app_id = item["application"]["id"]
+        .as_str()
+        .filter(|s| !s.is_empty())?
+        .to_owned();
+    let description = item["description"].as_str().unwrap_or_default().to_owned();
+    Some(VoiceBannerItem {
+        item_id,
+        app_id,
+        image_hash,
+        description,
+    })
+}
+
+pub(crate) fn voice_banner_image_url(item_id: &str, hash: &str) -> String {
+    format!(
+        "https://cdn.discordapp.com/app-assets/application-directory/collection-items/{item_id}/{hash}.webp?size=1024"
+    )
+}
 
 const RECENTS_SHOWN: usize = 8;
 
@@ -781,13 +828,29 @@ impl Root {
                 };
                 let _ = self.requests.send(Request::Fetch { key, route });
             }
-            if self.requested.insert("app-launcher-collections".to_owned()) {
+            if self.requested.insert(MINI_SHELF_COLLECTIONS_KEY.to_owned()) {
                 let _ = self.requests.send(Request::Fetch {
-                    key: "app-launcher-collections".to_owned(),
-                    route: APP_LAUNCHER_COLLECTIONS_ROUTE.to_owned(),
+                    key: MINI_SHELF_COLLECTIONS_KEY.to_owned(),
+                    route: format!(
+                        "{APP_LAUNCHER_COLLECTIONS_ROUTE}?surface=3&active_state=1&platform=4&locale=en-US&cache=true"
+                    ),
                 });
             }
         }
+    }
+
+    pub(super) fn activity_voice_banner_fetched(&mut self, cx: &mut Context<Self>) {
+        let banner = self
+            .fetched
+            .get(MINI_SHELF_COLLECTIONS_KEY)
+            .and_then(parse_voice_banner);
+        if let Some(b) = banner {
+            self.request_image(
+                format!("voice-banner:{}", b.item_id),
+                voice_banner_image_url(&b.item_id, &b.image_hash),
+            );
+        }
+        cx.notify();
     }
 
     /// Module 807067 (`ActivitiesMiniShelf`): hover popout over `call-activity` (`584px` min-width,
@@ -835,9 +898,9 @@ impl Root {
                     let app_id = card.app_id.clone();
                     let is_running = running_app.as_deref() == Some(app_id.as_str());
                     let group = SharedString::from(format!("mini-act-card-{app_id}"));
-                    let cover = card.banner.as_ref().and_then(|b| {
+                    let cover = card.banner.as_ref().and_then(|_| {
                         self.images
-                            .get(&format!("activity-banner:{app_id}:{b}"))
+                            .get(&format!("shelf-banner:{app_id}"))
                             .cloned()
                     });
                     div()
@@ -925,6 +988,50 @@ impl Root {
                 .into_any_element()
         };
 
+        let promo_banner = self
+            .fetched
+            .get(MINI_SHELF_COLLECTIONS_KEY)
+            .and_then(parse_voice_banner)
+            .map(|banner| {
+                let app_id = banner.app_id.clone();
+                let image = self
+                    .images
+                    .get(&format!("voice-banner:{}", banner.item_id))
+                    .cloned();
+                div()
+                    .id("activity-mini-shelf-banner")
+                    .w_full()
+                    .h(px(96.))
+                    .rounded(px(10.))
+                    .overflow_hidden()
+                    .cursor_pointer()
+                    .bg(color("--background-base-lower"))
+                    .border_1()
+                    .border_color(color("--border-subtle"))
+                    .child(match image {
+                        Some(picture) => img(picture)
+                            .size_full()
+                            .object_fit(ObjectFit::Cover)
+                            .into_any_element(),
+                        None => div()
+                            .size_full()
+                            .px(px(14.))
+                            .flex()
+                            .items_center()
+                            .text_size(px(13.))
+                            .font_weight(FontWeight(600.))
+                            .text_color(color("--text-strong"))
+                            .child(banner.description)
+                            .into_any_element(),
+                    })
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.vv.activity_mini = false;
+                        this.launch_activity(&app_id, cx);
+                    }))
+                    .into_any_element()
+            });
+
         Some(
             deferred(
                 div()
@@ -983,6 +1090,7 @@ impl Root {
                                             })),
                                     ),
                             )
+                            .when_some(promo_banner, |col, banner| col.child(banner))
                             .child(card_row),
                     ),
             )
@@ -1146,5 +1254,54 @@ mod tests {
         for key in ["f3Cz25", "K8+z4S", "2lnYtB"] {
             assert!(!dc_intl::t(key).is_empty(), "missing 807067 key {key}");
         }
+    }
+
+    #[test]
+    fn parse_voice_banner_807067_and_image_url() {
+        let valid = json!([{
+            "application_directory_collection_items": [{
+                "id": "12345",
+                "type": 3,
+                "image_hash": "abc123hash",
+                "description": "Try this activity!",
+                "application": { "id": "999888" }
+            }]
+        }]);
+        assert_eq!(
+            parse_voice_banner(&valid),
+            Some(VoiceBannerItem {
+                item_id: "12345".to_owned(),
+                app_id: "999888".to_owned(),
+                image_hash: "abc123hash".to_owned(),
+                description: "Try this activity!".to_owned(),
+            })
+        );
+        assert_eq!(
+            voice_banner_image_url("12345", "abc123hash"),
+            "https://cdn.discordapp.com/app-assets/application-directory/collection-items/12345/abc123hash.webp?size=1024"
+        );
+
+        let non_banner = json!([{
+            "application_directory_collection_items": [{
+                "id": "12345",
+                "type": 1,
+                "image_hash": "abc123hash",
+                "application": { "id": "999888" }
+            }]
+        }]);
+        assert_eq!(parse_voice_banner(&non_banner), None);
+
+        let missing_hash = json!([{
+            "application_directory_collection_items": [{
+                "id": "12345",
+                "type": 3,
+                "image_hash": null,
+                "application": { "id": "999888" }
+            }]
+        }]);
+        assert_eq!(parse_voice_banner(&missing_hash), None);
+
+        let failure = json!({"ok": false, "fetch_failed": true, "status": 500, "body": null});
+        assert_eq!(parse_voice_banner(&failure), None);
     }
 }

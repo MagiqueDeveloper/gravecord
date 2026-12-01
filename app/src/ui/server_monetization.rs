@@ -500,6 +500,8 @@ impl Root {
 
 /// REST fetch key for accepting updated Creator Monetization terms (`710113`).
 pub(crate) const ACCEPT_TERMS_KEY: &str = "server-monetization:accept-terms";
+pub(crate) const ONBOARDING_ACCEPT_TERMS_PREFIX: &str = "monetization:accept-terms:";
+pub(crate) const ONBOARDING_ENABLE_REQUEST_PREFIX: &str = "monetization:enable-request:";
 const MONETIZATION_TERMS_URL: &str = "https://support.discord.com/hc/en-us/articles/5330075836311";
 
 /// Open Creator Monetization Terms Update Accept modal (module 710113).
@@ -580,11 +582,12 @@ impl Root {
             return;
         };
         modal.busy = false;
-        let failed = body["error"].is_string() || body["status"].as_u64().is_some_and(|s| s >= 400);
-        if failed {
+        let (ok, inner) = super::unwrap_rest_response(body);
+        if !ok {
             modal.error = Some(
-                body["body"]["message"]
+                inner["message"]
                     .as_str()
+                    .filter(|s| !s.is_empty())
                     .unwrap_or_else(|| dc_intl::t("5mlOCW"))
                     .to_owned(),
             );
@@ -1374,6 +1377,7 @@ sel.child(gpui::deferred(div()
                     v1_rejected: matches!(arg.trim(), "earn-appeal" | "earn-pending"),
                     app_pending: arg.trim() == "earn-pending",
                     appeal_notice: None,
+                    busy: false,
                     error: None,
                 });
                 cx.notify();
@@ -1440,11 +1444,50 @@ pub(crate) struct MonetizationOnboardingModal {
     pub v1_rejected: bool,
     pub app_pending: bool,
     pub appeal_notice: Option<String>,
+    pub busy: bool,
     pub error: Option<String>,
+}
+
+fn classify_monetization_onboarding_response(envelope: &Value) -> Result<(), String> {
+    let (ok, inner) = super::unwrap_rest_response(envelope);
+    if ok {
+        Ok(())
+    } else {
+        Err(inner["message"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| dc_intl::t("5mlOCW"))
+            .to_owned())
+    }
 }
 
 /// Renders the Creator Monetization "Earn money on Discord" onboarding modal (module 890290).
 impl Root {
+    pub(super) fn handle_monetization_onboarding_response(
+        &mut self,
+        key: &str,
+        body: &Value,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(modal) = self.monetization_onboarding_modal.as_mut() else {
+            return;
+        };
+        modal.busy = false;
+        match classify_monetization_onboarding_response(body) {
+            Err(err) => {
+                modal.error = Some(err);
+            }
+            Ok(()) if key.starts_with(ONBOARDING_ACCEPT_TERMS_PREFIX) => {
+                self.monetization_onboarding_modal = None;
+            }
+            Ok(()) if key.starts_with(ONBOARDING_ENABLE_REQUEST_PREFIX) => {
+                modal.app_pending = true;
+                modal.error = None;
+            }
+            Ok(()) => {}
+        }
+        cx.notify();
+    }
     pub(in crate::ui) fn monetization_onboarding_layer(
         &self,
         cx: &mut Context<Self>,
@@ -1481,7 +1524,7 @@ impl Root {
                 .into_any_element()
         } else if !modal.v1_rejected {
             // State B: eligible — Terms checkbox + Start Earning (`POST /accept-terms`).
-            let can_go = modal.terms_checked && modal.can_submit_owner;
+            let can_go = modal.terms_checked && modal.can_submit_owner && !modal.busy;
             div()
                 .flex()
                 .flex_col()
@@ -1524,15 +1567,18 @@ impl Root {
                             b.cursor_pointer()
                                 .hover(|s| s.bg(color("--control-primary-background-hover")))
                                 .on_click(cx.listener(move |this, _, _, cx| {
+                                    if let Some(m) = this.monetization_onboarding_modal.as_mut() {
+                                        m.busy = true;
+                                        m.error = None;
+                                    }
                                     let _ = this.requests.send(crate::net::Request::Rest {
-                                        key: Some(format!("monetization:accept-terms:{gid}")),
+                                        key: Some(format!("{ONBOARDING_ACCEPT_TERMS_PREFIX}{gid}")),
                                         method: reqwest::Method::POST,
                                         route: format!(
                                             "/guilds/{gid}/creator-monetization/accept-terms"
                                         ),
                                         body: None,
                                     });
-                                    this.monetization_onboarding_modal = None;
                                     cx.notify();
                                 }))
                         })
@@ -1600,29 +1646,48 @@ impl Root {
                         .px(px(14.))
                         .rounded(px(6.))
                         .bg(color("--control-secondary-background-default"))
-                        .hover(|s| s.bg(color("--control-secondary-background-hover")))
-                        .cursor_pointer()
+                        .when(modal.busy, |b| b.opacity(0.5))
+                        .when(!modal.busy, |b| {
+                            b.cursor_pointer()
+                                .hover(|s| s.bg(color("--control-secondary-background-hover")))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    if let Some(m) = this.monetization_onboarding_modal.as_mut() {
+                                        m.busy = true;
+                                        m.error = None;
+                                    }
+                                    let _ = this.requests.send(crate::net::Request::Rest {
+                                        key: Some(format!(
+                                            "{ONBOARDING_ENABLE_REQUEST_PREFIX}{gid}"
+                                        )),
+                                        method: reqwest::Method::POST,
+                                        route: format!(
+                                            "/guilds/{gid}/creator-monetization/enable-requests"
+                                        ),
+                                        body: None,
+                                    });
+                                    cx.notify();
+                                }))
+                        })
                         .flex()
                         .items_center()
                         .text_size(px(13.))
                         .font_weight(FontWeight(600.))
                         .text_color(color("--text-strong"))
-                        .child(dc_intl::t("YKw/NQ"))
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            let _ = this.requests.send(crate::net::Request::Rest {
-                                key: Some(format!("monetization:enable-request:{gid}")),
-                                method: reqwest::Method::POST,
-                                route: format!(
-                                    "/guilds/{gid}/creator-monetization/enable-requests"
-                                ),
-                                body: None,
-                            });
-                            if let Some(m) = this.monetization_onboarding_modal.as_mut() {
-                                m.app_pending = true;
-                            }
-                            cx.notify();
-                        })),
+                        .child(dc_intl::t("YKw/NQ")),
                 )
+                .when_some(modal.error.clone(), |col, err| {
+                    col.child(
+                        div()
+                            .p(px(10.))
+                            .rounded(px(6.))
+                            .bg(rgba(0xf23f421a))
+                            .border_1()
+                            .border_color(color("--status-danger"))
+                            .text_size(px(13.))
+                            .text_color(color("--text-feedback-critical"))
+                            .child(err),
+                    )
+                })
                 .into_any_element()
         };
 
@@ -1796,5 +1861,31 @@ mod tests {
         assert_eq!(violations.action, Some(EligibilityAction::ContactSupport));
         let mfa = items.iter().find(|i| i.key == "2fa_requirement").unwrap();
         assert_eq!(mfa.action, Some(EligibilityAction::Enable2fa));
+    }
+
+    #[test]
+    fn monetization_onboarding_unwraps_rest_errors_and_success() {
+        assert_eq!(
+            classify_monetization_onboarding_response(&serde_json::json!({
+                "ok": true,
+                "status": 200,
+                "body": null
+            })),
+            Ok(())
+        );
+        assert_eq!(
+            classify_monetization_onboarding_response(&serde_json::json!({
+                "ok": false,
+                "status": 403,
+                "body": {"code": 50013, "message": "Two-factor required"}
+            })),
+            Err("Two-factor required".to_owned())
+        );
+        assert!(classify_monetization_onboarding_response(&serde_json::json!({
+            "ok": false,
+            "status": 0,
+            "body": null
+        }))
+        .is_err());
     }
 }

@@ -414,7 +414,7 @@ impl Root {
         self.clips.engine.ui.coachmark = Some(ClipsCoachmarkState {
             variant,
             mode,
-            keybind_label: "Alt+C".to_owned(),
+            keybind_label: self.clips.keybind_label().unwrap_or_default(),
             save_error: false,
         });
         cx.notify();

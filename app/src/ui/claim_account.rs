@@ -23,6 +23,30 @@ use std::borrow::Cow;
 
 /// REST response key for `PATCH /users/@me` claim request (`631670.KD`).
 pub(super) const CLAIM_KEY: &str = "claim-account:submit";
+
+fn resolve_claim_account_response(
+    envelope: &Value,
+) -> Result<Option<String>, (Option<String>, Option<String>)> {
+    let (ok, inner) = super::unwrap_rest_response(envelope);
+    let has_err = !ok
+        || inner.is_null()
+        || inner.get("code").is_some()
+        || inner.get("errors").is_some()
+        || inner.get("email").is_some_and(|v| v.is_array())
+        || inner.get("password").is_some_and(|v| v.is_array());
+    if !has_err && inner.get("id").is_some() {
+        return Ok(inner["email"].as_str().map(ToOwned::to_owned));
+    }
+    let (mut e_err, p_err) = parse_claim_errors(inner);
+    if e_err.is_none() && p_err.is_none() {
+        let fallback = inner["message"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| dc_intl::t("5mlOCW"));
+        e_err = Some(fallback.to_owned());
+    }
+    Err((e_err, p_err))
+}
 /// Download URL opened by `"Get the Desktop App"` (`ygArIV`).
 const DOWNLOAD_URL: &str = "https://discord.com/download";
 
@@ -161,23 +185,20 @@ impl Root {
             return;
         };
         modal.submitting = false;
-        let has_err = body.is_null()
-            || body.get("code").is_some()
-            || body.get("errors").is_some()
-            || body.get("email").is_some_and(|v| v.is_array())
-            || body.get("password").is_some_and(|v| v.is_array());
-        if !has_err && body.get("id").is_some() {
-            modal.claimed = true;
-            modal.email_error = None;
-            modal.password_error = None;
-            if let Some(em) = body["email"].as_str() {
-                modal.submitted_email = em.to_owned();
-                self.stores.account.email = Some(em.to_owned());
+        match resolve_claim_account_response(body) {
+            Ok(email) => {
+                modal.claimed = true;
+                modal.email_error = None;
+                modal.password_error = None;
+                if let Some(em) = email {
+                    modal.submitted_email = em.clone();
+                    self.stores.account.email = Some(em);
+                }
             }
-        } else {
-            let (e_err, p_err) = parse_claim_errors(body);
-            modal.email_error = e_err;
-            modal.password_error = p_err;
+            Err((e_err, p_err)) => {
+                modal.email_error = e_err;
+                modal.password_error = p_err;
+            }
         }
         cx.notify();
     }
@@ -868,5 +889,35 @@ mod tests {
         for k in ["Nn0Px8", "7btfmI", "oEAioF", "fiNVin"] {
             assert!(dc_intl::has_key(k), "missing 195759 key {k}");
         }
+    }
+
+    #[test]
+    fn resolve_claim_account_response_unwraps_rest_envelopes() {
+        let ok = json!({
+            "ok": true,
+            "status": 200,
+            "body": {"id": "123", "email": "a@b.co"}
+        });
+        assert_eq!(resolve_claim_account_response(&ok), Ok(Some("a@b.co".into())));
+
+        let field_err = json!({
+            "ok": false,
+            "status": 400,
+            "body": {
+                "code": 50035,
+                "errors": {
+                    "email": {"_errors": [{"message": "Invalid email"}]}
+                }
+            }
+        });
+        assert_eq!(
+            resolve_claim_account_response(&field_err),
+            Err((Some("Invalid email".into()), None))
+        );
+
+        let transport_err = json!({"ok": false, "status": 0, "body": null});
+        let err = resolve_claim_account_response(&transport_err).unwrap_err();
+        assert!(err.0.is_some());
+        assert_eq!(err.1, None);
     }
 }

@@ -24,6 +24,7 @@ use serde_json::json;
 use std::borrow::Cow;
 
 /// `POST /quests/{questId}/claim-reward` (module 639852 / 343559).
+#[allow(dead_code)]
 pub(crate) fn claim_quest_reward_request(quest_id: &str) -> Request {
     Request::Rest {
         key: Some(format!("quest:claim-reward:{quest_id}")),
@@ -202,7 +203,6 @@ impl Root {
                 .map(|r| r.name.clone())
                 .filter(|s| !s.is_empty())
                 .unwrap_or_else(|| "Quest Reward".to_owned());
-            let _ = self.requests.send(claim_quest_reward_request(&quest.id));
             let is_in_game_reward = quest.config.has_reward(dc_state::quests::reward::IN_GAME);
             let collectible_reward = quest
                 .config

@@ -79,7 +79,46 @@ impl Root {
         channel_is_hidden_in_guild(&self.stores, guild, channel)
     }
 
+    pub(in crate::ui) fn locked_voice_channel_notice(&self, channel: &Channel) -> AnyElement {
+        div()
+            .id("locked-voice-channel-notice")
+            .absolute()
+            .inset_0()
+            .flex()
+            .flex_col()
+            .items_center()
+            .justify_center()
+            .gap(px(12.))
+            .child(icon("access_lock", 72., "--text-brand"))
+            .child(
+                div()
+                    .text_size(px(24.))
+                    .font_weight(FontWeight(700.))
+                    .text_color(color("--white"))
+                    .child("This is a locked voice channel"),
+            )
+            .child(
+                div()
+                    .text_size(px(14.))
+                    .text_color(color("--white"))
+                    .child(format!(
+                        "You do not have permission to join {}.",
+                        channel.name
+                    )),
+            )
+            .into_any_element()
+    }
+
     pub(in crate::ui) fn hidden_channel_lock_screen(&self, channel: &Channel) -> AnyElement {
+        if channel.kind == ChannelKind::Voice {
+            return div()
+                .relative()
+                .flex_1()
+                .h_full()
+                .bg(color("--black"))
+                .child(self.locked_voice_channel_notice(channel))
+                .into_any_element();
+        }
         let kind_label = match channel.kind {
             ChannelKind::Other(5) => "announcement",
             ChannelKind::Other(15) => "forum",

@@ -14,11 +14,13 @@
 
 use super::Root;
 use super::overlay::onyx;
+use crate::editor::{Editor, EditorEvent};
 use dc_overlay::layout::{self, Widget};
 use dc_overlay::text_chat::{self, ChannelInfo, Mount, PrivateChannel, Source};
 use dc_state::Id;
 use gpui::{
-    AnyElement, Context, FontWeight, IntoElement, SharedString, div, img, prelude::*, px, rgba, svg,
+    AnyElement, Context, Entity, Focusable, FontWeight, IntoElement, SharedString, Subscription,
+    Window, div, img, prelude::*, px, rgba, svg,
 };
 
 /// `rgba(19,19,24,.95)` of `chatArea_0AA5nk` and `topBar_pU9D6x`.
@@ -688,14 +690,15 @@ impl Root {
         }
     }
 
-    fn overlay_quick_pressed(&mut self, id: &str, cx: &mut Context<Self>) {
+    fn overlay_quick_pressed(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
         match id {
             "overlay-quick-mute" => self.toggle_self_mute(cx),
             "overlay-quick-deafen" => self.toggle_self_deaf(cx),
             "overlay-quick-camera" => self.voice_camera_clicked(cx),
             "overlay-quick-go-live" => self.voice_screen_clicked(cx),
+            "overlay-quick-soundboard" => self.toggle_soundboard(window, cx),
             "overlay-quick-call" if self.call.is_some() => self.leave_voice(cx),
-            "overlay-quick-call" => self.toggle_overlay_voice_switcher(cx),
+            "overlay-quick-call" => self.toggle_overlay_voice_switcher(window, cx),
             _ => {}
         }
     }
@@ -749,8 +752,8 @@ impl Root {
                                 .when_some(hover, |this, hover| {
                                     this.hover(move |style| style.bg(hover))
                                 })
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.overlay_quick_pressed(id, cx);
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.overlay_quick_pressed(id, window, cx);
                                     cx.notify();
                                 }))
                         })
@@ -791,10 +794,12 @@ impl Root {
 }
 
 /// Overlay Quick Actions Voice Channel Switcher Popout state (module 594831).
-#[derive(Clone, Debug, Default)]
+#[derive(Default)]
 pub(crate) struct OverlayVoiceSwitcher {
     pub open: bool,
     pub query: String,
+    pub search: Option<Entity<Editor>>,
+    pub _search_sub: Option<Subscription>,
     pub recent_channel_ids: Vec<(Id, Id)>,
 }
 
@@ -809,9 +814,65 @@ struct VoiceSwitcherEntry {
 }
 
 impl Root {
+    fn clear_overlay_voice_switcher(&mut self, cx: &mut Context<Self>) {
+        self.overlay_voice_switcher.open = false;
+        self.overlay_voice_switcher.query.clear();
+        if let Some(editor) = self.overlay_voice_switcher.search.clone() {
+            editor.update(cx, |ed, cx| {
+                ed.set_text("");
+                cx.notify();
+            });
+        }
+    }
+
     /// Toggles the Overlay Quick Actions Voice Channel Switcher popout (`594831`).
-    pub(super) fn toggle_overlay_voice_switcher(&mut self, cx: &mut Context<Self>) {
-        self.overlay_voice_switcher.open = !self.overlay_voice_switcher.open;
+    pub(super) fn toggle_overlay_voice_switcher(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.overlay_voice_switcher.open {
+            self.clear_overlay_voice_switcher(cx);
+            cx.notify();
+            return;
+        }
+        self.overlay_voice_switcher.open = true;
+        if self.overlay_voice_switcher.search.is_none() {
+            let editor = cx.new(|cx| {
+                let mut style = super::editor_style();
+                style.text = super::hsla("--text-strong");
+                let mut editor = Editor::new(style, cx);
+                editor.set_single_line(true);
+                editor.set_placeholder(dc_intl::t("UyA6ST").to_owned());
+                editor.set_reports_all_edits(true);
+                editor
+            });
+            let sub = cx.subscribe(&editor, |this, ed, event: &EditorEvent, cx| match event {
+                EditorEvent::Edited => {
+                    this.overlay_voice_switcher.query = ed.read(cx).text().to_owned();
+                    cx.notify();
+                }
+                EditorEvent::Cancel => {
+                    this.clear_overlay_voice_switcher(cx);
+                    cx.notify();
+                }
+                EditorEvent::Submit(_) => {}
+            });
+            self.overlay_voice_switcher.search = Some(editor);
+            self.overlay_voice_switcher._search_sub = Some(sub);
+        } else {
+            self.overlay_voice_switcher.query.clear();
+            if let Some(editor) = self.overlay_voice_switcher.search.clone() {
+                editor.update(cx, |ed, cx| {
+                    ed.set_text("");
+                    cx.notify();
+                });
+            }
+        }
+        if let Some(editor) = self.overlay_voice_switcher.search.as_ref() {
+            let handle = editor.read(cx).focus_handle(cx);
+            window.focus(&handle, cx);
+        }
         cx.notify();
     }
 
@@ -904,7 +965,7 @@ impl Root {
                 .justify_between()
                 .gap(px(10.))
                 .on_click(cx.listener(move |this, _, _, cx| {
-                    this.overlay_voice_switcher.open = false;
+                    this.clear_overlay_voice_switcher(cx);
                     this.overlay_voice_switcher
                         .recent_channel_ids
                         .push((gid, cid));
@@ -1038,7 +1099,7 @@ impl Root {
                     .items_center()
                     .justify_center()
                     .on_click(cx.listener(|this, _, _, cx| {
-                        this.overlay_voice_switcher.open = false;
+                        this.clear_overlay_voice_switcher(cx);
                         cx.notify();
                     }))
                     .child(
@@ -1097,8 +1158,8 @@ impl Root {
                                                     })),
                                             ),
                                     )
-                                    .child(
-                                        div()
+                                    .child({
+                                        let box_div = div()
                                             .h(px(34.))
                                             .px(px(10.))
                                             .rounded(px(6.))
@@ -1107,18 +1168,26 @@ impl Root {
                                             .bg(onyx("--background-base-lowest"))
                                             .flex()
                                             .items_center()
-                                            .text_size(px(13.))
-                                            .text_color(if query.is_empty() {
-                                                onyx("--text-muted")
-                                            } else {
-                                                onyx("--text-strong")
-                                            })
-                                            .child(if query.is_empty() {
-                                                dc_intl::t("UyA6ST").to_owned()
-                                            } else {
-                                                query
-                                            }),
-                                    )
+                                            .text_size(px(13.));
+                                        if let Some(editor) =
+                                            self.overlay_voice_switcher.search.clone()
+                                        {
+                                            box_div
+                                                .child(div().flex_1().min_w(px(0.)).child(editor))
+                                        } else {
+                                            box_div
+                                                .text_color(if query.is_empty() {
+                                                    onyx("--text-muted")
+                                                } else {
+                                                    onyx("--text-strong")
+                                                })
+                                                .child(if query.is_empty() {
+                                                    dc_intl::t("UyA6ST").to_owned()
+                                                } else {
+                                                    query
+                                                })
+                                        }
+                                    })
                                     .children(results_label.map(|lbl| {
                                         div()
                                             .text_size(px(11.))

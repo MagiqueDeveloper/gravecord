@@ -25,6 +25,8 @@ pub(crate) struct ShopGiftCtaModal {
     /// `None` = self ("Treat yourself to a gift"), `Some("")` = generic "Send a gift",
     /// `Some(name)` = "Send {username} a gift".
     pub recipient_username: Option<String>,
+    pub recipient_id: Option<dc_state::Id>,
+    pub application_id: Option<String>,
     pub application_name: String,
     pub items: Vec<GiftCatalogItem>,
     pub is_own_profile: bool,
@@ -160,7 +162,9 @@ impl Root {
                                 .text_color(color("--text-muted"))
                                 .child(app_shop_label.to_uppercase()),
                         )
-                        .child(
+                        .child({
+                            let app_id = modal.application_id.clone();
+                            let app_name = modal.application_name.clone();
                             div()
                                 .id("shop-gift-view-game")
                                 .px(px(10.))
@@ -173,11 +177,26 @@ impl Root {
                                 .font_weight(FontWeight(500.))
                                 .text_color(color("--text-strong"))
                                 .child(dc_intl::t("ajHoOr"))
-                                .on_click(cx.listener(|this, _, _, cx| {
+                                .on_click(cx.listener(move |this, _, _, cx| {
                                     this.close_shop_gift_cta();
-                                    cx.notify();
-                                })),
-                        ),
+                                    let resolved = app_id
+                                        .clone()
+                                        .filter(|id| !id.is_empty())
+                                        .or_else(|| {
+                                            crate::ui::profile_editor::widgets::known_game_entries()
+                                                .into_iter()
+                                                .find_map(|(id, name)| {
+                                                    name.eq_ignore_ascii_case(&app_name)
+                                                        .then(|| id.to_string())
+                                                })
+                                        });
+                                    if let Some(id) = resolved {
+                                        this.open_game_profile(id, cx);
+                                    } else {
+                                        cx.notify();
+                                    }
+                                }))
+                        }),
                 )
                 .child(
                     div()
@@ -258,7 +277,10 @@ impl Root {
                                         .text_color(color("--text-strong"))
                                         .child(item.product_name.clone()),
                                 )
-                                .child(
+                                .child({
+                                    let sku_id = item.id.clone();
+                                    let recipient_id = modal.recipient_id;
+                                    let gift = !is_self;
                                     div()
                                         .id(SharedString::from(format!("shop-gift-cta-{idx}")))
                                         .h(px(34.))
@@ -276,11 +298,15 @@ impl Root {
                                         .font_weight(FontWeight(500.))
                                         .text_color(color("--white"))
                                         .child(cta)
-                                        .on_click(cx.listener(|this, _, _, cx| {
+                                        .on_click(cx.listener(move |this, _, _, cx| {
                                             this.close_shop_gift_cta();
-                                            cx.notify();
-                                        })),
-                                );
+                                            if gift {
+                                                this.shop_open_gift(&sku_id, recipient_id, cx);
+                                            } else {
+                                                this.shop_buy(&sku_id, false, cx);
+                                            }
+                                        }))
+                                });
                             self.with_tip(
                                 format!("shop-gift-card-tip-{idx}-{}", item.id),
                                 crate::ui::tooltip::Tip::body(
@@ -437,6 +463,8 @@ impl Root {
                 "generic" => Some(String::new()),
                 _ => Some("loreanxavier".to_owned()),
             },
+            recipient_id: None,
+            application_id: Some("700136079562375258".to_owned()),
             application_name: "Valorant".to_owned(),
             items,
             is_own_profile: arg == "self",

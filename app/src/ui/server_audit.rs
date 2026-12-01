@@ -784,6 +784,112 @@ fn hex_colour(value: u64) -> String {
     format!("#{value:06X}")
 }
 
+/// `N.PZ` (`627794.js`): human-readable label for an AutoMod action type (`890634.js` `AH`).
+fn automod_action_name(kind: u64) -> &'static str {
+    match kind {
+        1 => dc_intl::t("d1ab8n"),
+        2 => dc_intl::t("Y+VmvU"),
+        3 => dc_intl::t("6WPxY2"),
+        4 => dc_intl::t("NPO8ee"),
+        _ => dc_intl::t("SP9BBx"),
+    }
+}
+
+/// `N.X3` (`627794.js`): human-readable label for an AutoMod event type (`890634.js` `Mc`).
+fn automod_event_type_name(kind: u64) -> &'static str {
+    match kind {
+        1 => dc_intl::t("NlQW4P"),
+        2 => dc_intl::t("Q+68IX"),
+        _ => dc_intl::t("SP9BBx"),
+    }
+}
+
+/// `N.nl` (`627794.js`): human-readable label for an AutoMod trigger type (`890634.js` `uh`).
+fn automod_trigger_type_name(kind: u64) -> &'static str {
+    match kind {
+        1 => dc_intl::t("ffR2cM"),
+        3 => dc_intl::t("puF/Os"),
+        4 => dc_intl::t("LnGhZv"),
+        5 => dc_intl::t("pX7i6n"),
+        6 => dc_intl::t("q1L2v8"),
+        8 => dc_intl::t("VxE3o6"),
+        _ => dc_intl::t("SP9BBx"),
+    }
+}
+
+fn automod_quoted_list(items: &[Value]) -> String {
+    items
+        .iter()
+        .map(|item| format!("'{}'", value_text(item)))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// Formats `trigger_metadata` (`898472.js`) into readable plain text instead of raw JSON.
+fn automod_trigger_metadata_text(value: &Value) -> Option<String> {
+    let map = value.as_object()?;
+    if let Some(keywords) = map.get("keyword_filter").and_then(Value::as_array) {
+        let joined = automod_quoted_list(keywords);
+        let mut args = HashMap::new();
+        args.insert("newValue", joined);
+        let formatted: String = format_message("y91UXV", &args, None)
+            .into_iter()
+            .map(|span| match span {
+                Span::Plain(text) | Span::Strong(text) | Span::Swatch(text) => text,
+            })
+            .collect();
+        if !formatted.is_empty() {
+            return Some(formatted);
+        }
+    }
+    let mut parts = Vec::new();
+    if let Some(patterns) = map.get("regex_patterns").and_then(Value::as_array)
+        && !patterns.is_empty()
+    {
+        parts.push(format!("regex: {}", automod_quoted_list(patterns)));
+    }
+    if let Some(allow) = map.get("allow_list").and_then(Value::as_array)
+        && !allow.is_empty()
+    {
+        parts.push(format!("allowed: {}", automod_quoted_list(allow)));
+    }
+    if let Some(presets) = map.get("presets").and_then(Value::as_array)
+        && !presets.is_empty()
+    {
+        let names = presets
+            .iter()
+            .filter_map(Value::as_u64)
+            .map(|preset| match preset {
+                1 => "Profanity",
+                2 => "Sexual Content",
+                3 => "Slurs",
+                _ => dc_intl::t("SP9BBx"),
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+        if !names.is_empty() {
+            parts.push(format!("presets: {names}"));
+        }
+    }
+    if let Some(limit) = map.get("mention_total_limit").and_then(Value::as_u64) {
+        parts.push(format!("mention limit: {limit}"));
+    }
+    if let Some(raid) = map
+        .get("mention_raid_protection_enabled")
+        .and_then(Value::as_bool)
+    {
+        parts.push(format!(
+            "raid protection: {}",
+            if raid { "enabled" } else { "disabled" }
+        ));
+    }
+    Some(if parts.is_empty() {
+        value.to_string()
+    } else {
+        parts.join(", ")
+    })
+}
+
 /// The whole page's state.
 #[derive(Default)]
 pub(crate) struct AuditState {
@@ -1417,7 +1523,38 @@ impl Root {
                     })
                     .collect()
             }
-            "auto_moderation_add_keywords"
+            "actions" | "auto_moderation_actions" if is_rule => map_both(&|value| {
+                let items = value.as_array()?;
+                let formatted = items
+                    .iter()
+                    .filter_map(|item| item["type"].as_u64().or_else(|| item.as_u64()))
+                    .map(automod_action_name)
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                Some(formatted)
+            }),
+            "event_type" | "auto_moderation_event_type" if is_rule => map_both(&|value| {
+                value
+                    .as_u64()
+                    .or_else(|| value.as_str()?.parse::<u64>().ok())
+                    .map(|kind| automod_event_type_name(kind).to_owned())
+            }),
+            "trigger_type" | "auto_moderation_trigger_type" if is_rule => map_both(&|value| {
+                value
+                    .as_u64()
+                    .or_else(|| value.as_str()?.parse::<u64>().ok())
+                    .map(|kind| automod_trigger_type_name(kind).to_owned())
+            }),
+            "trigger_metadata" | "auto_moderation_trigger_metadata" if is_rule => {
+                map_both(&automod_trigger_metadata_text)
+            }
+            "$add_keyword_filter"
+            | "$remove_keyword_filter"
+            | "$add_regex_patterns"
+            | "$remove_regex_patterns"
+            | "$add_allow_list"
+            | "$remove_allow_list"
+            | "auto_moderation_add_keywords"
             | "auto_moderation_remove_keywords"
             | "auto_moderation_add_regex_patterns"
             | "auto_moderation_remove_regex_patterns"
@@ -1425,42 +1562,44 @@ impl Root {
             | "auto_moderation_remove_allow_list"
                 if is_rule =>
             {
-                map_both(&|value| {
-                    Some(
-                        value
-                            .as_array()?
-                            .iter()
-                            .map(|item| format!("'{}'", value_text(item)))
-                            .collect::<Vec<_>>()
-                            .join(", "),
-                    )
-                })
+                map_both(&|value| Some(automod_quoted_list(value.as_array()?)))
             }
-            "auto_moderation_exempt_channels" if is_rule => map_both(&|value| {
-                Some(
-                    value
-                        .as_array()?
-                        .iter()
-                        .filter_map(|channel| self.audit_channel(guild, channel.as_str()?))
-                        .collect::<Vec<_>>()
-                        .join(", "),
-                )
+            "exempt_channels" | "auto_moderation_exempt_channels" if is_rule => map_both(&|value| {
+                let names: Vec<String> = value
+                    .as_array()?
+                    .iter()
+                    .filter_map(|channel| self.audit_channel(guild, channel.as_str()?))
+                    .collect();
+                Some(if names.is_empty() {
+                    plain_message("K/EdV8")
+                } else {
+                    names.join(", ")
+                })
             }),
-            "auto_moderation_exempt_roles" if is_rule => map_both(&|value| {
-                let known = self.stores.guild(guild)?;
-                Some(
-                    value
-                        .as_array()?
-                        .iter()
-                        .filter_map(|role| {
-                            known
-                                .roles
-                                .get(&role.as_str()?.parse::<Id>().ok()?)
-                                .cloned()
-                        })
-                        .collect::<Vec<_>>()
-                        .join(", "),
-                )
+            "exempt_roles" | "auto_moderation_exempt_roles" if is_rule => map_both(&|value| {
+                let names: Vec<String> = self
+                    .stores
+                    .guild(guild)
+                    .map(|known| {
+                        value
+                            .as_array()
+                            .into_iter()
+                            .flatten()
+                            .filter_map(|role| {
+                                known
+                                    .roles
+                                    .get(&role.as_str()?.parse::<Id>().ok()?)
+                                    .cloned()
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let _ = value.as_array()?;
+                Some(if names.is_empty() {
+                    plain_message("K/EdV8")
+                } else {
+                    names.join(", ")
+                })
             }),
             "scheduled_start_time" | "scheduled_end_time" => map_both(&|value| {
                 let time = chrono::DateTime::parse_from_rfc3339(value.as_str()?).ok()?;
@@ -2877,5 +3016,37 @@ mod tests {
         assert_eq!(calendar(at(7, 9), now), "Yesterday at 9:05 AM");
         assert_eq!(calendar(at(4, 9), now), "Last Wednesday at 9:05 AM");
         assert_eq!(calendar(at(1, 9), now), "11/01/2026");
+    }
+
+    #[test]
+    fn automod_enums_and_metadata_format_cleanly() {
+        assert_eq!(automod_action_name(1), "Block message");
+        assert_eq!(automod_action_name(2), "Send alert");
+        assert_eq!(automod_action_name(3), "Timeout user");
+        assert_eq!(automod_action_name(4), "Block member interactions");
+        assert_eq!(automod_event_type_name(1), "Message Send");
+        assert_eq!(automod_event_type_name(2), "Member join or update");
+        assert_eq!(automod_trigger_type_name(1), "Block Custom Words");
+        assert_eq!(
+            automod_trigger_type_name(5),
+            "Block Mention Spam"
+        );
+
+        let kw = json!({"keyword_filter": ["foo", "bar"]});
+        assert_eq!(
+            automod_trigger_metadata_text(&kw).as_deref(),
+            Some("keywords to 'foo', 'bar'")
+        );
+
+        let presets = json!({"presets": [1, 3], "mention_total_limit": 5});
+        assert_eq!(
+            automod_trigger_metadata_text(&presets).as_deref(),
+            Some("presets: Profanity, Slurs, mention limit: 5")
+        );
+
+        assert_eq!(
+            automod_quoted_list(&[json!("alpha"), json!("beta")]),
+            "'alpha', 'beta'"
+        );
     }
 }

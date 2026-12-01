@@ -198,11 +198,12 @@ fn small_button(
 }
 
 impl Root {
-    /// Opens the fiat Buy or Send a Gift checkout modal for `sku`.
-    pub(super) fn shop_open_fiat_checkout(
+    /// Opens the fiat Buy or Send a Gift checkout modal, optionally pre-selecting `recipient_id`.
+    pub(super) fn shop_open_fiat_checkout_for(
         &mut self,
         sku: &str,
         gift: bool,
+        recipient_id: Option<dc_state::Id>,
         cx: &mut Context<Self>,
     ) {
         self.request_billing();
@@ -255,7 +256,11 @@ impl Root {
         }
 
         self.shop.fiat_checkout = Some(checkout);
-        if !gift {
+        if gift {
+            if let Some(uid) = recipient_id {
+                self.shop_checkout_select_recipient(uid, cx);
+            }
+        } else {
             self.shop_checkout_fetch_preview(cx);
         }
         cx.notify();

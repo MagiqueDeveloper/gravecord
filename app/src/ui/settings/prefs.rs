@@ -120,6 +120,7 @@ fn generic_choices(saved: &Value) -> HashMap<&'static str, Choice> {
     };
     page_keys()
         .keys()
+        .filter(|key| proto_spec(key).is_none() && local_spec(key).is_none())
         .filter_map(|key| {
             let value = map.get(*key)?;
             let choice = if let Some(on) = value.as_bool() {
@@ -535,5 +536,18 @@ mod tests {
         // Every option of such a radio has an enum value.
         let pages = include_str!("pages.rs");
         assert!(pages.contains("key: \"dm_spam_setting\""));
+    }
+
+    #[test]
+    fn generic_choices_skips_proto_and_local_prefs() {
+        let saved = json!({
+            "developer_mode": false,
+            "underline_links": true,
+            "hardware_acceleration": true,
+        });
+        let choices = generic_choices(&saved);
+        assert!(!choices.contains_key("developer_mode"));
+        assert!(!choices.contains_key("underline_links"));
+        assert!(!choices.contains_key("hardware_acceleration"));
     }
 }

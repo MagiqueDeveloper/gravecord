@@ -66,6 +66,16 @@ impl Root {
 
     /// "Buy for ..." and the gift button: opens the checkout flow (module 661925 gates unverified accounts).
     pub(super) fn shop_buy(&mut self, sku: &str, gift: bool, cx: &mut Context<Self>) {
+        self.shop_buy_for(sku, gift, None, cx);
+    }
+
+    pub(super) fn shop_buy_for(
+        &mut self,
+        sku: &str,
+        gift: bool,
+        recipient_id: Option<dc_state::Id>,
+        cx: &mut Context<Self>,
+    ) {
         #[cfg(not(feature = "capture"))]
         if !self.stores.account.verified {
             self.open_verify_email_before_purchase(cx);
@@ -101,7 +111,7 @@ impl Root {
         if self.shop.modal.is_none() {
             self.shop.modal = Some(sku.to_owned());
         }
-        self.shop_open_fiat_checkout(sku, gift, cx);
+        self.shop_open_fiat_checkout_for(sku, gift, recipient_id, cx);
     }
 
     /// The heart (module 124557): optimistic toggle guarded by `wishlist_busy`, announces

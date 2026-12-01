@@ -1245,11 +1245,9 @@ impl Root {
                                 let route = format!(
                                     "/users/{user_id}/profile?type=sidebar&with_mutual_guilds=true&with_mutual_friends=true&with_mutual_friends_count=true"
                                 );
-                                let _ = this.requests.send(crate::net::Request::Rest {
-                                    key: Some(format!("profile:{user_id}")),
-                                    method: reqwest::Method::GET,
+                                let _ = this.requests.send(crate::net::Request::Fetch {
+                                    key: format!("profile:{user_id}"),
                                     route,
-                                    body: None,
                                 });
                             }
                             cx.notify();

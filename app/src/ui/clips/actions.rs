@@ -713,8 +713,9 @@ impl Root {
         } else {
             2
         };
-        let voice_on = self.clips.engine.ui.menu.allow_voice_in_others_clips;
-        let (manual_sub, auto_sub) = clips_mode_subtexts(Some("Alt+C"));
+        let voice_on = self.pref_on("clips_allow_voice_recording_setting", true);
+        let keybind = self.clips.keybind_label();
+        let (manual_sub, auto_sub) = clips_mode_subtexts(keybind.as_deref());
 
         let radio_row = |id: &'static str,
                          title: &'static str,
@@ -892,8 +893,12 @@ impl Root {
                             }),
                     )
                     .on_click(cx.listener(|this, _, _, cx| {
+                        this.toggle_pref("clips_allow_voice_recording_setting", true);
                         this.clips.engine.ui.menu.allow_voice_in_others_clips =
-                            !this.clips.engine.ui.menu.allow_voice_in_others_clips;
+                            this.pref_on("clips_allow_voice_recording_setting", true);
+                        if let Some(call) = this.call.as_ref() {
+                            this.send_voice_state(call.guild, Some(call.channel));
+                        }
                         cx.notify();
                     })),
             )
@@ -953,6 +958,10 @@ impl Root {
         if arg.eq_ignore_ascii_case("auto") {
             self.clips.set_clips_capture_mode(true, true);
             self.clips.engine.ui.menu.allow_voice_in_others_clips = true;
+            self.setting_choices.insert(
+                "clips_allow_voice_recording_setting",
+                crate::ui::settings::Choice::On(true),
+            );
         }
         cx.notify();
         format!(

@@ -985,6 +985,33 @@ impl Root {
             .into_any_element()
     }
 
+    /// Whether the account is a teen age group blocked from speaking on Stages (`36149.js` `yM`).
+    fn stage_is_teen_age_group(&self) -> bool {
+        matches!(self.stores.account.age_verification_status, Some(2 | 6))
+    }
+
+    /// Stage fullscreen body when the active call is inside a Stage channel (`voice_view::call_fullscreen_layer`).
+    pub(super) fn stage_fullscreen_body(
+        &self,
+        guild: Id,
+        channel_id: Id,
+        width: f32,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let channel = self
+            .stores
+            .guild(guild)
+            .and_then(|known| known.channels.iter().find(|ch| ch.id == channel_id))?;
+        if !Self::is_stage_channel(channel) {
+            return None;
+        }
+        let (topic, is_live) = match self.stores.stage_instances.get_by_channel(channel_id) {
+            Some(instance) => (instance.topic.clone(), true),
+            None => (channel.name.clone(), false),
+        };
+        Some(self.stage_live_for(guild, channel, topic, is_live, Some(width), cx))
+    }
+
     /// The live Stage on black: `participants_ZW-j0k` over the speakers' and audience's sections, the controls under
     /// them (`bottomControls_rTsZa_`).
     fn stage_live(
@@ -994,7 +1021,25 @@ impl Root {
         is_live: bool,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let guild = self.guild.unwrap_or_default();
+        self.stage_live_for(
+            self.guild.unwrap_or_default(),
+            channel,
+            topic,
+            is_live,
+            None,
+            cx,
+        )
+    }
+
+    fn stage_live_for(
+        &self,
+        guild: Id,
+        channel: &Channel,
+        topic: String,
+        is_live: bool,
+        width_override: Option<f32>,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let target = channel.id;
         let mut speakers = Vec::new();
         let mut audience = Vec::new();
@@ -1176,15 +1221,44 @@ impl Root {
                 )
                 .into_any_element()
         };
-        let mut section = |title: String,
-                           people: &[dc_state::User],
-                           icon_name: &'static str,
-                           is_speaker: bool| {
+        let speaker_tiles = (!self.call_popped_out()
+            && !speakers.is_empty()
+            && !self.stage_speakers_collapsed)
+            .then(|| speakers.iter().map(|user| tile(user, true)).collect::<Vec<_>>());
+        let audience_tiles = (!self.call_popped_out() && !self.stage_audience_collapsed)
+            .then(|| audience.iter().map(|user| tile(user, false)).collect::<Vec<_>>());
+        let section = |header_id: &'static str,
+                       title: String,
+                       tiles: Option<Vec<AnyElement>>,
+                       icon_name: &'static str,
+                       is_speaker: bool,
+                       collapsed: bool| {
+            let chevron = gpui::svg()
+                .path("icons/chevron_down.svg")
+                .size(px(20.))
+                .text_color(color("--interactive-icon-default"))
+                .when(collapsed, |s| {
+                    s.with_transformation(gpui::Transformation::rotate(gpui::radians(
+                        -std::f32::consts::FRAC_PI_2,
+                    )))
+                });
             div()
                 .flex_none()
                 .child(
                     div()
+                        .id(header_id)
                         .h(px(49.))
+                        .rounded(px(4.))
+                        .cursor_pointer()
+                        .hover(|style| style.bg(color("--background-mod-subtle")))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            if is_speaker {
+                                this.stage_speakers_collapsed = !this.stage_speakers_collapsed;
+                            } else {
+                                this.stage_audience_collapsed = !this.stage_audience_collapsed;
+                            }
+                            cx.notify();
+                        }))
                         .flex()
                         .items_center()
                         .border_b_1()
@@ -1204,38 +1278,40 @@ impl Root {
                                 .text_color(color("--text-strong"))
                                 .child(title),
                         )
-                        .child(div().mr(px(16.)).child(icon(
-                            "chevron_down",
-                            20.,
-                            "--interactive-icon-default",
-                        ))),
+                        .child(div().mr(px(16.)).child(chevron)),
                 )
-                .child(
-                    div()
-                        .pt(px(12.))
-                        .pl(px(2.6))
-                        .pb(px(12.))
-                        .flex()
-                        .flex_wrap()
-                        .gap(px(5.))
-                        .children(people.iter().map(|user| tile(user, is_speaker))),
-                )
+                .when_some(tiles, |wrapper, items| {
+                    wrapper.child(
+                        div()
+                            .pt(px(12.))
+                            .pl(px(2.6))
+                            .pb(px(12.))
+                            .flex()
+                            .flex_wrap()
+                            .gap(px(5.))
+                            .children(items),
+                    )
+                })
                 .into_any_element()
         };
         let speakers_section = (!self.call_popped_out() && !speakers.is_empty()).then(|| {
             section(
+                "stage-speakers-header",
                 format!("{} \u{2013} {}", dc_intl::t("CduOkx"), speakers.len()),
-                &speakers,
+                speaker_tiles,
                 "members",
                 true,
+                self.stage_speakers_collapsed,
             )
         });
         let audience_section = (!self.call_popped_out()).then(|| {
             section(
+                "stage-audience-header",
                 format!("{} \u{2013} {}", dc_intl::t("3foUu5"), audience.len()),
-                &audience,
+                audience_tiles,
                 "members",
                 false,
+                self.stage_audience_collapsed,
             )
         });
         // stage-live and stage-live-hover: at rest the page shows neither the header nor the controls; the pointer over
@@ -1248,9 +1324,74 @@ impl Root {
             requests,
             self.stage_chat_button(target, cx),
         );
-        let round = |id: &'static str, glyph: &'static str| {
+        let soundboard_disabled =
+            !self.can_use_soundboard() || self.soundboard_disabled().is_some() || !in_call;
+        let soundboard_open = self.panel.popout == Some(super::voice_panel::Popout::Soundboard);
+        let soundboard_btn = div()
+            .id("stage-sound")
+            .relative()
+            .size(px(40.))
+            .rounded(px(8.))
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(self.anchor_probe("call-soundboard"))
+            .when(soundboard_disabled, |d| d.opacity(0.45))
+            .when(soundboard_open, |d| d.bg(gpui::hsla(0., 0., 1., 0.1)))
+            .when(!soundboard_disabled, |d| {
+                d.cursor_pointer()
+                    .hover(|style| style.bg(color("--interactive-background-hover")))
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        if this.panel.popout == Some(super::voice_panel::Popout::Soundboard) {
+                            this.close_panel_popout(cx);
+                        } else {
+                            this.open_call_bar_soundboard(window, cx);
+                        }
+                    }))
+            })
+            .child(icon(
+                if soundboard_disabled {
+                    "voice_soundboard_off"
+                } else {
+                    "voice_soundboard"
+                },
+                20.,
+                "--white",
+            ));
+        let speaker_muted = self.engine_mute();
+        let is_active_speaker = !listening && in_call;
+        let can_self_unmute = listening && moderator && in_call;
+        let mic_btn = if is_active_speaker {
             div()
-                .id(id)
+                .id("stage-mic")
+                .size(px(40.))
+                .rounded(px(8.))
+                .flex()
+                .items_center()
+                .justify_center()
+                .cursor_pointer()
+                .when(speaker_muted, |d| {
+                    d.bg(color("--opacity-red-12"))
+                        .hover(|style| style.bg(color("--opacity-red-16")))
+                })
+                .when(!speaker_muted, |d| {
+                    d.hover(|style| style.bg(color("--interactive-background-hover")))
+                })
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.toggle_self_mute(cx);
+                }))
+                .child(icon(
+                    if speaker_muted {
+                        "stage_mic_off"
+                    } else {
+                        "mic"
+                    },
+                    20.,
+                    if speaker_muted { "--red-400" } else { "--white" },
+                ))
+        } else if can_self_unmute {
+            div()
+                .id("stage-mic")
                 .size(px(40.))
                 .rounded(px(8.))
                 .flex()
@@ -1258,14 +1399,56 @@ impl Root {
                 .justify_center()
                 .cursor_pointer()
                 .hover(|style| style.bg(color("--interactive-background-hover")))
-                .child(icon(glyph, 20., "--white"))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    let _ = this.requests.send(Request::Rest {
+                        key: None,
+                        method: reqwest::Method::PATCH,
+                        route: format!("/guilds/{guild}/voice-states/@me"),
+                        body: Some(json!({
+                            "channel_id": target.to_string(),
+                            "suppress": false
+                        })),
+                    });
+                    cx.notify();
+                }))
+                .child(icon("stage_mic_off", 20., "--white"))
+        } else {
+            div()
+                .id("stage-mic")
+                .size(px(40.))
+                .rounded(px(8.))
+                .flex()
+                .items_center()
+                .justify_center()
+                .opacity(0.45)
+                .child(icon("stage_mic_off", 20., "--white"))
         };
+        let more_open = self.vv.menu == Some(super::voice_view::Menu::More);
+        let more_btn = div()
+            .id("stage-more")
+            .relative()
+            .size(px(40.))
+            .rounded(px(8.))
+            .flex()
+            .items_center()
+            .justify_center()
+            .cursor_pointer()
+            .child(self.anchor_probe("call-more"))
+            .when(more_open, |d| d.bg(gpui::hsla(0., 0., 1., 0.1)))
+            .hover(|style| style.bg(color("--interactive-background-hover")))
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.vv.shown_call = (guild, target);
+                this.toggle_bar_menu("call-more", super::voice_view::Menu::More, cx);
+            }))
+            .child(icon("voice_view_more", 20., "--white"));
         // The leave button's red is the notification red (210, 45, 57) in stage-ann/stage-leave-menu.
         let red = color("--background-feedback-notification");
         let menu_open = moderator && self.stage_leave_menu;
+        let controls_visible = menu_open || more_open || soundboard_open;
         // `End Stage for Everyone` (stage-ann/stage-leave-menu): a 202 by 54 popout above the caret,
         // anchored from the bottom so it stays over the control bar at every window height.
-        let stage_w = (self.viewport.0 - self.combined_sidebar_width()).max(320.);
+        let stage_w =
+            width_override.unwrap_or_else(|| (self.viewport.0 - self.combined_sidebar_width()).max(320.));
         let leave_left = (stage_w / 2. + 3.).clamp(8., (stage_w - 210.).max(8.));
         let leave_menu = menu_open.then(|| {
             div()
@@ -1323,7 +1506,7 @@ impl Root {
         });
         let controls = div()
             .absolute()
-            .when(!menu_open, |this| this.invisible())
+            .when(!controls_visible, |this| this.invisible())
             .group_hover("stage-live", |style| style.visible())
             .left_0()
             .right_0()
@@ -1349,11 +1532,11 @@ impl Root {
                             .flex()
                             .items_center()
                             .gap(px(8.))
-                            .child(round("stage-sound", "voice_soundboard_off"))
+                            .child(soundboard_btn)
                             .child(hand)
-                            .child(round("stage-mic", "stage_mic_off"))
+                            .child(mic_btn)
                             .children(live_invite_btn)
-                            .child(round("stage-more", "voice_view_more")),
+                            .child(more_btn),
                     )
                     .child(
                         div()
@@ -1432,9 +1615,7 @@ impl Root {
                             .cursor_pointer()
                             .child(icon("voice_view_fullscreen", 24., "--white"))
                             .on_click(cx.listener(|this, _, window, cx| {
-                                this.vv.fullscreen = !this.vv.fullscreen;
-                                window.toggle_fullscreen();
-                                cx.notify();
+                                this.toggle_call_fullscreen(window, cx);
                             })),
                     ),
             );
@@ -1656,6 +1837,7 @@ impl Root {
             })
             .child(controls)
             .children(leave_menu)
+            .children(self.voice_menus(target, stage_w, self.viewport.1, cx))
             .children(self.tile_menu_layer(cx));
         match sidebar {
             // The requests sidebar of module 374873 at the Stage's right.
@@ -2157,66 +2339,94 @@ impl Root {
             .flex()
             .items_center()
             .child(div().flex_1().child(open.field.clone()));
-        // `ageVerificationNotice_CWLnwx`: a warning box, 62 high with 12px of padding, whose link is drawn only
-        // ("Confirm age" is never pressed). Shown always: the account's age state is not read.
-        let age_notice = div()
-            .mt(px(8.))
-            .w_full()
-            .rounded(px(8.))
-            .border_1()
-            .border_color(Rgba {
-                a: 0.32,
-                ..rgba(0xe8a838ff)
-            })
-            .bg(Rgba {
-                a: 0.08,
-                ..rgba(0xe8a838ff)
-            })
-            .p(px(12.))
-            .flex()
-            .items_start()
-            .child(
-                div()
-                    .flex_none()
-                    .h(px(18.))
-                    .flex()
-                    .items_center()
-                    .child(icon("warning_triangle", 16., "--text-feedback-warning")),
-            )
-            .child(
-                div()
-                    .ml(px(8.))
-                    .flex_1()
-                    .min_w(px(0.))
-                    .text_size(px(14.))
-                    .line_height(px(18.))
-                    .text_color(color("--text-strong"))
-                    .child({
-                        let runs = dc_intl::format_runs("edpbxy", &[]);
-                        let mut notice = String::new();
-                        let mut highlight = None;
-                        for (part, tag) in runs {
-                            let start = notice.len();
-                            notice.push_str(&part);
-                            if tag.as_deref() == Some("hook") {
-                                highlight = Some(start..notice.len());
+        // Module `660110`: only shown when `stage_speaking_age_gated()` (`418208.Vv`).
+        // Teens (`2 | 6`) see info copy linking Learn More (`iWGjcg`); unverified users see warning linking confirmation (`edpbxy`).
+        let age_notice = self.stores.account.stage_speaking_age_gated().then(|| {
+            let is_teen = self.stage_is_teen_age_group();
+            let key = if is_teen { "iWGjcg" } else { "edpbxy" };
+            let (border_rgb, bg_rgb, icon_name, icon_token) = if is_teen {
+                (0x5865f2ff, 0x5865f2ff, "circle_info", "--text-feedback-info")
+            } else {
+                (
+                    0xe8a838ff,
+                    0xe8a838ff,
+                    "warning_triangle",
+                    "--text-feedback-warning",
+                )
+            };
+            let notice = div()
+                .id("start-stage-age-notice")
+                .mt(px(8.))
+                .w_full()
+                .rounded(px(8.))
+                .border_1()
+                .border_color(Rgba {
+                    a: 0.32,
+                    ..rgba(border_rgb)
+                })
+                .bg(Rgba {
+                    a: 0.08,
+                    ..rgba(bg_rgb)
+                })
+                .p(px(12.))
+                .flex()
+                .items_start()
+                .cursor_pointer()
+                .child(
+                    div()
+                        .flex_none()
+                        .h(px(18.))
+                        .flex()
+                        .items_center()
+                        .child(icon(icon_name, 16., icon_token)),
+                )
+                .child(
+                    div()
+                        .ml(px(8.))
+                        .flex_1()
+                        .min_w(px(0.))
+                        .text_size(px(14.))
+                        .line_height(px(18.))
+                        .text_color(color("--text-strong"))
+                        .child({
+                            let runs = dc_intl::format_runs(key, &[]);
+                            let mut text_out = String::new();
+                            let mut highlight = None;
+                            for (part, tag) in runs {
+                                let start = text_out.len();
+                                text_out.push_str(&part);
+                                if tag.as_deref() == Some("hook") {
+                                    highlight = Some(start..text_out.len());
+                                }
                             }
-                        }
-                        gpui::StyledText::new(notice).with_highlights(highlight.map(|range| {
-                            (
-                                range,
-                                gpui::HighlightStyle {
-                                    underline: Some(gpui::UnderlineStyle {
-                                        thickness: px(1.),
-                                        color: None,
-                                        wavy: false,
-                                    }),
-                                    ..Default::default()
-                                },
-                            )
-                        }))
-                    }),
-            );
+                            gpui::StyledText::new(text_out).with_highlights(highlight.map(|range| {
+                                (
+                                    range,
+                                    gpui::HighlightStyle {
+                                        underline: Some(gpui::UnderlineStyle {
+                                            thickness: px(1.),
+                                            color: None,
+                                            wavy: false,
+                                        }),
+                                        ..Default::default()
+                                    },
+                                )
+                            }))
+                        }),
+                );
+            if is_teen {
+                notice.on_click(|_, _, cx| {
+                    cx.open_url(super::age_verification_modal::AGE_VERIFY_LEARN_MORE_URL);
+                })
+            } else {
+                notice.on_click(cx.listener(|this, _, _, cx| {
+                    this.open_age_verification_modal(
+                        super::age_verification_modal::AgeVerificationEntryPoint::StartStagePrompt,
+                        cx,
+                    );
+                }))
+            }
+        });
         // `blockedUsersContainer_CWLnwx` (module 128347): for a Stage not live yet with blocked or ignored people in it,
         // the notice of module 918192.
         let blocked_notice = (!open.editing)
@@ -2247,7 +2457,7 @@ impl Root {
                     ),
             )
             .child(input)
-            .child(age_notice)
+            .children(age_notice)
             .children(open.error.clone().map(|message| {
                 div()
                     .text_size(px(14.))
@@ -3063,5 +3273,28 @@ mod hand_tests {
             true, false, false
         ));
         assert_eq!(dc_intl::t("GMZqSi"), "Stage Moderator");
+    }
+
+    #[test]
+    fn start_stage_age_notice_660110_gates_and_copies() {
+        assert!(dc_intl::has_key("edpbxy"));
+        assert!(dc_intl::has_key("iWGjcg"));
+        let mut account = dc_state::Account::default();
+        // When STAGE_SPEAKING age gate bit is clear, Start Stage never shows the age notice.
+        assert!(!account.stage_speaking_age_gated());
+
+        // When age gate bit is set and user is unverified (None / 1), warning notice appears.
+        account.age_gated_features = dc_state::Account::AGE_GATE_STAGE_SPEAKING;
+        assert!(account.stage_speaking_age_gated());
+        assert!(!matches!(account.age_verification_status, Some(2 | 6)));
+
+        // Teens (2 | 6) still see the notice (info variant `iWGjcg`).
+        account.age_verification_status = Some(2);
+        assert!(account.stage_speaking_age_gated());
+        assert!(matches!(account.age_verification_status, Some(2 | 6)));
+
+        // Verified adults (3 | 4) do not see the age notice.
+        account.age_verification_status = Some(3);
+        assert!(!account.stage_speaking_age_gated());
     }
 }

@@ -21,6 +21,8 @@ use std::collections::HashMap;
 
 pub(super) const EMOJIS_PREFIX: &str = "guild-emojis:";
 const UPLOADED_PREFIX: &str = "guild-emojis:uploaded:";
+const EMOJI_PATCH_PREFIX: &str = "guild-emojis:patch:";
+const EMOJI_DELETE_PREFIX: &str = "guild-emojis:delete:";
 /// Module 473145 `sN` for a server without the MORE_EMOJI feature or extra slots.
 const BASE_SLOTS: usize = 50;
 
@@ -136,6 +138,19 @@ fn slots_available(count: usize) -> String {
     }
 }
 
+fn parse_emoji_mutation_response(envelope: &Value) -> Result<(), String> {
+    let (ok, inner) = super::unwrap_rest_response(envelope);
+    if ok {
+        Ok(())
+    } else {
+        Err(inner["message"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| dc_intl::t("5mlOCW"))
+            .to_owned())
+    }
+}
+
 impl Root {
     pub(super) fn request_emojis(&mut self, guild: Id) {
         let _ = self.requests.send(Request::Fetch {
@@ -152,6 +167,20 @@ impl Root {
                 self.emoji_upload_answered(guild, &answer, cx);
                 self.request_emojis(guild);
             }
+            return;
+        }
+        if let Some(guild) = key
+            .strip_prefix(EMOJI_PATCH_PREFIX)
+            .or_else(|| key.strip_prefix(EMOJI_DELETE_PREFIX))
+        {
+            let answer = self.fetched.remove(key).unwrap_or(Value::Null);
+            if let Err(msg) = parse_emoji_mutation_response(&answer) {
+                self.put_app_toast(msg, false, cx);
+                if let Ok(guild) = guild.parse::<Id>() {
+                    self.request_emojis(guild);
+                }
+            }
+            cx.notify();
             return;
         }
         let list: Vec<Value> = self
@@ -268,7 +297,7 @@ impl Root {
             known["name"] = Value::String(name.clone());
         }
         let _ = self.requests.send(Request::Rest {
-            key: None,
+            key: Some(format!("{EMOJI_PATCH_PREFIX}{guild}")),
             method: reqwest::Method::PATCH,
             route: format!("/guilds/{guild}/emojis/{emoji}"),
             body: Some(serde_json::json!({"name": name})),
@@ -277,7 +306,7 @@ impl Root {
 
     fn delete_emoji(&mut self, guild: Id, emoji: &str, cx: &mut Context<Self>) {
         let _ = self.requests.send(Request::Rest {
-            key: None,
+            key: Some(format!("{EMOJI_DELETE_PREFIX}{guild}")),
             method: reqwest::Method::DELETE,
             route: format!("/guilds/{guild}/emojis/{emoji}"),
             body: None,
@@ -972,6 +1001,36 @@ mod tests {
         assert_eq!(
             dc_intl::t("k7OALr"),
             "Your files are being prepared. Please wait."
+        );
+    }
+
+    #[test]
+    fn emoji_mutation_response_unwraps_errors_for_rollback() {
+        use serde_json::json;
+
+        assert_eq!(
+            parse_emoji_mutation_response(&json!({
+                "ok": true,
+                "status": 200,
+                "body": null
+            })),
+            Ok(())
+        );
+        assert_eq!(
+            parse_emoji_mutation_response(&json!({
+                "ok": false,
+                "status": 403,
+                "body": {"code": 50013, "message": "Missing Permissions"}
+            })),
+            Err("Missing Permissions".to_owned())
+        );
+        assert_eq!(
+            parse_emoji_mutation_response(&json!({
+                "ok": false,
+                "status": 0,
+                "body": null
+            })),
+            Err(dc_intl::t("5mlOCW").to_owned())
         );
     }
 }

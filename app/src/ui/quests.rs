@@ -304,6 +304,28 @@ fn tile_shows_external_cta(state: QuestCtaState, quest: &Quest) -> bool {
     }
 }
 
+/// Reverts an optimistic `claimed_at` update and flips an open reward modal for `qid` to `Error` on claim failure.
+fn rollback_quest_claim(
+    quests: &mut [Quest],
+    reward_modal: &mut Option<super::quest_reward_modal::QuestRewardModalState>,
+    qid: &str,
+) {
+    if let Some(quest) = quests.iter_mut().find(|q| q.id == qid)
+        && let Some(status) = quest.user_status.as_mut()
+    {
+        status.claimed_at = None;
+    }
+    if matches!(
+        reward_modal,
+        Some(super::quest_reward_modal::QuestRewardModalState::Claimed { quest_id, .. })
+            if quest_id == qid
+    ) {
+        *reward_modal = Some(super::quest_reward_modal::QuestRewardModalState::Error {
+            quest_id: qid.to_owned(),
+        });
+    }
+}
+
 impl Root {
     /// Quest Home is the Home content while its flag is set and nothing else has taken the content area.
     pub(super) fn quests_active(&self) -> bool {
@@ -551,13 +573,25 @@ impl Root {
                             }
                         }
                     }
-                } else if key.starts_with("quests:claim:")
-                    && !failed
-                    && body["ok"].as_bool() == Some(true)
-                {
-                    self.quests_fetch(CURRENT_KEY, dc_state::quests::CURRENT_ROUTE);
-                    self.quests_fetch(BALANCE_KEY, dc_state::quests::BALANCE_ROUTE);
-                    self.quests.currency.begin();
+                } else if let Some(qid) = key.strip_prefix("quests:claim:") {
+                    if !failed && body["ok"].as_bool() == Some(true) {
+                        self.apply_quest_rest_status(qid, &body);
+                        self.quests_fetch(CURRENT_KEY, dc_state::quests::CURRENT_ROUTE);
+                        self.quests_fetch(BALANCE_KEY, dc_state::quests::BALANCE_ROUTE);
+                        self.quests.currency.begin();
+                    } else {
+                        rollback_quest_claim(
+                            &mut self.quests.store.quests,
+                            &mut self.quest_reward_modal,
+                            qid,
+                        );
+                        let msg = body["body"]["message"]
+                            .as_str()
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or("Failed to claim quest reward.")
+                            .to_owned();
+                        self.put_app_toast(msg, false, cx);
+                    }
                 }
             }
         }
@@ -1365,6 +1399,7 @@ impl Root {
                 orb_amt,
                 (!primary_name.is_empty()).then_some(primary_name.as_str()),
             );
+            let reward_qid = quest.id.clone();
             self.quest_reward_tile(
                 QuestRewardTileProps {
                     id: format!("quest-reward-tile-{}", quest.id),
@@ -1376,7 +1411,7 @@ impl Root {
                     alt_label: tile_label,
                 },
                 Some(Box::new(move |this, cx| {
-                    this.open_quests(cx);
+                    this.open_quest_reward_modal(&reward_qid, cx);
                 })),
                 cx,
             )
@@ -4857,5 +4892,55 @@ mod tests {
             matched.get("q_active"),
             Some(&("111".to_owned(), Some("c:/games/game.exe".to_owned())))
         );
+    }
+
+    #[test]
+    fn failed_quest_claim_rolls_back_claimed_at_and_marks_modal_error() {
+        let mut quest = Quest::from_value(&serde_json::json!({
+            "id": "q_claim_fail",
+            "config": {
+                "config_version": 2,
+                "starts_at": "2026-01-01T00:00:00Z",
+                "expires_at": "2099-01-01T00:00:00Z",
+                "messages": {"quest_name": "Q", "game_title": "Game", "game_publisher": "Pub"},
+                "task_config_v2": {"tasks": {}},
+                "rewards_config": {"rewards": [], "platforms": [1]}
+            },
+            "user_status": {
+                "quest_id": "q_claim_fail",
+                "enrolled_at": "2026-01-01T00:00:00Z",
+                "completed_at": "2026-01-02T00:00:00Z",
+                "claimed_at": "2026-01-02T00:01:00Z"
+            }
+        }))
+        .unwrap();
+        quest.id = "q_claim_fail".to_owned();
+        let mut quests = vec![quest];
+        let mut modal = Some(super::super::quest_reward_modal::QuestRewardModalState::Claimed {
+            quest_id: "q_claim_fail".to_owned(),
+            quest_name: "Q".to_owned(),
+            game_title: "Game".to_owned(),
+            publisher: "Pub".to_owned(),
+            reward_name: "Reward".to_owned(),
+            reward_code: None,
+            is_game_quest: true,
+            cta_label: String::new(),
+            cta_url: String::new(),
+            orbs_earned: None,
+            orbs_balance: None,
+            is_in_game_reward: false,
+            reward_asset_url: None,
+            collectible_sku_id: None,
+            collectible_applied: false,
+            collectible_expiry_copy: None,
+        });
+
+        rollback_quest_claim(&mut quests, &mut modal, "q_claim_fail");
+        assert_eq!(quests[0].user_status.as_ref().unwrap().claimed_at, None);
+        assert!(matches!(
+            modal,
+            Some(super::super::quest_reward_modal::QuestRewardModalState::Error { ref quest_id })
+                if quest_id == "q_claim_fail"
+        ));
     }
 }

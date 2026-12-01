@@ -148,9 +148,10 @@ impl Root {
         body: &Value,
         cx: &mut Context<Self>,
     ) {
-        let failed = body["error"].is_string() || body["status"].as_u64().is_some_and(|s| s >= 400);
+        let (ok, inner) = super::unwrap_rest_response(body);
+        let failed = !ok;
         if key == TOTAL_REDEEMED_KEY {
-            if let Some(total) = body["body"]["total_redeemed"].as_u64() {
+            if !failed && let Some(total) = inner["total_redeemed"].as_u64() {
                 self.orb_wallet.total_redeemed = total;
             }
             cx.notify();
@@ -160,7 +161,7 @@ impl Root {
                 self.orb_wallet.load_error = true;
             } else {
                 self.orb_wallet.load_error = false;
-                if let Some(arr) = body["body"]["achievements"].as_array() {
+                if let Some(arr) = inner["achievements"].as_array() {
                     self.orb_wallet.challenges = arr
                         .iter()
                         .filter_map(|a| {
@@ -199,9 +200,19 @@ impl Root {
             }
             cx.notify();
         } else if let Some(sku_id) = key.strip_prefix(REDEEM_SKU_PREFIX) {
-            if let Some(pending) = self.shop.coupon_redeeming.take()
+            if failed {
+                if let Some(pending) = self.shop.coupon_redeeming.as_ref()
+                    && pending.sku_id == sku_id
+                {
+                    self.shop.coupon_redeeming = None;
+                }
+                let msg = inner["message"]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| dc_intl::t("5mlOCW"));
+                self.put_app_toast(msg.to_owned(), false, cx);
+            } else if let Some(pending) = self.shop.coupon_redeeming.take()
                 && pending.sku_id == sku_id
-                && !failed
             {
                 if let Some(bal) = self.orb_wallet.balance.as_mut() {
                     *bal = bal.saturating_sub(pending.orb_price);

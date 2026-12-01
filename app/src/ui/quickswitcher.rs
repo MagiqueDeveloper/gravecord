@@ -43,6 +43,7 @@ pub(crate) enum QueryMode {
     TextChannel,
     VoiceChannel,
     Guild,
+    GameProfile,
 }
 
 /// Built-in destinations of module `997625` (`queryInAppNavigations`).
@@ -81,6 +82,7 @@ pub(crate) enum Destination {
     TextChannel { guild: Id, id: Id, is_thread: bool },
     VoiceChannel { guild: Id, id: Id },
     Guild(Id),
+    GameProfile(Id),
     InAppNavigation(NavTarget),
 }
 
@@ -90,7 +92,10 @@ impl Destination {
             Self::GroupDm(id) | Self::TextChannel { id, .. } | Self::VoiceChannel { id, .. } => {
                 Some(id)
             }
-            Self::User(_) | Self::Guild(_) | Self::InAppNavigation(_) => None,
+            Self::User(_)
+            | Self::Guild(_)
+            | Self::GameProfile(_)
+            | Self::InAppNavigation(_) => None,
         }
     }
 }
@@ -155,7 +160,7 @@ fn protip_part(which: usize) -> String {
     part.copied().unwrap_or_default().to_owned()
 }
 
-/// Parses prefix modes `@`, `@@`, `#`, `!`, `*` (`793322:LV`).
+/// Parses prefix modes `@`, `@@`, `#`, `!`, `*`, `$` (`793322:LV`).
 fn parse_query_mode(raw: &str) -> (Option<QueryMode>, &str) {
     let trimmed_start = raw.trim_start();
     if let Some(rest) = trimmed_start.strip_prefix("@@") {
@@ -168,6 +173,8 @@ fn parse_query_mode(raw: &str) -> (Option<QueryMode>, &str) {
         (Some(QueryMode::VoiceChannel), rest.trim())
     } else if let Some(rest) = trimmed_start.strip_prefix('*') {
         (Some(QueryMode::Guild), rest.trim())
+    } else if let Some(rest) = trimmed_start.strip_prefix('$') {
+        (Some(QueryMode::GameProfile), rest.trim())
     } else {
         (None, raw.trim())
     }
@@ -395,6 +402,24 @@ fn can_view_guild_channel(stores: &Stores, guild: &Guild, channel: &Channel) -> 
     permissions::can_in_channel(guild, channel, me, permissions::VIEW_CHANNEL)
 }
 
+fn can_view_guild_thread(stores: &Stores, guild: &Guild, thread: &Thread) -> bool {
+    const PRIVATE_THREAD: u64 = 12;
+    const MANAGE_THREADS: u64 = 1 << 34;
+    let Some(parent) = guild.channels.iter().find(|ch| ch.id == thread.parent_id) else {
+        return false;
+    };
+    if !can_view_guild_channel(stores, guild, parent) {
+        return false;
+    }
+    if thread.kind == PRIVATE_THREAD && !thread.joined && !guild.role_permissions.is_empty() {
+        let Some(me) = stores.me() else {
+            return true;
+        };
+        return permissions::channel_permissions(guild, parent, me) & MANAGE_THREADS != 0;
+    }
+    true
+}
+
 fn find_dm_for_user(stores: &Stores, user_id: Id) -> Option<&PrivateChannel> {
     stores
         .private_channels
@@ -417,6 +442,7 @@ fn prefix_header(mode: QueryMode, stores: &Stores, current_guild: Option<Id>) ->
         QueryMode::TextChannel => dc_intl::t!("W26k4V").to_owned(),
         QueryMode::VoiceChannel => dc_intl::t!("zUoI5C").to_owned(),
         QueryMode::Guild => dc_intl::t!("olADPs").to_owned(),
+        QueryMode::GameProfile => dc_intl::t!("gEp2SG").to_owned(),
     }
 }
 
@@ -529,6 +555,9 @@ fn destination_for_channel_id(stores: &Stores, channel_id: Id) -> Option<(Destin
         }
     }
     for guild in &stores.guilds {
+        if crate::ui::plugin_hooks::hide_servers::quickswitcher_guild_hidden(stores, guild.id) {
+            continue;
+        }
         if let Some(ch) = guild.channels.iter().find(|ch| ch.id == channel_id) {
             if !can_view_guild_channel(stores, guild, ch) {
                 return None;
@@ -553,11 +582,9 @@ fn destination_for_channel_id(stores: &Stores, channel_id: Id) -> Option<(Destin
                 ));
             }
         }
-        if let Some(thread) = guild
-            .threads
-            .iter()
-            .find(|thread| thread.id == channel_id && !thread.archived)
-        {
+        if let Some(thread) = guild.threads.iter().find(|thread| {
+            thread.id == channel_id && !thread.archived && can_view_guild_thread(stores, guild, thread)
+        }) {
             return Some((
                 Destination::TextChannel {
                     guild: guild.id,
@@ -589,6 +616,7 @@ struct SwitcherContext<'a> {
     draft_channels: &'a [Id],
     frecency_scores: &'a HashMap<String, f64>,
     frequent_ids: &'a [Id],
+    known_games: &'a [(Id, String)],
     now: chrono::DateTime<chrono::Utc>,
 }
 
@@ -648,7 +676,10 @@ fn build_empty_query_rows(ctx: &SwitcherContext<'_>) -> Vec<SwitcherRow> {
             }
         }
         for thread in &guild.threads {
-            if !thread.archived && ctx.stores.read_states.mentions(thread.id) > 0 {
+            if !thread.archived
+                && ctx.stores.read_states.mentions(thread.id) > 0
+                && can_view_guild_thread(ctx.stores, guild, thread)
+            {
                 let dest = Destination::TextChannel {
                     guild: guild.id,
                     id: thread.id,
@@ -665,6 +696,7 @@ fn build_empty_query_rows(ctx: &SwitcherContext<'_>) -> Vec<SwitcherRow> {
 
     let mut unreads: Vec<(Destination, String)> = Vec::new();
     if let Some(gid) = ctx.current_guild
+        && !crate::ui::plugin_hooks::hide_servers::quickswitcher_guild_hidden(ctx.stores, gid)
         && let Some(guild) = ctx.stores.guild(gid)
     {
         for ch in guild.sidebar_rows() {
@@ -690,7 +722,11 @@ fn build_empty_query_rows(ctx: &SwitcherContext<'_>) -> Vec<SwitcherRow> {
         for thread in &guild.threads {
             let thread_muted =
                 dc_state::guild_settings::mute_active(thread.muted, thread.mute_end, ctx.now);
-            if !thread.archived && thread.joined && !thread_muted && ctx.stores.is_unread(thread.id)
+            if !thread.archived
+                && thread.joined
+                && !thread_muted
+                && ctx.stores.is_unread(thread.id)
+                && can_view_guild_thread(ctx.stores, guild, thread)
             {
                 let dest = Destination::TextChannel {
                     guild: gid,
@@ -850,7 +886,10 @@ fn build_prefix_default_rows(ctx: &SwitcherContext<'_>, mode: QueryMode) -> Vec<
                     if count >= PREFIX_DEFAULT_LIMIT {
                         return rows;
                     }
-                    if !thread.archived && Some(thread.id) != ctx.current_channel {
+                    if !thread.archived
+                        && Some(thread.id) != ctx.current_channel
+                        && can_view_guild_thread(ctx.stores, guild, thread)
+                    {
                         rows.push(SwitcherRow::Result {
                             destination: Destination::TextChannel {
                                 guild: guild.id,
@@ -906,7 +945,11 @@ fn build_prefix_default_rows(ctx: &SwitcherContext<'_>, mode: QueryMode) -> Vec<
         }
         QueryMode::Guild => {
             for guild in &ctx.stores.guilds {
-                if Some(guild.id) != ctx.current_guild {
+                if Some(guild.id) != ctx.current_guild
+                    && !crate::ui::plugin_hooks::hide_servers::quickswitcher_guild_hidden(
+                        ctx.stores, guild.id,
+                    )
+                {
                     rows.push(SwitcherRow::Result {
                         destination: Destination::Guild(guild.id),
                         comparator: None,
@@ -914,6 +957,16 @@ fn build_prefix_default_rows(ctx: &SwitcherContext<'_>, mode: QueryMode) -> Vec<
                         sortable: fold_text(&guild.name),
                     });
                 }
+            }
+        }
+        QueryMode::GameProfile => {
+            for (game_id, name) in ctx.known_games.iter().take(PREFIX_DEFAULT_LIMIT) {
+                rows.push(SwitcherRow::Result {
+                    destination: Destination::GameProfile(*game_id),
+                    comparator: None,
+                    score: 0.0,
+                    sortable: fold_text(name),
+                });
             }
         }
     }
@@ -962,6 +1015,7 @@ fn build_switcher_rows(ctx: &SwitcherContext<'_>, raw_query: &str) -> Vec<Switch
     let mut channel_matches: Vec<SwitcherRow> = Vec::new();
     let mut guild_matches: Vec<SwitcherRow> = Vec::new();
     let mut nav_matches: Vec<SwitcherRow> = Vec::new();
+    let mut game_matches: Vec<SwitcherRow> = Vec::new();
 
     // 1. Users (`787578` + `450827`).
     if matches!(mode, None | Some(QueryMode::User | QueryMode::UserGlobal)) {
@@ -1080,6 +1134,11 @@ fn build_switcher_rows(ctx: &SwitcherContext<'_>, raw_query: &str) -> Vec<Switch
     ) {
         let voice_only = mode == Some(QueryMode::VoiceChannel);
         for guild in &ctx.stores.guilds {
+            if crate::ui::plugin_hooks::hide_servers::quickswitcher_guild_hidden(
+                ctx.stores, guild.id,
+            ) {
+                continue;
+            }
             let in_current = Some(guild.id) == ctx.current_guild;
             for channel in &guild.channels {
                 let text_kind = is_text_searchable_kind(channel.kind);
@@ -1125,7 +1184,7 @@ fn build_switcher_rows(ctx: &SwitcherContext<'_>, raw_query: &str) -> Vec<Switch
 
             if !voice_only {
                 for thread in &guild.threads {
-                    if thread.archived {
+                    if thread.archived || !can_view_guild_thread(ctx.stores, guild, thread) {
                         continue;
                     }
                     let mut tier = score_string(query, &thread.name);
@@ -1207,12 +1266,30 @@ fn build_switcher_rows(ctx: &SwitcherContext<'_>, raw_query: &str) -> Vec<Switch
         nav_matches.sort_by(compare_results);
     }
 
+    // 6. Game Profiles (`$` mode or up to 3 in general mode, matching `174768`).
+    if matches!(mode, None | Some(QueryMode::GameProfile)) {
+        for (game_id, name) in ctx.known_games {
+            let tier = score_string(query, name);
+            if tier > 0.0 {
+                let boost = frecency_boost(ctx.frecency_scores, max_frecency, *game_id);
+                game_matches.push(SwitcherRow::Result {
+                    destination: Destination::GameProfile(*game_id),
+                    comparator: Some(name.clone()),
+                    score: tier + boost,
+                    sortable: fold_text(name),
+                });
+            }
+        }
+        game_matches.sort_by(compare_results);
+    }
+
     let non_empty_categories = [
         !user_matches.is_empty(),
         !group_dm_matches.is_empty(),
         !channel_matches.is_empty(),
         !guild_matches.is_empty(),
         !nav_matches.is_empty(),
+        !game_matches.is_empty(),
     ]
     .into_iter()
     .filter(|&present| present)
@@ -1229,6 +1306,11 @@ fn build_switcher_rows(ctx: &SwitcherContext<'_>, raw_query: &str) -> Vec<Switch
     channel_matches.truncate(per_category_limit);
     guild_matches.truncate(per_category_limit);
     nav_matches.truncate(per_category_limit);
+    game_matches.truncate(if mode == Some(QueryMode::GameProfile) {
+        per_category_limit
+    } else {
+        per_category_limit.min(3)
+    });
 
     let mut combined = Vec::new();
     combined.extend(user_matches);
@@ -1236,6 +1318,7 @@ fn build_switcher_rows(ctx: &SwitcherContext<'_>, raw_query: &str) -> Vec<Switch
     combined.extend(channel_matches);
     combined.extend(guild_matches);
     combined.extend(nav_matches);
+    combined.extend(game_matches);
     combined.sort_by(compare_results);
     combined.truncate(SINGLE_CATEGORY_LIMIT);
 
@@ -1283,7 +1366,7 @@ fn build_frequent_switcher_rows(
                 {
                     return None;
                 }
-                Some(QueryMode::Guild) => return None,
+                Some(QueryMode::Guild | QueryMode::GameProfile) => return None,
                 _ => {}
             }
             if !q.is_empty() && !name_folded.contains(&q) {
@@ -1447,6 +1530,29 @@ impl Root {
         (scores, frequent_ids)
     }
 
+    fn collect_switcher_games(&self) -> Vec<(Id, String)> {
+        let mut games: Vec<(Id, String)> = Vec::new();
+        let mut seen: HashSet<Id> = HashSet::new();
+        for (key, body) in &self.fetched {
+            if let Some(id_str) = key.strip_prefix(super::game_profile::KEY_PREFIX)
+                && let Ok(id) = id_str.parse::<Id>()
+            {
+                let record = body.as_array().and_then(|arr| arr.first()).unwrap_or(body);
+                if let Some(name) = record["name"].as_str().filter(|s| !s.is_empty())
+                    && seen.insert(id)
+                {
+                    games.push((id, name.to_owned()));
+                }
+            }
+        }
+        for (id, name) in super::profile_editor::widgets::known_game_entries() {
+            if seen.insert(id) {
+                games.push((id, name.to_owned()));
+            }
+        }
+        games
+    }
+
     pub(super) fn compute_switcher_rows(&self, raw_query: &str) -> Vec<SwitcherRow> {
         if super::plugin_hooks::frequent_quick_switcher_on() {
             let stored = self
@@ -1468,6 +1574,7 @@ impl Root {
         }
         let drafts = self.switcher_draft_channels();
         let (frecency_scores, frequent_ids) = self.switcher_frecency();
+        let known_games = self.collect_switcher_games();
         let ctx = SwitcherContext {
             stores: &self.stores,
             current_guild: self.guild,
@@ -1476,6 +1583,7 @@ impl Root {
             draft_channels: &drafts,
             frecency_scores: &frecency_scores,
             frequent_ids: &frequent_ids,
+            known_games: &known_games,
             now: chrono::Utc::now(),
         };
         build_switcher_rows(&ctx, raw_query)
@@ -1525,7 +1633,9 @@ impl Root {
                         ));
                     }
                 }
-                Destination::TextChannel { .. } | Destination::InAppNavigation(_) => {}
+                Destination::TextChannel { .. }
+                | Destination::GameProfile(_)
+                | Destination::InAppNavigation(_) => {}
             }
         }
         for (key, url) in requests {
@@ -1749,6 +1859,9 @@ impl Root {
             }
             Destination::Guild(guild) => {
                 self.go_guild(guild, cx);
+            }
+            Destination::GameProfile(game_id) => {
+                self.open_game_profile(game_id.to_string(), cx);
             }
             Destination::InAppNavigation(target) => {
                 match target {
@@ -2052,6 +2165,29 @@ impl Root {
                         None,
                     )
                 }
+                Destination::GameProfile(game_id) => {
+                    let fetched_name = self.game_profile_name(&game_id.to_string());
+                    let label = if !fetched_name.is_empty() {
+                        fetched_name
+                    } else {
+                        super::profile_editor::widgets::known_game_entries()
+                            .into_iter()
+                            .find_map(|(id, n)| (id == game_id).then(|| n.to_owned()))
+                            .unwrap_or_else(|| game_id.to_string())
+                    };
+                    (
+                        div()
+                            .w(px(20.))
+                            .flex_none()
+                            .flex()
+                            .justify_center()
+                            .child(icon("activity_game", 16., "--interactive-text-default"))
+                            .into_any_element(),
+                        label,
+                        None,
+                        Some(dc_intl::tr("Game Profile").to_owned()),
+                    )
+                }
                 Destination::InAppNavigation(target) => (
                     div()
                         .w(px(20.))
@@ -2065,6 +2201,29 @@ impl Root {
                     None,
                 ),
             };
+        let context_target = match destination {
+            Destination::User(uid) => Some(super::context_menu::Target::User {
+                user: uid,
+                guild: None,
+            }),
+            Destination::GroupDm(cid) => Some(super::context_menu::Target::Dm(cid)),
+            Destination::TextChannel {
+                id,
+                is_thread: true,
+                ..
+            } => Some(super::context_menu::Target::Thread(id)),
+            Destination::TextChannel {
+                id,
+                is_thread: false,
+                ..
+            }
+            | Destination::VoiceChannel { id, .. } => {
+                Some(super::context_menu::Target::Channel(id))
+            }
+            Destination::Guild(gid) => Some(super::context_menu::Target::Guild(gid)),
+            Destination::GameProfile(gid) => Some(super::context_menu::Target::GameProfile(gid)),
+            Destination::InAppNavigation(_) => None,
+        };
 
         div()
             .when(Some(index) == first_selectable, |row| {
@@ -2096,6 +2255,15 @@ impl Root {
             .on_click(
                 cx.listener(move |this, _, _, cx| this.choose_switcher_result(Some(index), cx)),
             )
+            .when_some(context_target, |row, target| {
+                row.on_mouse_up(
+                    gpui::MouseButton::Right,
+                    cx.listener(move |this, event: &gpui::MouseUpEvent, _, cx| {
+                        cx.stop_propagation();
+                        this.open_context_menu(target, event.position, cx);
+                    }),
+                )
+            })
             .child(leading)
             .child(
                 div()
@@ -2602,6 +2770,7 @@ mod tests {
             draft_channels: &[104],
             frecency_scores: &frecency,
             frequent_ids: &[],
+            known_games: &[],
             now: chrono::Utc::now(),
         };
 
@@ -2706,6 +2875,7 @@ mod tests {
             draft_channels: &[],
             frecency_scores: &frecency,
             frequent_ids: &[],
+            known_games: &[],
             now: chrono::Utc::now(),
         };
 
@@ -2776,6 +2946,7 @@ mod tests {
             draft_channels: &[104],
             frecency_scores: &frecency,
             frequent_ids: &[],
+            known_games: &[],
             now: chrono::Utc::now(),
         };
         let rows = build_switcher_rows(&ctx, "");
@@ -2855,5 +3026,169 @@ mod tests {
                 },
             ]
         );
+    }
+
+    #[test]
+    fn dollar_prefix_and_general_mode_search_game_profiles() {
+        let stores = sample_stores();
+        let frecency = HashMap::new();
+        let games = vec![
+            (700136079562375258_u64, "VALORANT".to_owned()),
+            (1346069614634864772_u64, "Marvel Rivals".to_owned()),
+        ];
+        assert_eq!(
+            parse_query_mode("$val"),
+            (Some(QueryMode::GameProfile), "val")
+        );
+        let ctx = SwitcherContext {
+            stores: &stores,
+            current_guild: Some(100),
+            current_channel: Some(101),
+            channel_history: &[],
+            draft_channels: &[],
+            frecency_scores: &frecency,
+            frequent_ids: &[],
+            known_games: &games,
+            now: chrono::Utc::now(),
+        };
+
+        let defaults = build_switcher_rows(&ctx, "$");
+        assert!(matches!(
+            &defaults[0],
+            SwitcherRow::Header(h) if h == "Searching Game Profiles"
+        ));
+        assert!(
+            defaults
+                .iter()
+                .any(|r| r.destination() == Some(Destination::GameProfile(700136079562375258)))
+        );
+
+        let dollar_val = build_switcher_rows(&ctx, "$val");
+        assert_eq!(
+            dollar_val[1].destination(),
+            Some(Destination::GameProfile(700136079562375258))
+        );
+
+        let general_rivals = build_switcher_rows(&ctx, "Rivals");
+        assert!(
+            general_rivals
+                .iter()
+                .any(|r| r.destination() == Some(Destination::GameProfile(1346069614634864772)))
+        );
+    }
+
+    #[test]
+    fn thread_search_and_mentions_respect_parent_view_channel_and_private_join() {
+        let mut stores = Stores::default();
+        stores.dispatch(
+            "READY",
+            &json!({
+                "user": { "id": "999", "username": "me_self" },
+                "guilds": [
+                    {
+                        "id": "100",
+                        "name": "Gated Guild",
+                        "joined_at": "2024-01-01T00:00:00Z",
+                        "roles": [
+                            { "id": "100", "name": "@everyone", "permissions": "0" }
+                        ],
+                        "channels": [
+                            {
+                                "id": "101",
+                                "type": 0,
+                                "name": "secret-room",
+                                "position": 0,
+                                "permission_overwrites": [
+                                    { "id": "100", "type": 0, "allow": "0", "deny": "1024" }
+                                ]
+                            },
+                            {
+                                "id": "102",
+                                "type": 0,
+                                "name": "public-room",
+                                "position": 1,
+                                "permission_overwrites": [
+                                    { "id": "100", "type": 0, "allow": "1024", "deny": "0" }
+                                ]
+                            }
+                        ],
+                        "threads": [
+                            {
+                                "id": "201",
+                                "parent_id": "101",
+                                "type": 11,
+                                "name": "hidden-parent-thread",
+                                "member": { "flags": 2 },
+                                "thread_metadata": { "archived": false }
+                            },
+                            {
+                                "id": "202",
+                                "parent_id": "102",
+                                "type": 12,
+                                "name": "unjoined-private-thread",
+                                "thread_metadata": { "archived": false }
+                            },
+                            {
+                                "id": "203",
+                                "parent_id": "102",
+                                "type": 12,
+                                "name": "joined-private-thread",
+                                "member": { "flags": 2 },
+                                "thread_metadata": { "archived": false }
+                            }
+                        ]
+                    }
+                ],
+                "read_state": {
+                    "entries": [
+                        { "id": "201", "mention_count": 2, "last_message_id": "1" },
+                        { "id": "203", "mention_count": 1, "last_message_id": "1" }
+                    ]
+                }
+            }),
+        );
+        let frecency = HashMap::new();
+        let ctx = SwitcherContext {
+            stores: &stores,
+            current_guild: Some(100),
+            current_channel: None,
+            channel_history: &[],
+            draft_channels: &[],
+            frecency_scores: &frecency,
+            frequent_ids: &[],
+            known_games: &[],
+            now: chrono::Utc::now(),
+        };
+
+        let found = build_switcher_rows(&ctx, "#thread");
+        let dests: Vec<_> = found.iter().filter_map(SwitcherRow::destination).collect();
+        assert!(!dests.contains(&Destination::TextChannel {
+            guild: 100,
+            id: 201,
+            is_thread: true,
+        }));
+        assert!(!dests.contains(&Destination::TextChannel {
+            guild: 100,
+            id: 202,
+            is_thread: true,
+        }));
+        assert!(dests.contains(&Destination::TextChannel {
+            guild: 100,
+            id: 203,
+            is_thread: true,
+        }));
+
+        let empty = build_switcher_rows(&ctx, "");
+        let empty_dests: Vec<_> = empty.iter().filter_map(SwitcherRow::destination).collect();
+        assert!(!empty_dests.contains(&Destination::TextChannel {
+            guild: 100,
+            id: 201,
+            is_thread: true,
+        }));
+        assert!(empty_dests.contains(&Destination::TextChannel {
+            guild: 100,
+            id: 203,
+            is_thread: true,
+        }));
     }
 }

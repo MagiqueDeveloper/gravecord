@@ -1341,7 +1341,9 @@ impl Root {
                 .any(|person| person.video)
                 || self.call.as_ref().is_some_and(|call| call.camera);
         }
-        let body = self.call_view(guild, channel, width, height, cx);
+        let body = self
+            .stage_fullscreen_body(guild, channel, width, cx)
+            .unwrap_or_else(|| self.call_view(guild, channel, width, height, cx));
         Some(
             gpui::deferred(
                 div()
@@ -4891,6 +4893,17 @@ impl Root {
         _height: f32,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        if let Some(locked) = self.current_channel()
+            && !self.can_in_channel(locked, CONNECT)
+        {
+            return div()
+                .absolute()
+                .inset_0()
+                .bg(color("--black"))
+                .child(self.locked_voice_channel_notice(locked))
+                .child(self.call_header(channel, true, None, None, cx))
+                .into_any_element();
+        }
         let name = self
             .current_channel()
             .map(|channel| channel.name.clone())
@@ -4901,9 +4914,6 @@ impl Root {
             .into_iter()
             .map(|state| self.user_of(state.user_id))
             .collect();
-        let allowed = self
-            .current_channel()
-            .is_none_or(|channel| self.can_in_channel(channel, CONNECT));
         let avatars = people.iter().take(5).map(|user| {
             let picture = self.images.get(&super::avatar_source(user).0).cloned();
             div()
@@ -4969,14 +4979,10 @@ impl Root {
                             .font_weight(FontWeight(500.))
                             .bg(mid("--control-overlay-primary-background-default"))
                             .text_color(mid("--control-overlay-primary-text-default"))
-                            .when(!allowed, |this| this.opacity(0.5))
-                            .when(allowed, |this| {
-                                this.cursor_pointer().on_click(cx.listener(
-                                    move |this, _, _, cx| {
-                                        this.request_join_voice(guild, channel, cx)
-                                    },
-                                ))
-                            })
+                            .cursor_pointer()
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.request_join_voice(guild, channel, cx)
+                            }))
                             .child(dc_intl::tr("Join Voice")),
                     ),
             )
@@ -5122,9 +5128,12 @@ impl Root {
         in_voice || in_stage
     }
 
-    pub(super) fn voice_welcome(&self) -> Option<AnyElement> {
+    pub(super) fn voice_welcome(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let channel = self.current_channel()?;
+        let target = channel.id;
         let name = channel.name.clone();
+        let can_edit = self.can_in_channel(channel, dc_state::permissions::MANAGE_CHANNELS)
+            || self.can_in_channel(channel, dc_state::permissions::MANAGE_ROLES);
         Some(
             div()
                 .pt(px(12.))
@@ -5164,26 +5173,32 @@ impl Root {
                                 .text_color(color("--text-default"))
                                 .child(dc_intl::format("JHKUGB", &[("channelName", name.into())])),
                         )
-                        .child(
-                            div().mt(px(12.)).flex().child(
-                                div()
-                                    .id("voice-edit-channel")
-                                    .h(px(32.))
-                                    .px(px(11.))
-                                    .rounded(px(8.))
-                                    .bg(rgba(0x97979f1f))
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(4.))
-                                    .cursor_pointer()
-                                    .text_size(px(14.))
-                                    .line_height(px(18.))
-                                    .font_weight(FontWeight(500.))
-                                    .text_color(color("--text-strong"))
-                                    .child(icon("settings_edit_pencil", 16., "--text-strong"))
-                                    .child("Edit Channel"),
-                            ),
-                        ),
+                        .when(can_edit, |col| {
+                            col.child(
+                                div().mt(px(12.)).flex().child(
+                                    div()
+                                        .id("voice-edit-channel")
+                                        .h(px(32.))
+                                        .px(px(11.))
+                                        .rounded(px(8.))
+                                        .bg(rgba(0x97979f1f))
+                                        .hover(|style| style.bg(color("--background-mod-normal")))
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(4.))
+                                        .cursor_pointer()
+                                        .text_size(px(14.))
+                                        .line_height(px(18.))
+                                        .font_weight(FontWeight(500.))
+                                        .text_color(color("--text-strong"))
+                                        .child(icon("settings_edit_pencil", 16., "--text-strong"))
+                                        .child(dc_intl::tr("Edit Channel"))
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            this.open_channel_settings(target, window, cx);
+                                        })),
+                                ),
+                            )
+                        }),
                 )
                 .into_any_element(),
         )

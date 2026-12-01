@@ -212,6 +212,20 @@ const KNOWN_GAMES: &[KnownGameMeta] = &[
     },
 ];
 
+/// Known game `(id, name)` entries bundled for quick switcher & game-profile lookup.
+pub(in crate::ui) fn known_game_entries() -> Vec<(dc_state::Id, &'static str)> {
+    KNOWN_GAMES
+        .iter()
+        .filter_map(|entry| {
+            entry
+                .id
+                .parse::<dc_state::Id>()
+                .ok()
+                .map(|id| (id, entry.name))
+        })
+        .collect()
+}
+
 /// One group of `Pb` (module 126601) as the tag picker of module 55999 lists it: its label, whether it is one choice
 /// (`radio`, with a "None" row) or several (`checkbox`), and its tags in order.
 pub(in crate::ui) struct TagGroup {

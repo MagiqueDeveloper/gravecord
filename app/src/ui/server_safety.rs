@@ -166,6 +166,7 @@ pub(crate) struct SafetyState {
     open_picker: Option<u8>,
     pub(super) select_open: bool,
     error: Option<String>,
+    prev_snapshot: Option<(u64, u64, Option<String>)>,
     /// The Community page: which step, Activity Alerts opened, the two dialogs.
     pub(super) step: super::server_safety_community::SafetyStep,
     pub(super) raid_open: bool,
@@ -263,6 +264,7 @@ impl Root {
             if report["ok"] == true {
                 let body = &report["body"];
                 state.error = None;
+                state.prev_snapshot = None;
                 if !saved || body["verification_level"].is_u64() {
                     state.verification = body["verification_level"].as_u64().unwrap_or(0);
                     state.content = body["explicit_content_filter"].as_u64().unwrap_or(0);
@@ -273,6 +275,11 @@ impl Root {
                         .map(str::to_owned);
                 }
             } else if saved {
+                if let Some((prev_v, prev_c, prev_a)) = state.prev_snapshot.take() {
+                    state.verification = prev_v;
+                    state.content = prev_c;
+                    state.alerts_channel = prev_a;
+                }
                 state.error = Some(
                     report["body"]["message"]
                         .as_str()
@@ -514,6 +521,11 @@ impl Root {
                                 return;
                             }
                             if let Some(state) = this.safety_mut() {
+                                state.prev_snapshot = Some((
+                                    state.verification,
+                                    state.content,
+                                    state.alerts_channel.clone(),
+                                ));
                                 if which == 0 {
                                     state.verification = picked;
                                 } else {
@@ -749,6 +761,11 @@ impl Root {
                     })
                     .on_click(cx.listener(move |this, _, _, cx| {
                         if let Some(state) = this.safety_mut() {
+                            state.prev_snapshot = Some((
+                                state.verification,
+                                state.content,
+                                state.alerts_channel.clone(),
+                            ));
                             state.alerts_channel = Some(chosen.clone());
                             state.select_open = false;
                         }
@@ -950,7 +967,10 @@ impl Root {
                         ..Default::default()
                     },
                     cx,
-                    |this, cx| this.open_settings(cx),
+                    |this, cx| {
+                        this.server_settings = None;
+                        this.open_settings(cx);
+                    },
                 );
                 page = page.child(div().mt(px(12.)).child(Self::safety_notice(notice)));
             }

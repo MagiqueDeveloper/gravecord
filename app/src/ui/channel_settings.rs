@@ -978,6 +978,7 @@ impl Root {
                 .map(|tag| {
                     let tag_id = tag.id.to_string();
                     let tag_name = tag.name.clone();
+                    let tag_emoji_id = tag.emoji_id.map(|id| id.to_string());
                     let tag_emoji = tag.emoji_name.clone();
                     let moderated = tag.moderated;
                     let pill_label = match &tag.emoji_name {
@@ -1004,6 +1005,7 @@ impl Root {
                                 channel_id,
                                 Some(tag_id.clone()),
                                 tag_name.clone(),
+                                tag_emoji_id.clone(),
                                 tag_emoji.clone(),
                                 moderated,
                                 cx,
@@ -1071,6 +1073,7 @@ impl Root {
                                                 channel_id,
                                                 None,
                                                 String::new(),
+                                                None,
                                                 None,
                                                 false,
                                                 cx,

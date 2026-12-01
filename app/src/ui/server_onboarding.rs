@@ -2389,6 +2389,10 @@ impl Root {
 
     /// `e_`, with the unmount saves.
     fn onboarding_go(&mut self, step: Step, window: Option<&mut Window>, cx: &mut Context<Self>) {
+        if self.onboarding().is_some_and(|s| s.step != step) && self.onboarding_dirty() {
+            cx.notify();
+            return;
+        }
         self.onboarding_leave(cx);
         self.onboarding_enter(step, window, cx);
     }

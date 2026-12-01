@@ -2766,7 +2766,7 @@ impl Root {
                 .on_click(cx.listener(move |this, _, _, cx| {
                     cx.stop_propagation();
                     if gift_cta {
-                        this.shop_open_gift(&sku_cta, cx);
+                        this.shop_open_gift(&sku_cta, Some(user), cx);
                     } else {
                         this.shop_open_product(&sku_cta, cx);
                     }

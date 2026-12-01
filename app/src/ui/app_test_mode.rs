@@ -15,6 +15,23 @@ use gpui::{AnyElement, Context, FontWeight, SharedString, div, prelude::*, px, r
 use serde_json::Value;
 
 pub(super) const TEST_MODE_KEY: &str = "app-test-mode:authorize";
+
+fn parse_app_test_mode_error(body: &Value) -> Option<String> {
+    if crate::net::is_fetch_failure(body)
+        || body.is_null()
+        || body.get("code").is_some()
+        || body.get("message").is_some()
+    {
+        let msg = body["body"]["message"]
+            .as_str()
+            .or_else(|| body["message"].as_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or("Do not have access!");
+        Some(msg.to_owned())
+    } else {
+        None
+    }
+}
 const ACTIVITY_APPLICATION_HOST: &str = "discordsays.com";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -99,13 +116,8 @@ impl Root {
             return;
         };
         modal.busy = false;
-        if body.is_null() || body.get("code").is_some() || body.get("message").is_some() {
-            modal.auth_error = Some(
-                body["message"]
-                    .as_str()
-                    .unwrap_or("Do not have access!")
-                    .to_owned(),
-            );
+        if let Some(err) = parse_app_test_mode_error(body) {
+            modal.auth_error = Some(err);
             cx.notify();
             return;
         }
@@ -636,6 +648,32 @@ mod tests {
         assert_eq!(
             build_origin_url("12345", OriginType::DiscordProxy, "").unwrap(),
             "https://12345.discordsays.com"
+        );
+    }
+
+    #[test]
+    fn parse_app_test_mode_error_detects_fetch_failure_and_inner_message() {
+        use serde_json::json;
+
+        assert_eq!(parse_app_test_mode_error(&json!({"authorized": true})), None);
+
+        let forbidden = crate::net::fetch_failure(
+            TEST_MODE_KEY,
+            &dc_http::Error::Status {
+                route: "/activities/1/test-mode".to_owned(),
+                status: reqwest::StatusCode::FORBIDDEN,
+                body: json!({"code": 50013, "message": "Missing access"}),
+            },
+        );
+        assert_eq!(
+            parse_app_test_mode_error(&forbidden),
+            Some("Missing access".to_owned())
+        );
+
+        let empty_failure = json!({"ok": false, "fetch_failed": true, "status": 0, "body": null});
+        assert_eq!(
+            parse_app_test_mode_error(&empty_failure),
+            Some("Do not have access!".to_owned())
         );
     }
 }
