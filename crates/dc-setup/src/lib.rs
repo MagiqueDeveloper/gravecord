@@ -30,7 +30,7 @@ pub fn run() -> i32 {
     let options = match paths::parse_args(std::env::args().skip(1)) {
         Ok(options) => options,
         Err(message) => {
-            dialog::error(None, "gravecord setup", &message);
+            dialog::error(None, "gravecord-macOS setup", &message);
             return 2;
         }
     };
@@ -64,7 +64,7 @@ pub fn run() -> i32 {
             if silent {
                 eprintln!("{message}");
             } else {
-                dialog::error(None, "gravecord setup", &message);
+                dialog::error(None, "gravecord-macOS setup", &message);
             }
             1
         }
@@ -154,7 +154,7 @@ fn uninstall(options: &Options, exe: &Path) -> anyhow::Result<i32> {
         },
     )?;
     if !options.silent {
-        dialog::info(None, "Uninstall gravecord", "gravecord was removed.");
+        dialog::info(None, "Uninstall gravecord-macOS", "gravecord-macOS was removed.");
     }
     // This exe is the last file in the folder; it can only be deleted once it has exited. The helper is started
     // only now, after the dialog is gone, and waits for this process by id.
@@ -172,7 +172,7 @@ fn close_running(exe: &Path, silent: bool) -> anyhow::Result<()> {
     if silent {
         anyhow::ensure!(
             winsys::ask_to_close(exe, std::time::Duration::from_secs(8)),
-            "gravecord is still running; close it and run setup again."
+            "gravecord-macOS is still running; close it and run setup again."
         );
         Ok(())
     } else {
@@ -184,7 +184,7 @@ fn close_running(exe: &Path, silent: bool) -> anyhow::Result<()> {
 #[cfg(not(windows))]
 pub fn run() -> i32 {
     eprintln!(
-        "gravecord-setup installs gravecord on Windows; on this platform use the release archive."
+        "gravecord-setup installs gravecord-macOS on Windows; on this platform use the release archive."
     );
     1
 }

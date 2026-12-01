@@ -1,13 +1,13 @@
 <div align="center">
 
-# gravecord
+# gravecord-macOS
 
-**A native Discord desktop client written in Rust. No Electron, no browser engine for the interface, the same look.**
+**A native macOS Discord client fork of [gravecord](https://github.com/LoreanXavier/gravecord). No Electron, no browser engine for the interface, the same look.**
 
-<a href="https://www.patreon.com/loreanxavier"><img src="https://img.shields.io/badge/Support%20gravecord%20on%20Patreon-F96854?style=for-the-badge&logo=patreon&logoColor=white" alt="Support gravecord on Patreon"></a>
+<a href="https://www.patreon.com/loreanxavier"><img src="https://img.shields.io/badge/Support%20upstream%20gravecord%20on%20Patreon-F96854?style=for-the-badge&logo=patreon&logoColor=white" alt="Support upstream gravecord on Patreon"></a>
 
 ![Status](https://img.shields.io/badge/status-pre--1.0-e0a030?style=for-the-badge)
-![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20Apple%20Silicon-5865F2?style=for-the-badge)
+![Platform](https://img.shields.io/badge/platform-Apple%20Silicon%20macOS-5865F2?style=for-the-badge)
 ![Built with](https://img.shields.io/badge/Rust%20%2B%20GPUI-2b2b2b?style=for-the-badge&logo=rust&logoColor=white)
 ![License](https://img.shields.io/badge/license-GPL--3.0--or--later-2b2b2b?style=for-the-badge)
 
@@ -16,14 +16,15 @@
 </div>
 
 > [!IMPORTANT]
-> **gravecord is made by one person in their spare time.** If you want to see it finished, please consider supporting it on [**Patreon**](https://www.patreon.com/loreanxavier).
+> **gravecord-macOS is a fork of [gravecord](https://github.com/LoreanXavier/gravecord) focused on native Apple Silicon macOS.** Upstream gravecord is made by one person in their spare time; if you want to see that project finished, please consider supporting it on [**Patreon**](https://www.patreon.com/loreanxavier).
 
 > [!WARNING]
 > **Early release (0.3.2).** Parts of it work well, others are not built yet. It is an unofficial client, not made or endorsed by Discord, and third-party clients are against Discord's terms: using one is your own decision, on your own account.
 
 ## What it is
 
-gravecord is a native Rust app for Windows and Apple Silicon Macs. It draws the interface on the GPU with
+gravecord-macOS is a native Rust Discord client for Apple Silicon Macs, forked from
+[gravecord](https://github.com/LoreanXavier/gravecord). It draws the interface on the GPU with
 [GPUI](https://github.com/zed-industries/zed), the UI framework of the Zed editor.
 
 The goal is not a Discord-like app with its own ideas. Each screen is meant to match a pinned official build (desktop
@@ -36,7 +37,7 @@ Activities, captcha and embedded video run in WebView2 on Windows and WKWebView 
 
 ## Your account and your data
 
-gravecord talks to Discord. It does not talk to us: there is no gravecord server, no gravecord account and no
+gravecord-macOS talks to Discord. It does not talk to us: there is no gravecord-macOS server, no gravecord-macOS account and no
 analytics service, so there is nothing of yours that we receive, keep or could sell.
 
 - **What it connects to:**
@@ -47,7 +48,7 @@ analytics service, so there is nothing of yours that we receive, keep or could s
     - content Discord shows from other sites, loaded as the official app loads it: Spotify players and cover art,
       Twitch and YouTube previews, GIF previews, and hCaptcha when Discord asks for a captcha
   - YouTube, Twitch and TikTok players load only when you press Play.
-  - **Other sites get nothing of your Discord identity.** Requests gravecord makes to any host that is not Discord's
+  - **Other sites get nothing of your Discord identity.** Requests gravecord-macOS makes to any host that is not Discord's
     use a separate, plain connection: a generic browser user agent and none of the Discord client's headers (no
     client information, no system language or time zone, no Discord referer), no cookies and no token. Such a site
     sees your IP address and the address that was asked for. Two official headers remain, as in the official app:
@@ -56,13 +57,13 @@ analytics service, so there is nothing of yours that we receive, keep or could s
 - **What Discord receives:**
   - What it needs to work: your messages, actions and presence.
   - The same client-information header the official app sends: Windows version, system language, client version.
-  - gravecord does not send the official app's background analytics: tracking events, metrics, crash reports.
+  - gravecord-macOS does not send the official app's background analytics: tracking events, metrics, crash reports.
   - Two buttons send diagnostics to Discord, and only when you use them: the Game Overlay's Report a Problem form and
     Upload Logs.
   - What the official app's protocol also sends: the experiments request before login, gateway heartbeats that say
     whether the app is in use, and which GIF you picked from the picker. [PRIVACY.md](PRIVACY.md) lists them.
 - **Your token:**
-  - **Where it is kept:** Windows Credential Manager or macOS Keychain. Tokens are excluded from gravecord files,
+  - **Where it is kept:** Windows Credential Manager or macOS Keychain. Tokens are excluded from gravecord-macOS files,
     logs and backups on both platforms.
   - **Where it goes:** only to Discord. Picture and file downloads, plugin services and update checks never carry it.
 - **Plugins:**
@@ -124,22 +125,22 @@ analytics service, so there is nothing of yours that we receive, keep or could s
 
 ## Built-in plugins
 
-gravecord ships native ports of popular [Vencord](https://github.com/Vendicated/Vencord) and
+gravecord-macOS ships native ports of popular [Vencord](https://github.com/Vendicated/Vencord) and
 [Equicord](https://github.com/Equicord/Equicord) plugins:
 
 - **How they are built:** they are rewritten in Rust and compiled into the client. There is no injection, no mod
   loader and no patching of Discord's code, so a Discord update cannot break them the way it breaks a client-mod
   patch. They update with the app.
-- **Defaults:** every plugin is off until you turn it on in Settings > Gravecord > Plugins. The one exception is
+- **Defaults:** every plugin is off until you turn it on in Settings > gravecord-macOS > Plugins. The one exception is
   MessageClickActions, which provides double-click to edit.
-- **Turning them all off:** the master switch on the Gravecord page turns every plugin off at once.
+- **Turning them all off:** the master switch on the gravecord-macOS page turns every plugin off at once.
 - **Plugins off means official:** `cargo xtask plugins-off` checks a set of scenarios with the plugins off against
   the app without plugin code, and fails on one differing pixel.
 - **Settings:** plugin ids and setting names are the originals', so an Equicord or Vencord backup imports as it is
   (see [Backup & Restore](#backup--restore)).
 
 **Credit:** every port is a rewrite of a Vencord or Equicord plugin and follows its behaviour, so each one is a
-derivative of that plugin and keeps its licence: GPL-3.0-or-later, the same as gravecord. The authors column below
+derivative of that plugin and keeps its licence: GPL-3.0-or-later, the same as gravecord-macOS. The authors column below
 names the people each original credits in its `authors` field, and [PLUGINS.md](PLUGINS.md) gives the source file
 each port follows. MuteChannelMentions is a user plugin by ShaggyLorean. Thanks to these authors and to everyone who
 contributed to the two projects:
@@ -148,7 +149,7 @@ contributed to the two projects:
 - [Equicord](https://github.com/Equicord/Equicord): Copyright (c) Equicord contributors (a fork of Vencord),
   GPL-3.0-or-later.
 
-**Coverage:** 329 plugins are ported. 17 more are things gravecord already does without a plugin, and 1 is
+**Coverage:** 329 plugins are ported. 17 more are things gravecord-macOS already does without a plugin, and 1 is
 planned and not listed here. [PLUGINS.md](PLUGINS.md) has the full status table, with each plugin's source and settings.
 Plugin names are the ones the Plugins page shows. Plugins marked † can reach a site outside Discord once turned on; [PRIVACY.md](PRIVACY.md) says what each one sends.
 
@@ -496,13 +497,13 @@ Plugin names are the ones the Plugins page shows. Plugins marked † can reach a
 - **ForceOwnerCrown:** the owner crown shows at any server size.
 - **NoOnboardingDelay:** the server onboarding questionnaire enables Next immediately without a 3-second wait.
 - **NormalizeMessageLinks:** Copy Message Link writes plain `discord.com` links.
-- **NoTrack:** gravecord sends none of Discord's background analytics, metrics or crash reports. The one analytics
+- **NoTrack:** gravecord-macOS sends none of Discord's background analytics, metrics or crash reports. The one analytics
   event it sends is the Game Overlay's Report a Problem form, when you submit it.
 - **ShowResourceChannels:** the channel list and state never hide server resource channels.
 
 ## Status
 
-gravecord is **pre-1.0**. This fork adds macOS 15 and later on Apple Silicon.
+gravecord-macOS is **pre-1.0**. It is a fork of [gravecord](https://github.com/LoreanXavier/gravecord) for macOS 15 and later on Apple Silicon.
 
 - **Parity:** no screen is formally green yet. Pixel differences and layout probes are measured per screen; matching
   probes alone do not count as full parity.
@@ -513,7 +514,7 @@ gravecord is **pre-1.0**. This fork adds macOS 15 and later on Apple Silicon.
 - **Login:** phone verification and suspended accounts lead to Discord's own pages, which are not built. A notice says
   so instead.
 - **Voice and video:**
-  - Krisp noise suppression only loads in Discord's own signed app, so gravecord uses DeepFilterNet instead.
+  - Krisp noise suppression only loads in Discord's own signed app, so gravecord-macOS uses DeepFilterNet instead.
   - Several Go Live cases are open: games in exclusive fullscreen, lowering resolution on a weak connection, GPU colour
     conversion.
 - **Game Overlay:** some widgets and menus are not built.
@@ -563,10 +564,10 @@ Screenshots are on the way.
 
 ### Settings
 
-The settings window has the official pages, with choices that take effect. A separate **Gravecord** group sits before
+The settings window has the official pages, with choices that take effect. A separate **gravecord-macOS** group sits before
 Developer and Log Out:
 
-- **Gravecord:** a master switch for all built-in plugins.
+- **gravecord-macOS:** a master switch for all built-in plugins.
 - **Plugins:** search and a card per plugin. Settings unfold inside the card.
 - **Backup & Restore:** import and export plugin settings (see below).
 - **Updates:** version, last check, download progress, Restart to Update, and the update channel (Stable or Nightly).
@@ -577,11 +578,11 @@ Developer and Log Out:
 - **Import:**
   - an Equicord or Vencord backup (their Backup & Restore page, Export Settings)
   - a settings-only export
-  - a file exported from gravecord
+  - a file exported from gravecord-macOS
 - **What an import reads:** only the plugin settings, plus VoiceStats' totals. Quick CSS, themes and the rest of the
   data store are never read: the data store can hold other services' login tokens.
 - **Plugins not yet ported:** they keep their imported settings, so a later port starts from them.
-- **Export:** writes gravecord's own plugin settings file.
+- **Export:** writes gravecord-macOS's own plugin settings file.
 
 ### Desktop integration
 
@@ -591,14 +592,16 @@ Developer and Log Out:
 - Taskbar badges and flashing, and Windows notifications.
 - One instance at a time, and spellcheck.
 - Windows Credential Manager and macOS Keychain store sign-in tokens.
-- Branding: Gravecord artwork by default, with an Original option under Settings > Appearance. The executable and
-  installer keep the Gravecord icon.
+- Branding: gravecord-macOS artwork by default, with an Original option under Settings > Appearance. The executable and
+  installer keep the gravecord-macOS icon.
 
 ## Install
 
+This fork is positioned for native Apple Silicon macOS. The Windows and Linux sections below are inherited from upstream [gravecord](https://github.com/LoreanXavier/gravecord) and remain available when building from source.
+
 ### macOS
 
-Use the arm64 build from a successful [Apple Silicon macOS workflow](https://github.com/MagiqueDeveloper/gravecord/actions/workflows/macos.yml)
+Use the arm64 build from a successful [gravecord-macOS Apple Silicon workflow](https://github.com/MagiqueDeveloper/gravecord/actions/workflows/macos.yml)
 or [build it from source](#apple-silicon-macos). Extract the ZIP and move `gravecord.app` into Applications.
 The build is ad hoc signed. A copy downloaded from GitHub may require approval in System Settings under
 Privacy & Security before the first launch.
@@ -634,7 +637,7 @@ Only an installed copy updates itself: the install folder holds the setup's `ins
 development builds never replace themselves.
 
 - **When it checks:** once when the app starts, then every hour. It also checks when you use the tray's update check
-  or Check for Updates on Settings > Gravecord > Updates.
+  or Check for Updates on Settings > gravecord-macOS > Updates.
 - **Where it looks:** GitHub's REST API, without signing in.
   - Stable channel: `https://api.github.com/repos/LoreanXavier/gravecord/releases/latest`. Pre-releases are ignored.
   - Nightly channel: the rolling `nightly` pre-release (`/releases/tags/nightly`), whose name carries the version.
@@ -740,7 +743,7 @@ is kept in a file only the user can read.
 | `perf` | Startup and frame-time measurements against the budgets. `--replay <folder>` runs against a recorded session instead of Discord. |
 | `replay serve <folder>` | Serves a recorded session as a local Discord. |
 | `headless <exe> ...` | Runs a program on a hidden desktop, for captures. |
-| `gaps` | Lists interface text of the pinned build that gravecord never shows. |
+| `gaps` | Lists interface text of the pinned build that gravecord-macOS never shows. |
 | `snapshot pin`, `client` | Pin and extract an official build, and drive the official capture client. |
 
 `parity`, `drift`, `gaps`, `snapshot`, `client` and `report` read the `design/` folder: the extracted official build
@@ -815,15 +818,15 @@ If you want to contribute, a few rules keep the project what it is:
 - **A feature comes with a test:** a unit test for logic, a replay for protocol, a parity map for UI.
 - **Run the checks before sending:** `cargo fmt`, `cargo clippy -- -D warnings` and `cargo test`.
 - **Never commit a token.** Never paste one in an issue, a screenshot or a log.
-- **Bug reports:** Settings > Gravecord > Report a Bug shows which log files to attach. Log files write every address
+- **Bug reports:** Settings > gravecord-macOS > Report a Bug shows which log files to attach. Log files write every address
   without its query string, so searches and signed links stay out, but they can name user ids: read a log before
   posting it.
 
 ## License
 
-gravecord is free software under the GNU General Public License, version 3 or (at your option) any later version. See
+gravecord-macOS is free software under the GNU General Public License, version 3 or (at your option) any later version. See
 [LICENSE](LICENSE). Anyone may use, change and share it; a changed version that is shared must stay open under the
-same terms.
+same terms. It is a fork of [gravecord](https://github.com/LoreanXavier/gravecord).
 
 ## Credits and attributions
 
@@ -857,7 +860,7 @@ Noise suppression uses the DeepFilterNet machine-learning model when enabled.
 
 ## Support
 
-gravecord is built in spare time by one person. If you want to see it reach 1.0 and beyond, supporting it
+Upstream [gravecord](https://github.com/LoreanXavier/gravecord) is built in spare time by one person. If you want to see it reach 1.0 and beyond, supporting it
 on Patreon is the way to help:
 
-<a href="https://www.patreon.com/loreanxavier"><img src="https://img.shields.io/badge/Support%20gravecord%20on%20Patreon-F96854?style=for-the-badge&logo=patreon&logoColor=white" alt="Support gravecord on Patreon"></a>
+<a href="https://www.patreon.com/loreanxavier"><img src="https://img.shields.io/badge/Support%20upstream%20gravecord%20on%20Patreon-F96854?style=for-the-badge&logo=patreon&logoColor=white" alt="Support upstream gravecord on Patreon"></a>

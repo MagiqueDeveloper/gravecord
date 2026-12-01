@@ -4,7 +4,7 @@
 use serde_json::json;
 
 pub(crate) const DEFAULT_WS_PORT: u16 = 42070;
-pub(crate) const SOURCE_APP: &str = "Gravecord";
+pub(crate) const SOURCE_APP: &str = crate::branding::PRODUCT_NAME;
 
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Settings {
@@ -193,7 +193,7 @@ mod tests {
         let raw = build_notification_json(&cfg, "alice (#general)", "Hello!", Some("QUJD"));
         let val: serde_json::Value = serde_json::from_str(&raw).unwrap();
         assert_eq!(val["messageType"], 1);
-        assert_eq!(val["sourceApp"], "Gravecord");
+        assert_eq!(val["sourceApp"], crate::branding::PRODUCT_NAME);
         assert_eq!(val["useBase64Icon"], true);
         assert_eq!(val["icon"], "QUJD");
     }

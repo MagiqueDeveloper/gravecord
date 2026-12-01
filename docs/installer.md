@@ -7,7 +7,7 @@
 - `crates/dc-setup` builds the setup stub (`gravecord-setup.exe`): one native Win32 window painted by hand in the app's dark colours (tokens from `dc-tokens`), no installer framework. The same exe, copied into the install folder as `uninstall.exe`, is the uninstaller.
 - The payload is appended to the stub: `[stub][zstd archive][SHA-256 of the archive][archive length u64][GRVCDST2]`. The archive holds `gravecord.exe` and `app/assets/**`. The stub never needs a rebuild to change the payload (`payload.rs`). The hash is checked before anything is decompressed or written: a mismatch refuses in the window (message box) and in `--silent` (stderr, `%TEMP%\gravecord-setup.log`, exit 1) with "The setup file is damaged ... Download gravecord-setup.exe again." A setup of the first format (`GRVCDSET`, no hash) is refused the same way, with its own message, never half-read. The setup exe is read once: the stub, then the archive.
 - `xtask package` builds `gravecord` and `dc-setup` in release with the static C runtime (`-C target-feature=+crt-static`, into `target/dist`), so neither imports VCRUNTIME140.
-- Both exes carry a version resource (`crates/dc-release/src/version_info.rs`, compiled by each build script): CompanyName and ProductName `gravecord`, FileDescription `gravecord` or `gravecord Setup`, FileVersion and ProductVersion the app's version (a nightly's stamped version in the strings, its numbers without the pre-release part), LegalCopyright naming GPL-3.0-or-later, OriginalFilename, InternalName and the repository address. The setup's manifest asks for asInvoker, declares Windows 10 and 11 (`supportedOS`) and PerMonitorV2 dpi awareness; the app's manifest is gpui's (`windows-manifest`), with the same entries plus the segment heap and common controls 6.
+- Both exes carry a version resource (`crates/dc-release/src/version_info.rs`, compiled by each build script): CompanyName and ProductName `gravecord-macOS`, FileDescription `gravecord-macOS` or `gravecord-macOS Setup`, FileVersion and ProductVersion the app's version (a nightly's stamped version in the strings, its numbers without the pre-release part), LegalCopyright naming GPL-3.0-or-later, OriginalFilename, InternalName and the repository address. The setup's manifest asks for asInvoker, declares Windows 10 and 11 (`supportedOS`) and PerMonitorV2 dpi awareness; the app's manifest is gpui's (`windows-manifest`), with the same entries plus the segment heap and common controls 6.
 - Before the setup is written, `xtask package` runs the update check of installed 0.3.0 copies over it (`xtask/src/legacy_v0_3_0.rs`: that release's code, frozen and compared with the `v0.3.0` tag by a test) and refuses to write a setup 0.3.0 would not accept. `cargo xtask package --check-update <setup>` runs the same check over any packaged setup against the committed release key.
 - `cargo xtask package --portable-zip` also writes `gravecord-portable.zip` next to the setup: a `gravecord` folder with `gravecord.exe`, `app/assets` and a `README.txt` saying how it updates (it does not; a new zip replaces the folder).
 
@@ -55,7 +55,7 @@ nothing else changes (`crates/dc-release/src/authenticode.rs`).
 - Updating over an install posts a cooperative setup-quit message, followed by WM_CLOSE for older clients and windows without a tray hook. It offers Retry/Cancel if the process stays open. Older tray builds that predate this message may need Quit from their tray menu first. No process is forcibly terminated.
 - WebView2 (captcha, activities) is checked; if missing the window says so and links the Microsoft page. Nothing is downloaded.
 - The exe is unsigned, so SmartScreen warns on first run.
-- The app and setup embed the supplied Gravecord Side-eye ICO. Setup uses its supplied 64/128px raster; the in-app icon-set preference does not change executable or shortcut resources.
+- The app and setup embed the supplied gravecord-macOS Side-eye ICO. Setup uses its supplied 64/128px raster; the in-app icon-set preference does not change executable or shortcut resources.
 
 ## Window
 
@@ -63,10 +63,10 @@ One dark window, 520x360 logical pixels, painted by hand in `draw.rs` and `ui.rs
 
 - Welcome: install location (a long path keeps its drive and last folders and shows an ellipsis in the middle, `elide.rs`), Change, the desktop shortcut checkbox, Install. Over an existing install of ours (the folder holds `install.manifest`) the button reads Update and the note says settings are kept. A missing WebView2 Runtime adds a notice with the Microsoft link.
 - Progress: step in words (Copying files, Creating shortcuts, Finishing), percentage and a determinate bar; the caption's close button is greyed while it runs.
-- Done: Launch gravecord (primary) and Close.
+- Done: Launch gravecord-macOS (primary) and Close.
 - Failed: the message, what to do, Copy details (puts the version, the folder and the error text on the clipboard) and Close.
 - The version line shows the payload's version, or the setup's own when there is no payload, and is left out when it is empty or 0.0.0.
-- The uninstaller's questions, its closing notice and the "gravecord is still open" prompt use the same look (`dialog.rs`). Buttons: Cancel and Remove; Delete data and Keep data (Escape and the close button keep the data); Close; Cancel and Retry. If a dialog window cannot be created the plain message box is used instead.
+- The uninstaller's questions, its closing notice and the "gravecord-macOS is still open" prompt use the same look (`dialog.rs`). Buttons: Cancel and Remove; Delete data and Keep data (Escape and the close button keep the data); Close; Cancel and Retry. If a dialog window cannot be created the plain message box is used instead.
 
 ## Test options
 
@@ -83,7 +83,7 @@ One dark window, 520x360 logical pixels, painted by hand in `draw.rs` and `ui.rs
 Launch it on the hidden desktop (`cargo xtask headless <setup exe> --screenshot ...`) and start one at a time: with several at once a capture can come out black.
 
 Silent install and uninstall return failure if the running app does not close; they do not open a Retry dialog.
-Uninstaller cleanup: after the "gravecord was removed." dialog has been answered (or, silent, as the last act), a hidden
+Uninstaller cleanup: after the "gravecord-macOS was removed." dialog has been answered (or, silent, as the last act), a hidden
 PowerShell helper is started that waits for the uninstaller's process id (`Wait-Process`, up to 5 minutes), then deletes
 the executable by literal path with retries, then removes the install directory only when it is empty. Paths and the pid
 pass as environment data, never in the script text. The running uninstaller is recognised by place, not spelling:

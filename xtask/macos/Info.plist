@@ -3,7 +3,9 @@
 <plist version="1.0">
 <dict>
     <key>CFBundleName</key>
-    <string>gravecord</string>
+    <string>gravecord-macOS</string>
+    <key>CFBundleDisplayName</key>
+    <string>gravecord-macOS</string>
     <key>CFBundleIdentifier</key>
     <string>com.gravecord.app</string>
     <key>CFBundleExecutable</key>
@@ -36,12 +38,12 @@
     <key>NSHighResolutionCapable</key>
     <true/>
     <key>NSMicrophoneUsageDescription</key>
-    <string>gravecord uses your microphone during voice calls, microphone tests, and clips that include your voice.</string>
+    <string>gravecord-macOS uses your microphone during voice calls, microphone tests, and clips that include your voice.</string>
     <key>NSCameraUsageDescription</key>
-    <string>gravecord uses your camera when you turn it on in a call or preview it in settings.</string>
+    <string>gravecord-macOS uses your camera when you turn it on in a call or preview it in settings.</string>
     <key>NSCameraUseContinuityCameraDeviceType</key>
     <true/>
     <key>NSAudioCaptureUsageDescription</key>
-    <string>gravecord captures system audio when you share a screen or window with sound.</string>
+    <string>gravecord-macOS captures system audio when you share a screen or window with sound.</string>
 </dict>
 </plist>

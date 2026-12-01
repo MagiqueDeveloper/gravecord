@@ -233,9 +233,9 @@ const SECTIONS: &[(Option<&str>, &[Entry])] = &[
 /// the official groups and before Developer and Log Out, so the official entries keep their places; its labels are
 /// not official messages, so it stays out of `SECTIONS`.
 const GRAVECORD_SECTION: (Option<&str>, &[Entry]) = (
-    Some("Gravecord"),
+    Some(crate::branding::PRODUCT_NAME),
     &[
-        entry(Page::Mods, "Gravecord", "mods"),
+        entry(Page::Mods, crate::branding::PRODUCT_NAME, "mods"),
         entry(Page::Plugins, "Plugins", "plugins"),
         entry(Page::Backup, "Backup & Restore", "backup"),
         entry(Page::Updates, "Updates", "updates"),

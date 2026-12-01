@@ -1,5 +1,5 @@
 name: Feature or plugin request
-description: Something the official client has that gravecord lacks, or a Vencord/Equicord plugin you want ported.
+description: Something the official client has that gravecord-macOS lacks, or a Vencord/Equicord plugin you want ported.
 labels: ["enhancement"]
 body:
   - type: dropdown

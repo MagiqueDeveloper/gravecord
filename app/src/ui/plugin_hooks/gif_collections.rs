@@ -915,7 +915,7 @@ impl Root {
                 .into_any_element();
                 (
                     "Import GIF Collections",
-                    "Paste JSON exported from Equicord or Gravecord.",
+                    "Paste JSON exported from Equicord or gravecord-macOS.",
                     body,
                     footer,
                 )

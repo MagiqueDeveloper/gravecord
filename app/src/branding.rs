@@ -3,6 +3,9 @@ use crate::storage;
 use gpui::{Image, ImageFormat};
 use std::{path::Path, sync::Arc};
 
+/// User-facing product name for this macOS-focused fork of gravecord.
+pub const PRODUCT_NAME: &str = "gravecord-macOS";
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum IconSet {
     #[default]

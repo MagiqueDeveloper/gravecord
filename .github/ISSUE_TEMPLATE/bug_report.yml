@@ -34,22 +34,22 @@ body:
   - type: input
     id: version
     attributes:
-      label: gravecord version
+      label: gravecord-macOS version
       description: Shown in the settings sidebar next to the version number, e.g. 0.3.0 (9cdf1e26).
     validations:
       required: true
   - type: input
-    id: windows
+    id: macos
     attributes:
-      label: Windows version
-      placeholder: Windows 11 24H2
+      label: macOS version
+      placeholder: macOS 15.2 (Apple Silicon)
     validations:
       required: true
   - type: dropdown
     id: plugins
     attributes:
       label: Does it still happen with all plugins off?
-      description: Settings > Gravecord > "Enable plugins" turns them all off at once.
+      description: Settings > gravecord-macOS > "Enable plugins" turns them all off at once.
       options:
         - "Yes, it happens with all plugins off"
         - "No, only with some plugins on (name them below)"
@@ -61,7 +61,7 @@ body:
     attributes:
       label: Logs
       description: |
-        For a crash, attach `%LOCALAPPDATA%\gravecord\panic.log`.
+        For a crash, attach `~/Library/Application Support/gravecord/panic.log`.
         For anything else, Settings > Report a Bug can keep a log file; reproduce the problem and attach it.
         Logs never contain your token, but check them before posting.
   - type: textarea

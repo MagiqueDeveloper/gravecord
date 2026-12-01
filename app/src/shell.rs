@@ -651,7 +651,7 @@ fn credential_message(error: CredentialError) -> &'static str {
         CredentialError::Invalid => "Your saved login is invalid. Sign in again to replace it.",
         CredentialError::TimedOut => "Keychain did not respond in time. Unlock your login keychain and try again.",
         CredentialError::NoStore | CredentialError::Unavailable => {
-            "Gravecord could not read your saved login. Unlock your login keychain and allow Gravecord access if prompted."
+            "gravecord-macOS could not read your saved login. Unlock your login keychain and allow gravecord-macOS access if prompted."
         }
     }
 }

@@ -32,7 +32,7 @@ pub(in crate::ui) fn banner_lines() -> Option<Vec<Vec<BannerPart>>> {
         client_version: env!("CARGO_PKG_VERSION"),
         client_hash: option_env!("CARGO_PKG_VERSION").unwrap_or("native"),
         platform: std::env::consts::OS,
-        client_name: "gravecord",
+        client_name: crate::branding::PRODUCT_NAME,
     };
     let parts = format_banner_parts(&fmt, &ctx);
     let mut lines = vec![Vec::new()];

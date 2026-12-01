@@ -103,7 +103,7 @@ mod tests {
             client_version: "0.3.0",
             client_hash: "deadbeef1234",
             platform: "Windows",
-            client_name: "gravecord",
+            client_name: crate::branding::PRODUCT_NAME,
         };
         let parts = format_banner_parts(
             "{devbannerIcon} {buildChannel} {buildNumber} ({buildHash})\\n{equicordIcon} {clientName}",

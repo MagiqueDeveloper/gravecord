@@ -128,9 +128,15 @@ pub(crate) fn status_text(state: &State, status: &updater::Status) -> (String, S
                     .trim()
                     .to_owned()
             } else if status.last_checked.is_some() {
-                format!("Restart to install it. Gravecord opens again on its own. {checked}")
+                format!(
+                    "Restart to install it. {} opens again on its own. {checked}",
+                    crate::branding::PRODUCT_NAME
+                )
             } else {
-                "Restart to install it. Gravecord opens again on its own.".to_owned()
+                format!(
+                    "Restart to install it. {} opens again on its own.",
+                    crate::branding::PRODUCT_NAME
+                )
             };
             (format!("Version {version} is ready"), desc)
         }
@@ -154,7 +160,10 @@ pub(crate) fn status_text(state: &State, status: &updater::Status) -> (String, S
                 "The last check failed".to_owned(),
                 format!("{error}. {checked}").trim().to_owned(),
             ),
-            None if status.last_checked.is_some() => ("Gravecord is up to date".to_owned(), checked),
+            None if status.last_checked.is_some() => (
+                format!("{} is up to date", crate::branding::PRODUCT_NAME),
+                checked,
+            ),
             None => ("Updates are checked every hour".to_owned(), String::new()),
         },
     }

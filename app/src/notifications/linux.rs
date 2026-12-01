@@ -18,7 +18,7 @@ const MAX_WAITING: usize = 20;
 fn build(notice: &Notice, icon: Option<&std::path::Path>) -> notify_rust::Notification {
     let mut builder = notify_rust::Notification::new();
     builder
-        .appname("gravecord")
+        .appname(crate::branding::PRODUCT_NAME)
         .summary(&notice.title)
         .body(&notice.body)
         .hint(notify_rust::Hint::Category("im.received".to_owned()))

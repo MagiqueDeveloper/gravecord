@@ -534,7 +534,7 @@ pub fn register_protocol() -> std::io::Result<()> {
     let id = NSString::from_str(BUNDLE_ID);
     if bundle.bundleIdentifier().as_deref() != Some(&*id) {
         return Err(std::io::Error::other(
-            "run from the Gravecord.app bundle to register a URL scheme",
+            "run from the gravecord-macOS app bundle to register a URL scheme",
         ));
     }
     let url = bundle.bundleURL();

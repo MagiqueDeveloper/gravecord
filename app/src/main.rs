@@ -224,7 +224,7 @@ fn append_log(dir: &Path, text: &str) {
 
 /// What the user is told when startup fails: the whole error chain, plainly.
 fn fatal_text(error: &anyhow::Error) -> String {
-    format!("gravecord could not start.\n\n{error:#}")
+    format!("{} could not start.\n\n{error:#}", crate::branding::PRODUCT_NAME)
 }
 
 /// A fatal error returned from `main`: written to the active profile's `panic.log`, and shown in a message box
@@ -237,7 +237,7 @@ fn report_fatal(error: &anyhow::Error) {
         append_log(&dir, &format!("fatal startup error: {error:#}\n"));
     }
     if !storage::is_capture_run() {
-        native_message("gravecord", &text);
+        native_message(crate::branding::PRODUCT_NAME, &text);
     }
 }
 
@@ -486,12 +486,12 @@ fn mac_app_menu(cx: &mut App) {
         KeyBinding::new("cmd-w", CloseWindow, None),
     ]);
     cx.set_menus([
-        Menu::new("Gravecord").items([
-            MenuItem::action("Hide Gravecord", Hide),
+        Menu::new(crate::branding::PRODUCT_NAME).items([
+            MenuItem::action("Hide gravecord-macOS", Hide),
             MenuItem::action("Hide Others", HideOthers),
             MenuItem::action("Show All", ShowAll),
             MenuItem::separator(),
-            MenuItem::action("Quit Gravecord", Quit),
+            MenuItem::action("Quit gravecord-macOS", Quit),
         ]),
         Menu::new("Window").items([MenuItem::action("Close Window", CloseWindow)]),
     ]);
@@ -530,7 +530,7 @@ fn run() -> Result<()> {
     let (mut instance, instance_error) = match instance::claim() {
         Ok(instance::Launch::Forwarded) => return Ok(()),
         Ok(instance::Launch::Unresponsive) => {
-            native_message("gravecord", instance::NOT_RESPONDING);
+            native_message(crate::branding::PRODUCT_NAME, instance::NOT_RESPONDING);
             return Ok(());
         }
         Ok(instance::Launch::Primary(instance)) => (instance, None),
@@ -565,9 +565,10 @@ fn run() -> Result<()> {
         dc_voice::voice_player::set_silent(true);
     }
     notifications::configure_process();
-    let assets_root = find_assets().context(
-        "The program files are incomplete: the app/assets folder was not found. Reinstall gravecord.",
-    )?;
+    let assets_root = find_assets().context(format!(
+        "The program files are incomplete: the app/assets folder was not found. Reinstall {}.",
+        crate::branding::PRODUCT_NAME
+    ))?;
     let capture = capture_args();
 
     #[cfg(feature = "capture")]
@@ -693,8 +694,10 @@ fn run() -> Result<()> {
                         window_min_size: Some(size(px(940.), px(500.))),
                         titlebar: Some(TitlebarOptions {
                             title: Some(
-                                crate::ui::plugin_hooks::title::window_base_title("gravecord")
-                                    .into(),
+                                crate::ui::plugin_hooks::title::window_base_title(
+                                    crate::branding::PRODUCT_NAME,
+                                )
+                                .into(),
                             ),
                             appears_transparent: true,
                             ..Default::default()

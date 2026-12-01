@@ -1,4 +1,4 @@
-name: Apple Silicon macOS
+name: gravecord-macOS Apple Silicon
 
 on:
   push:
@@ -44,6 +44,6 @@ jobs:
           "$GRAVECORD_DIST_DIR/macos/release-aarch64/gravecord.app/Contents/MacOS/gravecord" --check-macos-bundle
       - uses: actions/upload-artifact@v4
         with:
-          name: gravecord-apple-silicon
+          name: gravecord-macos-apple-silicon
           path: gravecord-dist/macos/gravecord-*-aarch64-macos.zip
           if-no-files-found: error

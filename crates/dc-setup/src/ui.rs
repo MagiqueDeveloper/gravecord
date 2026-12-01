@@ -233,7 +233,7 @@ impl App {
                     .map(|v| format!(" {v}"))
                     .unwrap_or_default();
                 let details = format!(
-                    "gravecord setup{version}\nInstall folder: {}\n\n{}",
+                    "gravecord-macOS setup{version}\nInstall folder: {}\n\n{}",
                     self.dir.display(),
                     self.error
                 );
@@ -306,12 +306,14 @@ impl App {
                 fonts.title,
                 colors.text,
                 self.rect(92, 20, 488, 54),
-                "gravecord",
+                "gravecord-macOS",
                 DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX,
             );
             let subtitle = match &self.version {
-                Some(version) => format!("Native Discord client  \u{b7}  version {version}"),
-                None => "Native Discord client".to_owned(),
+                Some(version) => {
+                    format!("Native Discord client · macOS fork  \u{b7}  version {version}")
+                }
+                None => "Native Discord client · macOS fork".to_owned(),
             };
             draw::text(
                 hdc,
@@ -399,7 +401,7 @@ impl App {
             self.paint_webview(hdc, colors);
 
             let note = if self.updating {
-                "gravecord is already installed here. Setup updates it and keeps your settings."
+                "gravecord-macOS is already installed here. Setup updates it and keeps your settings."
             } else {
                 "Installs for your user only. No administrator rights needed."
             };
@@ -431,9 +433,9 @@ impl App {
                 colors.text,
                 self.rect(32, 110, 488, 146),
                 if self.updating {
-                    "Updating gravecord"
+                    "Updating gravecord-macOS"
                 } else {
-                    "Installing gravecord"
+                    "Installing gravecord-macOS"
                 },
                 DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX,
             );
@@ -491,9 +493,9 @@ impl App {
                 colors.text,
                 self.rect(80, 110, 488, 146),
                 if self.updating {
-                    "gravecord is updated."
+                    "gravecord-macOS is updated."
                 } else {
-                    "gravecord is installed."
+                    "gravecord-macOS is installed."
                 },
                 DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX,
             );
@@ -507,7 +509,7 @@ impl App {
             );
             self.paint_webview(hdc, colors);
             self.push(hdc, colors, Button::Close, "Close", false);
-            self.push(hdc, colors, Button::Launch, "Launch gravecord", true);
+            self.push(hdc, colors, Button::Launch, "Launch gravecord-macOS", true);
         }
     }
 
@@ -565,7 +567,7 @@ impl App {
                 fonts.caption,
                 colors.muted,
                 self.rect(32, 258, 488, 292),
-                "Close any program that may be using gravecord, then run setup again. If it still fails, copy the details and send them with your report.",
+                "Close any program that may be using gravecord-macOS, then run setup again. If it still fails, copy the details and send them with your report.",
             );
             let label = match self.copied {
                 None => "Copy details",
@@ -646,7 +648,7 @@ fn run_install(
 pub fn close_running(exe: &Path, owner: Option<HWND>) -> anyhow::Result<()> {
     while !winsys::ask_to_close(exe, std::time::Duration::from_secs(8)) {
         if !dialog::ask_retry(owner) {
-            anyhow::bail!("gravecord is still running; close it and run setup again.");
+            anyhow::bail!("gravecord-macOS is still running; close it and run setup again.");
         }
     }
     Ok(())
@@ -1012,7 +1014,7 @@ pub fn run(start: Start) -> i32 {
         let hwnd = match CreateWindowExW(
             WINDOW_EX_STYLE(0),
             class,
-            w!("gravecord setup"),
+            w!("gravecord-macOS setup"),
             style,
             CW_USEDEFAULT,
             CW_USEDEFAULT,

@@ -67,7 +67,7 @@ impl Binding {
         let mtm = native.mtm();
         let item = NSStatusBar::systemStatusBar().statusItemWithLength(NSVariableStatusItemLength);
         let button = item.button(mtm)?;
-        button.setToolTip(Some(&NSString::from_str("Gravecord")));
+        button.setToolTip(Some(&NSString::from_str(crate::branding::PRODUCT_NAME)));
         let target = GravecordTrayTarget::alloc(mtm).set_ivars(TargetIvars {
             window: Weak::from_retained(&native),
             sender,
@@ -111,7 +111,7 @@ impl Binding {
                 button.setImage(Some(&image));
             } else {
                 button.setImage(None);
-                button.setTitle(&NSString::from_str("Gravecord"));
+                button.setTitle(&NSString::from_str(crate::branding::PRODUCT_NAME));
             }
         }
         let items = state.menu();
@@ -120,7 +120,7 @@ impl Binding {
         }
         let menu = NSMenu::new(mtm);
         menu.setAutoenablesItems(false);
-        self.add_item(&menu, "Show Gravecord", Some(OPEN_WINDOW_TAG), false, true);
+        self.add_item(&menu, "Show gravecord-macOS", Some(OPEN_WINDOW_TAG), false, true);
         for item in items.into_iter().skip(1) {
             if let Some(item) = item {
                 let label = item.label.replace("&&", "&");

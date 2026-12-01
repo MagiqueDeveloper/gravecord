@@ -1,23 +1,25 @@
 # Privacy
 
-What gravecord sends, where it sends it, and what it keeps on your PC. Everything here can be checked in the source
+What gravecord-macOS sends, where it sends it, and what it keeps on your Mac (or PC). Everything here can be checked in the source
 code of this repository. If you find something this page does not mention, please open an issue.
+
+gravecord-macOS is a fork of [gravecord](https://github.com/LoreanXavier/gravecord); the privacy behaviour below matches that client unless noted.
 
 ## The short version
 
-- **No servers of ours.** gravecord has no server, no account system and no analytics service of its own. Nothing is
+- **No servers of ours.** gravecord-macOS has no server, no account system and no analytics service of its own. Nothing is
   sent to the project or to anyone working on it, so there is nothing for us to collect, keep or sell.
 - **Discord gets what the official app sends it, minus the background analytics.** Your messages, actions and
   presence go to Discord, because that is how Discord works.
 - **Your token stays between your computer and Discord.** Windows Credential Manager or macOS Keychain stores it.
-- **Other sites get none of your Discord identity.** The requests gravecord makes to hosts that are not Discord's
+- **Other sites get none of your Discord identity.** The requests gravecord-macOS makes to hosts that are not Discord's
   carry no token, no client information, no language or time zone and no Discord referer. They see your IP address
   and what was asked for. The Spotify connection that keeps Discord's origin, and the web view players that send
   Discord's referer, are listed below.
 - **Plugins are opt-in.** Every built-in plugin but one is off by default, and that one talks only to Discord.
   The few plugins that use other services are listed below with what they send.
 
-## What gravecord connects to
+## What gravecord-macOS connects to
 
 ### Always: Discord
 
@@ -26,7 +28,7 @@ code of this repository. If you find something this page does not mention, pleas
 - **What travels:** your token goes in the requests that need it (see [Your token](#your-token)).
 - **How it connects:** with the TLS and HTTP/2 handshake of the Chromium inside the official app, so the connection
   looks like the official app's. The other hosts below get a plain connection instead.
-- **Cookies:** the cookies Discord's servers set (Cloudflare's and Discord's own) are kept in memory while gravecord
+- **Cookies:** the cookies Discord's servers set (Cloudflare's and Discord's own) are kept in memory while gravecord-macOS
   runs and sent back only to Discord's hosts, as a browser does. They are not written to disk.
 - **Discord's own files:** fonts, interface text, sounds and some artwork come from Discord's servers too, as they do
   in the official app.
@@ -57,22 +59,22 @@ code of this repository. If you find something this page does not mention, pleas
 - One exception keeps an official header: the Spotify connection for playback state and Listen Along (`dealer.spotify.com`)
   sends the origin `https://discordapp.com`, as the official app's connection does. It sends the plain user agent.
 - Requests to Discord itself are unchanged: they carry the same headers as the official app's. If Discord answers
-  one with a redirect to a site that is not Discord's, gravecord does not follow it, so those headers never reach
+  one with a redirect to a site that is not Discord's, gravecord-macOS does not follow it, so those headers never reach
   another site that way.
 - Pages in a web view are not covered by this: the Spotify, YouTube, Twitch and TikTok players load with the referer
   `https://discord.com/`, as the official app's players do, because the providers refuse players without one.
 
-**Links you click** open in your browser, and gravecord sends nothing itself. That includes the Report a Bug page,
+**Links you click** open in your browser, and gravecord-macOS sends nothing itself. That includes the Report a Bug page,
 which opens GitHub's issue form.
 
-**What gravecord's own code does not include:**
+**What gravecord-macOS's own code does not include:**
 
 - a crash reporter
 - an analytics or telemetry library
 - a font service
 - an advertising or tracking service
 
-This page covers the connections gravecord's own code makes. Pages shown inside a web view (the Spotify and
+This page covers the connections gravecord-macOS's own code makes. Pages shown inside a web view (the Spotify and
 video players, the captcha, Activities) run in WebView2 on Windows or WKWebView on macOS,
 including whatever they load themselves.
 
@@ -122,11 +124,11 @@ Every plugin below is off by default and contacts nothing until you switch it on
 
 - Every other plugin either works inside the app or talks only to Discord, with ordinary Discord requests.
 - No plugin talks to a Vencord or Equicord account or cloud service.
-- With the master switch on the Gravecord settings page off, every plugin is off.
+- With the master switch on the gravecord-macOS settings page off, every plugin is off.
 
 ## What Discord receives
 
-**What gravecord sends to Discord:**
+**What gravecord-macOS sends to Discord:**
 
 - **Your own activity:** messages, edits, reactions, calls, settings changes, your status, and the game you are
   playing if activity sharing is on.
@@ -139,7 +141,7 @@ Every plugin below is off by default and contacts nothing until you switch it on
   - Windows version and build, processor architecture and system language
   - the client version
   - random ids that are new on every launch
-- **Experiment assignments:** gravecord reads them, as the official app does, so its screens match the official
+- **Experiment assignments:** gravecord-macOS reads them, as the official app does, so its screens match the official
   ones.
   - Before you log in, it asks Discord for them (`GET /experiments`), as the official app does. The answer carries
     the fingerprint the login requests need.
@@ -147,7 +149,7 @@ Every plugin below is off by default and contacts nothing until you switch it on
 - **Gateway heartbeats:** the real-time connection sends Discord's current heartbeat, which includes whether the app
   is in use (`active`) and the protocol version, as the official app's does.
 
-**What gravecord does not send:** the background analytics the official app sends: its tracking events, performance
+**What gravecord-macOS does not send:** the background analytics the official app sends: its tracking events, performance
 metrics and crash reports.
 
 **Requests you make yourself that send diagnostic information to Discord:**
@@ -163,7 +165,7 @@ metrics and crash reports.
 
 - **Where it is kept:**
   - In Windows Credential Manager or macOS Keychain, under the service name `gravecord`.
-  - gravecord never writes it to a settings file, cache, log or backup.
+  - gravecord-macOS never writes it to a settings file, cache, log or backup.
   - Switch Accounts uses a separate entry for each account.
 - **Where it is sent:**
   - only to Discord, in the requests that need it and when connecting to the gateway
@@ -195,7 +197,7 @@ The client stores this data in `%LOCALAPPDATA%\gravecord` on Windows and in
 
 **Before you post a log:**
 
-- A log file never contains your token, and gravecord logs no request or response headers.
+- A log file never contains your token, and gravecord-macOS logs no request or response headers.
 - Every address in it is written as its scheme, host and path only. Query strings, fragments and user names in
   addresses are cut before a line reaches the file, so a search you ran or a signed download link does not appear.
 - It can contain user ids, and the paths of requests, which name channels and messages by id.
@@ -231,10 +233,10 @@ update was built from.
 **What the commit stamp proves:** which source a release says it was built from, and that the packaging found a clean
 tree at that commit on the maintainer's machine. It does not prove that the file you downloaded was built from it.
 
-**How to be certain:** build gravecord yourself from this repository, at the commit a release names. The steps are
+**How to be certain:** build gravecord-macOS yourself from this repository, at the commit a release names. The steps are
 in the README under [Building from source](README.md#building-from-source).
 
 ## Unofficial client
 
-gravecord is not made or endorsed by Discord. Third-party clients are against Discord's terms; using one is your own
+gravecord-macOS is not made or endorsed by Discord. Third-party clients are against Discord's terms; using one is your own
 decision, on your own account.

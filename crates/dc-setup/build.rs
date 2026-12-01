@@ -21,7 +21,7 @@ fn main() {
     std::fs::write(
         out.join("version.rc"),
         version_info::rc(&version_info::Binary {
-            description: "gravecord Setup",
+            description: "gravecord-macOS Setup",
             internal_name: "gravecord-setup",
             version: &version,
         }),
