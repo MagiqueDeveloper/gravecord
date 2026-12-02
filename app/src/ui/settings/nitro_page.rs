@@ -269,6 +269,7 @@ impl Root {
         width: f32,
         cx: &mut Context<Self>,
         gift: bool,
+        plan_sku: Option<u64>,
         cta: Option<SubscribeCta>,
     ) -> AnyElement {
         let disabled = cta.as_ref().is_some_and(|cta| cta.disabled);
@@ -307,7 +308,13 @@ impl Root {
             )
             .child(label)
             .when(!disabled, |this| {
-                this.on_click(cx.listener(move |this, _, _, cx| this.open_purchase(gift, cx)))
+                this.on_click(cx.listener(move |this, _, _, cx| {
+                    if !gift && let Some(sku) = plan_sku {
+                        this.open_checkout(sku, false, cx);
+                    } else {
+                        this.open_purchase(gift, cx);
+                    }
+                }))
             });
         match tip {
             Some(tip) => self
@@ -397,6 +404,7 @@ impl Root {
                 288.,
                 cx,
                 false,
+                Some(plan_sku),
                 // `tier0CTAButton` and `tier2CTAButton`: Current Plan, Upgrade or a disabled Subscribe by tier.
                 Some(self.subscribe_cta(Some(plan_sku))),
             )))
@@ -568,18 +576,27 @@ impl Root {
                             )),
                     ),
             )
-            .child(
-                at(640., 25.)
+            .child(at(640., 25.).child(self.with_tip(
+                "settings-nitro-hero-wishlist-tip".to_owned(),
+                tooltip::Tip::text("Open Shop & Wishlist", tooltip::Side::Top),
+                div()
+                    .id("settings-nitro-hero-wishlist")
                     .size(px(40.))
                     .rounded(px(8.))
                     .bg(rgba(0x0000008f))
+                    .hover(|s| s.bg(rgba(0x000000b3)))
                     .border_1()
                     .border_color(color("--border-subtle"))
+                    .cursor_pointer()
                     .flex()
                     .items_center()
                     .justify_center()
-                    .child(icon("golive_heart", 20., "--white")),
-            )
+                    .child(icon("golive_heart", 20., "--white"))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.open_shop(cx);
+                    })),
+                cx,
+            )))
             .child(
                 at(0., 81.).w(px(696.)).flex().justify_center().child(
                     display(dc_intl::tr("Unlock a World of Perks with Nitro"), 32., 34.)
@@ -603,6 +620,7 @@ impl Root {
                 160.,
                 cx,
                 false,
+                self.hero_upgrade_sku(),
                 // The hero asks for Nitro only from a Basic or Classic subscriber (`C` of the page).
                 Some(self.subscribe_cta(self.hero_upgrade_sku())),
             )))
@@ -614,6 +632,7 @@ impl Root {
                 160.,
                 cx,
                 true,
+                None,
                 None,
             )))
             .child(at(1., 363.).child(self.settings_plan_card(false, cx)))

@@ -124,11 +124,12 @@ pub(crate) struct VideoQuestModal {
     pub timer_gen: u64,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct ActiveQuestHeartbeat {
     pub generation: u64,
     pub application_id: String,
     pub executable_path: Option<String>,
+    pub stream_key: Option<String>,
 }
 
 /// Module `491147` / `738883`: hover progress percentage (capped at 99% until `completed == true`).
@@ -201,6 +202,10 @@ pub(super) struct State {
     /// Active desktop Play Quest heartbeat timers keyed by quest ID (module 378187).
     pub(super) active_heartbeats: std::collections::HashMap<String, ActiveQuestHeartbeat>,
     pub heartbeat_seq: u64,
+    /// Pending quest REST requests saved for CAPTCHA challenge retries.
+    pub(super) pending_claims: std::collections::HashMap<String, dc_state::quests::QuestRequest>,
+    pub(super) pending_bounty_claims: std::collections::HashMap<String, serde_json::Value>,
+    pub(super) pending_enrolls: std::collections::HashMap<String, dc_state::quests::QuestRequest>,
 }
 
 impl Default for State {
@@ -232,6 +237,18 @@ impl Default for State {
             video_modal_seq: 0,
             active_heartbeats: std::collections::HashMap::new(),
             heartbeat_seq: 0,
+            pending_claims: std::collections::HashMap::new(),
+            pending_bounty_claims: std::collections::HashMap::new(),
+            pending_enrolls: std::collections::HashMap::new(),
+        }
+    }
+}
+
+impl State {
+    pub fn load() -> Self {
+        Self {
+            bar: QuestBarState::load(),
+            ..Self::default()
         }
     }
 }
@@ -317,8 +334,10 @@ fn rollback_quest_claim(
     }
     if matches!(
         reward_modal,
-        Some(super::quest_reward_modal::QuestRewardModalState::Claimed { quest_id, .. })
-            if quest_id == qid
+        Some(
+            super::quest_reward_modal::QuestRewardModalState::Loading { quest_id }
+                | super::quest_reward_modal::QuestRewardModalState::Claimed { quest_id, .. }
+        ) if quest_id == qid
     ) {
         *reward_modal = Some(super::quest_reward_modal::QuestRewardModalState::Error {
             quest_id: qid.to_owned(),
@@ -406,6 +425,19 @@ impl Root {
             self.quests.currency.begin();
         }
         cx.notify();
+    }
+
+    /// Fetches active quests when the gateway `READY` completes so Play/Stream quests begin heartbeats
+    /// immediately even before the user opens the Quests page.
+    pub(super) fn quests_connection_open(&mut self) {
+        if crate::storage::is_capture_run()
+            || super::plugin_hooks::questify::blocks_quest_fetch()
+            || self.quests.store.is_fetching_current_quests
+        {
+            return;
+        }
+        self.quests_fetch(CURRENT_KEY, dc_state::quests::CURRENT_ROUTE);
+        self.quests.store.begin_current();
     }
 
     /// Ensures the Orbs balance has been requested (e.g. when opening the bottom-left account popout).
@@ -527,11 +559,48 @@ impl Root {
                 }
             }
             BALANCE_KEY if failed => self.quests.currency.fail(),
-            BALANCE_KEY => self.quests.currency.succeed(&body),
+            BALANCE_KEY => {
+                self.quests.currency.succeed(&body);
+                if let Some(bal) = self.quests.currency.balance {
+                    self.sync_orbs_balance(bal);
+                }
+            }
             _ => {
                 if let Some(qid) = key.strip_prefix("quests:enroll:") {
-                    if !failed && self.apply_quest_rest_status(qid, &body).is_some() {
-                        self.sync_quest_heartbeats(cx);
+                    if !failed && body["ok"].as_bool() == Some(true) {
+                        self.quests.pending_enrolls.remove(qid);
+                        if self.apply_quest_rest_status(qid, &body).is_some() {
+                            self.sync_quest_heartbeats(cx);
+                        }
+                    } else if let Some((challenge, invalid_retry)) =
+                        super::rest_captcha::parse_captcha_response(&body)
+                    {
+                        let req = self.quests.pending_enrolls.get(qid).cloned().unwrap_or_else(|| {
+                            dc_state::quests::enroll_request(
+                                qid,
+                                dc_state::quests::QUEST_HOME_DESKTOP,
+                            )
+                        });
+                        let retry_note = invalid_retry.then(|| {
+                            "Verification was not accepted. Please try again in your browser."
+                                .to_owned()
+                        });
+                        self.open_rest_captcha(
+                            challenge,
+                            super::rest_captcha::PendingRestRequest {
+                                key: key.to_owned(),
+                                method: reqwest::Method::POST,
+                                route: req.route,
+                                body: req.body,
+                                context: super::rest_captcha::CaptchaContext::QuestEnroll {
+                                    quest_id: qid.to_owned(),
+                                },
+                            },
+                            retry_note,
+                            cx,
+                        );
+                    } else {
+                        self.quests.pending_enrolls.remove(qid);
                     }
                 } else if let Some(qid) = key.strip_prefix("quests:heartbeat:") {
                     if !failed
@@ -575,23 +644,196 @@ impl Root {
                     }
                 } else if let Some(qid) = key.strip_prefix("quests:claim:") {
                     if !failed && body["ok"].as_bool() == Some(true) {
+                        self.quests.pending_claims.remove(qid);
                         self.apply_quest_rest_status(qid, &body);
+                        if let Some(quest) =
+                            self.quests.store.quests.iter_mut().find(|q| q.id == qid)
+                        {
+                            let status =
+                                quest
+                                    .user_status
+                                    .get_or_insert_with(|| dc_state::quests::UserStatus {
+                                        quest_id: qid.to_owned(),
+                                        ..Default::default()
+                                    });
+                            if status.claimed_at.is_none() {
+                                status.claimed_at = Some(
+                                    body["body"]["claimed_at"]
+                                        .as_str()
+                                        .filter(|s| !s.is_empty())
+                                        .map_or_else(
+                                            || chrono::Utc::now().to_rfc3339(),
+                                            str::to_owned,
+                                        ),
+                                );
+                            }
+                        }
+                        if let Some(bal) = body["body"]["virtual_currency_balance"]
+                            .as_u64()
+                            .or_else(|| body["body"]["balance"].as_u64())
+                        {
+                            self.sync_orbs_balance(bal);
+                        }
+                        self.open_quest_reward_modal(qid, cx);
+                        if let Some(code) = body["body"]["code"].as_str().filter(|s| !s.is_empty())
+                            && let Some(
+                                super::quest_reward_modal::QuestRewardModalState::Claimed {
+                                    quest_id,
+                                    reward_code,
+                                    ..
+                                },
+                            ) = self.quest_reward_modal.as_mut()
+                            && quest_id == qid
+                        {
+                            *reward_code = Some(code.to_owned());
+                        }
                         self.quests_fetch(CURRENT_KEY, dc_state::quests::CURRENT_ROUTE);
                         self.quests_fetch(BALANCE_KEY, dc_state::quests::BALANCE_ROUTE);
                         self.quests.currency.begin();
+                    } else if let Some((challenge, invalid_retry)) =
+                        super::rest_captcha::parse_captcha_response(&body)
+                    {
+                        let req = self.quests.pending_claims.get(qid).cloned().unwrap_or_else(|| {
+                            let (platform, meta, traffic) = self
+                                .quests
+                                .store
+                                .quests
+                                .iter()
+                                .find(|q| q.id == qid)
+                                .map(|q| {
+                                    (
+                                        q.config.claim_platform(),
+                                        q.metadata_sealed.clone(),
+                                        q.traffic_metadata_sealed.clone(),
+                                    )
+                                })
+                                .unwrap_or((0, None, None));
+                            dc_state::quests::claim_reward_request_with_metadata(
+                                qid,
+                                platform,
+                                dc_state::quests::QUEST_HOME_DESKTOP,
+                                meta.as_deref(),
+                                traffic.as_deref(),
+                            )
+                        });
+                        let retry_note = invalid_retry.then(|| {
+                            "Verification was not accepted. Please try again in your browser."
+                                .to_owned()
+                        });
+                        self.open_rest_captcha(
+                            challenge,
+                            super::rest_captcha::PendingRestRequest {
+                                key: key.to_owned(),
+                                method: reqwest::Method::POST,
+                                route: req.route,
+                                body: req.body,
+                                context: super::rest_captcha::CaptchaContext::QuestClaim {
+                                    quest_id: qid.to_owned(),
+                                },
+                            },
+                            retry_note,
+                            cx,
+                        );
                     } else {
+                        self.quests.pending_claims.remove(qid);
+                        tracing::warn!(
+                            "quests:claim:{qid} failed: status={} code={:?}",
+                            body["status"],
+                            body["body"]["code"]
+                        );
                         rollback_quest_claim(
                             &mut self.quests.store.quests,
                             &mut self.quest_reward_modal,
                             qid,
                         );
-                        let msg = body["body"]["message"]
-                            .as_str()
-                            .filter(|s| !s.is_empty())
-                            .unwrap_or("Failed to claim quest reward.")
-                            .to_owned();
+                        let msg = super::rest_captcha::extract_rest_error_message(
+                            &body,
+                            "Failed to claim quest reward.",
+                        );
                         self.put_app_toast(msg, false, cx);
                     }
+                } else if let Some(bounty_id) = key.strip_prefix("quests:bounty-claim:") {
+                    if !failed && body["ok"].as_bool() == Some(true) {
+                        self.quests.pending_bounty_claims.remove(bounty_id);
+                        let payload = &body["body"];
+                        if let Some(bal) = payload["virtual_currency_balance"]
+                            .as_u64()
+                            .or_else(|| payload["balance"].as_u64())
+                        {
+                            self.sync_orbs_balance(bal);
+                        } else {
+                            let _ = self.requests.send(super::orb_wallet::balance_request());
+                        }
+                        self.quests.currency.begin();
+                        self.quests_fetch(BALANCE_KEY, dc_state::quests::BALANCE_ROUTE);
+                        let orb_reward = payload["orbs_reward"]
+                            .as_u64()
+                            .or_else(|| payload["reward_amount"].as_u64())
+                            .or_else(|| {
+                                self.quests
+                                    .video_modal
+                                    .as_ref()
+                                    .filter(|v| v.quest_id == bounty_id)
+                                    .and_then(|v| v.bounty_orbs)
+                            });
+                        if let Some(v) = self.quests.video_modal.as_mut()
+                            && v.quest_id == bounty_id
+                        {
+                            v.claim_error = false;
+                            v.claimed = true;
+                        }
+                        if let Some(amt) = orb_reward {
+                            self.show_success_toast(
+                                dc_intl::format("nLXlh+", &[("orbAmount", Arg::Num(amt as f64))]),
+                                cx,
+                            );
+                        } else {
+                            self.show_success_toast(dc_intl::t("EMp8/M").to_owned(), cx);
+                        }
+                    } else if let Some((challenge, invalid_retry)) =
+                        super::rest_captcha::parse_captcha_response(&body)
+                    {
+                        let req_body = self
+                            .quests
+                            .pending_bounty_claims
+                            .get(bounty_id)
+                            .cloned()
+                            .unwrap_or_else(|| serde_json::json!({}));
+                        let retry_note = invalid_retry.then(|| {
+                            "Verification was not accepted. Please try again in your browser."
+                                .to_owned()
+                        });
+                        self.open_rest_captcha(
+                            challenge,
+                            super::rest_captcha::PendingRestRequest {
+                                key: key.to_owned(),
+                                method: reqwest::Method::POST,
+                                route: format!("/quests/creatives/{bounty_id}/claim-reward"),
+                                body: Some(req_body),
+                                context: super::rest_captcha::CaptchaContext::QuestBountyClaim {
+                                    bounty_id: bounty_id.to_owned(),
+                                },
+                            },
+                            retry_note,
+                            cx,
+                        );
+                    } else {
+                        self.quests.pending_bounty_claims.remove(bounty_id);
+                        if let Some(v) = self.quests.video_modal.as_mut()
+                            && v.quest_id == bounty_id
+                        {
+                            v.claim_error = true;
+                        }
+                        let msg = super::rest_captcha::extract_rest_error_message(
+                            &body,
+                            dc_intl::t("uLjCfn"),
+                        );
+                        self.put_app_toast(msg, false, cx);
+                    }
+                } else if let Some(qid) = key.strip_prefix("quests:dismiss:")
+                    && !failed
+                {
+                    self.apply_quest_rest_status(qid, &body);
                 }
             }
         }
@@ -614,6 +856,7 @@ impl Root {
             || payload["enrolled_at"].is_string()
             || payload["completed_at"].is_string()
             || payload["claimed_at"].is_string()
+            || payload["dismissed_quest_content"].is_number()
             || payload["progress"].is_object()
             || payload["stream_progress_seconds"].is_number();
         if !has_status_shape {
@@ -652,13 +895,14 @@ impl Root {
     fn send_quest_heartbeat_now(
         &self,
         quest_id: &str,
+        stream_key: Option<&str>,
         application_id: Option<&str>,
         executable_path: Option<&str>,
         terminal: bool,
     ) {
         let req = dc_state::quests::heartbeat_request_desktop(
             quest_id,
-            None,
+            stream_key,
             application_id,
             executable_path,
             terminal,
@@ -667,6 +911,21 @@ impl Root {
             format!("quests:heartbeat:{quest_id}"),
             req,
         ));
+    }
+
+    fn current_quest_heartbeats(&self, now_ms: i64) -> std::collections::BTreeMap<String, QuestHeartbeatTarget> {
+        let rpc_activities = self.detect.local.rpc_activities();
+        let own_stream = self.own_stream_key();
+        let active_stream = own_stream
+            .as_ref()
+            .map(|(k, title)| (k.as_str(), title.as_str()));
+        matching_quest_heartbeats(
+            &self.quests.store.quests,
+            self.detect.store.running_games(),
+            &rpc_activities,
+            active_stream,
+            now_ms,
+        )
     }
 
     fn schedule_quest_heartbeat(
@@ -686,20 +945,18 @@ impl Root {
                     return;
                 }
                 let now_ms = chrono::Utc::now().timestamp_millis();
-                let current = matching_play_quest_heartbeats(
-                    &this.quests.store.quests,
-                    this.detect.store.running_games(),
-                    now_ms,
-                );
-                if let Some((app_id, exe_path)) = current.get(&quest_id) {
+                let current = this.current_quest_heartbeats(now_ms);
+                if let Some(target) = current.get(&quest_id) {
                     if let Some(entry) = this.quests.active_heartbeats.get_mut(&quest_id) {
-                        entry.application_id = app_id.clone();
-                        entry.executable_path = exe_path.clone();
+                        entry.application_id = target.application_id.clone();
+                        entry.executable_path = target.executable_path.clone();
+                        entry.stream_key = target.stream_key.clone();
                     }
                     this.send_quest_heartbeat_now(
                         &quest_id,
-                        Some(app_id.as_str()),
-                        exe_path.as_deref(),
+                        target.stream_key.as_deref(),
+                        Some(target.application_id.as_str()),
+                        target.executable_path.as_deref(),
                         false,
                     );
                     this.schedule_quest_heartbeat(quest_id, generation, cx);
@@ -715,6 +972,7 @@ impl Root {
                     {
                         this.send_quest_heartbeat_now(
                             &quest_id,
+                            active.stream_key.as_deref(),
                             Some(active.application_id.as_str()),
                             active.executable_path.as_deref(),
                             true,
@@ -726,17 +984,14 @@ impl Root {
         .detach();
     }
 
-    /// Synchronizes native Play-on-Desktop Quest heartbeats with detected running games (`378187`).
+    /// Synchronizes native Play-on-Desktop and Stream-on-Desktop Quest heartbeats with detected running games,
+    /// local RPC activities, and active Go Live streams (`378187`).
     pub(super) fn sync_quest_heartbeats(&mut self, cx: &mut Context<Self>) {
         if crate::inert::on() {
             return;
         }
         let now_ms = chrono::Utc::now().timestamp_millis();
-        let active = matching_play_quest_heartbeats(
-            &self.quests.store.quests,
-            self.detect.store.running_games(),
-            now_ms,
-        );
+        let active = self.current_quest_heartbeats(now_ms);
         let stale: Vec<String> = self
             .quests
             .active_heartbeats
@@ -756,13 +1011,14 @@ impl Root {
             {
                 self.send_quest_heartbeat_now(
                     &qid,
+                    prev.stream_key.as_deref(),
                     Some(prev.application_id.as_str()),
                     prev.executable_path.as_deref(),
                     true,
                 );
             }
         }
-        for (qid, (app_id, exe_path)) in active {
+        for (qid, target) in active {
             if self.quests.active_heartbeats.contains_key(&qid) {
                 continue;
             }
@@ -772,14 +1028,16 @@ impl Root {
                 qid.clone(),
                 ActiveQuestHeartbeat {
                     generation,
-                    application_id: app_id.clone(),
-                    executable_path: exe_path.clone(),
+                    application_id: target.application_id.clone(),
+                    executable_path: target.executable_path.clone(),
+                    stream_key: target.stream_key.clone(),
                 },
             );
             self.send_quest_heartbeat_now(
                 &qid,
-                Some(app_id.as_str()),
-                exe_path.as_deref(),
+                target.stream_key.as_deref(),
+                Some(target.application_id.as_str()),
+                target.executable_path.as_deref(),
                 false,
             );
             self.schedule_quest_heartbeat(qid, generation, cx);
@@ -3066,32 +3324,118 @@ impl Root {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct QuestHeartbeatTarget {
+    pub application_id: String,
+    pub executable_path: Option<String>,
+    pub stream_key: Option<String>,
+}
+
+fn find_matching_app(
+    app_ids: &[String],
+    running: &[dc_state::running_games::Game],
+    rpc_activities: &[serde_json::Value],
+) -> Option<(String, Option<String>)> {
+    for game in running {
+        if game.is_launcher {
+            continue;
+        }
+        let Some(game_id) = game.id.as_deref() else {
+            continue;
+        };
+        if let Some(matched_app) = app_ids.iter().find(|id| id.as_str() == game_id) {
+            let exe = (!game.exe_path.is_empty()).then(|| game.exe_path.clone());
+            return Some((matched_app.clone(), exe));
+        }
+    }
+    for activity in rpc_activities {
+        let Some(app_id) = activity["application_id"].as_str() else {
+            continue;
+        };
+        if let Some(matched_app) = app_ids.iter().find(|id| id.as_str() == app_id) {
+            return Some((matched_app.clone(), None));
+        }
+    }
+    None
+}
+
 /// Matches running non-launcher games against actively enrolled desktop Play Quests (`378187`).
+#[allow(dead_code)]
 pub(super) fn matching_play_quest_heartbeats(
     quests: &[Quest],
     running: &[dc_state::running_games::Game],
     now_ms: i64,
 ) -> std::collections::BTreeMap<String, (String, Option<String>)> {
+    matching_quest_heartbeats(quests, running, &[], None, now_ms)
+        .into_iter()
+        .filter(|(_, target)| target.stream_key.is_none())
+        .map(|(qid, target)| (qid, (target.application_id, target.executable_path)))
+        .collect()
+}
+
+/// Matches actively enrolled Play-on-Desktop and Stream-on-Desktop Quests against detected games,
+/// local RPC activities, and an active Go Live stream (`378187`).
+pub(super) fn matching_quest_heartbeats(
+    quests: &[Quest],
+    running: &[dc_state::running_games::Game],
+    rpc_activities: &[serde_json::Value],
+    active_stream: Option<(&str, &str)>,
+    now_ms: i64,
+) -> std::collections::BTreeMap<String, QuestHeartbeatTarget> {
     let mut active = std::collections::BTreeMap::new();
     for quest in quests {
         if !quest.is_actively_enrolled(now_ms) {
             continue;
         }
-        let app_ids = quest.play_on_desktop_application_ids();
-        if app_ids.is_empty() {
-            continue;
-        }
-        for game in running {
-            if game.is_launcher {
+        if quest.is_play_on_desktop() {
+            let app_ids = quest.play_on_desktop_application_ids();
+            if !app_ids.is_empty()
+                && let Some((application_id, executable_path)) =
+                    find_matching_app(&app_ids, running, rpc_activities)
+            {
+                active.insert(
+                    quest.id.clone(),
+                    QuestHeartbeatTarget {
+                        application_id,
+                        executable_path,
+                        stream_key: None,
+                    },
+                );
                 continue;
             }
-            let Some(game_id) = game.id.as_deref() else {
+        }
+        if quest.is_stream_on_desktop()
+            && let Some((stream_key, stream_title)) = active_stream
+        {
+            let app_ids = quest.stream_on_desktop_application_ids();
+            if app_ids.is_empty() {
                 continue;
-            };
-            if let Some(matched_app) = app_ids.iter().find(|id| id.as_str() == game_id) {
-                let exe = (!game.exe_path.is_empty()).then(|| game.exe_path.clone());
-                active.insert(quest.id.clone(), (matched_app.clone(), exe));
-                break;
+            }
+            if let Some((application_id, executable_path)) =
+                find_matching_app(&app_ids, running, rpc_activities)
+            {
+                active.insert(
+                    quest.id.clone(),
+                    QuestHeartbeatTarget {
+                        application_id,
+                        executable_path,
+                        stream_key: Some(stream_key.to_owned()),
+                    },
+                );
+            } else if !quest.config.game_title.is_empty()
+                && (stream_title.eq_ignore_ascii_case(&quest.config.game_title)
+                    || stream_title
+                        .to_ascii_lowercase()
+                        .contains(&quest.config.game_title.to_ascii_lowercase()))
+            {
+                active.insert(
+                    quest.id.clone(),
+                    QuestHeartbeatTarget {
+                        application_id: app_ids[0].clone(),
+                        executable_path: None,
+                        stream_key: Some(stream_key.to_owned()),
+                    },
+                );
             }
         }
     }
@@ -3401,12 +3745,16 @@ impl Root {
 
     /// Claims a completed video bounty reward (`POST /quests/creatives/{bountyId}/claim-reward`,
     /// module 579666 / 845890.Hq).
-    fn claim_video_bounty_reward(&self, bounty_id: &str) {
+    fn claim_video_bounty_reward(&mut self, bounty_id: &str) {
+        let req_body = serde_json::json!({});
+        self.quests
+            .pending_bounty_claims
+            .insert(bounty_id.to_owned(), req_body.clone());
         let _ = self.requests.send(Request::Rest {
             key: Some(format!("quests:bounty-claim:{bounty_id}")),
             method: reqwest::Method::POST,
             route: format!("/quests/creatives/{bounty_id}/claim-reward"),
-            body: Some(serde_json::json!({})),
+            body: Some(req_body),
         });
     }
 
@@ -3456,6 +3804,8 @@ impl Root {
                         this.close_video_quest_modal();
                         if claimed && is_orbs {
                             this.quests_open_orbs_shop(cx);
+                        } else if !claimed {
+                            this.trigger_quest_claim(&quest_id, cx);
                         } else {
                             this.open_quest_reward_modal(&quest_id, cx);
                         }
@@ -3530,7 +3880,10 @@ impl Root {
         };
         let is_bounty = modal.bounty_orbs.is_some();
         let bounty_orbs = modal.bounty_orbs.unwrap_or(50);
-        let orbs_balance = self.quests.currency.balance.unwrap_or(750);
+        let orbs_balance = self
+            .effective_orbs_balance()
+            .map(|b| b.to_string())
+            .unwrap_or_else(|| "—".to_owned());
         let timer_label = if remaining == 0 {
             dc_intl::t("0F4Peo").to_owned()
         } else {
@@ -3606,7 +3959,7 @@ impl Root {
                                 .text_size(px(12.))
                                 .font_weight(gpui::FontWeight(600.))
                                 .text_color(color("--white"))
-                                .child(orbs_balance.to_string()),
+                                .child(orbs_balance),
                         ),
                 )
         });
@@ -4114,7 +4467,8 @@ impl Root {
                         el.cursor_pointer()
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 cx.stop_propagation();
-                                this.open_quest_reward_modal(&ring_qid, cx);
+                                this.close_video_quest_modal();
+                                this.trigger_quest_claim(&ring_qid, cx);
                             }))
                     })
                     .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
@@ -4892,6 +5246,58 @@ mod tests {
             matched.get("q_active"),
             Some(&("111".to_owned(), Some("c:/games/game.exe".to_owned())))
         );
+
+        let rpc = vec![serde_json::json!({ "application_id": "222", "name": "RPC Game" })];
+        let rpc_q = Quest::from_value(&serde_json::json!({
+            "id": "q_rpc",
+            "config": {
+                "config_version": 2,
+                "starts_at": "2026-01-01T00:00:00Z",
+                "expires_at": "2099-01-01T00:00:00Z",
+                "messages": {"quest_name": "QRpc", "game_title": "RPC Game", "game_publisher": "Pub"},
+                "task_config_v2": {
+                    "tasks": {
+                        "PLAY_ON_DESKTOP": {"type": "PLAY_ON_DESKTOP", "target": 900, "applications": [{"id": "222"}]}
+                    }
+                },
+                "rewards_config": {"rewards": [], "platforms": [1]}
+            },
+            "user_status": {"quest_id": "q_rpc", "enrolled_at": "2026-01-01T00:00:00Z"}
+        }))
+        .unwrap();
+        let stream_q = Quest::from_value(&serde_json::json!({
+            "id": "q_stream",
+            "config": {
+                "config_version": 2,
+                "starts_at": "2026-01-01T00:00:00Z",
+                "expires_at": "2099-01-01T00:00:00Z",
+                "messages": {"quest_name": "QStream", "game_title": "Starfall", "game_publisher": "Pub"},
+                "task_config_v2": {
+                    "tasks": {
+                        "STREAM_ON_DESKTOP": {"type": "STREAM_ON_DESKTOP", "target": 900, "applications": [{"id": "333"}]}
+                    }
+                },
+                "rewards_config": {"rewards": [], "platforms": [1]}
+            },
+            "user_status": {"quest_id": "q_stream", "enrolled_at": "2026-01-01T00:00:00Z"}
+        }))
+        .unwrap();
+        let broad = matching_quest_heartbeats(
+            &[rpc_q, stream_q],
+            &games,
+            &rpc,
+            Some(("guild:10:20:30", "Starfall Client")),
+            now_ms,
+        );
+        assert_eq!(broad.get("q_rpc").map(|t| t.application_id.as_str()), Some("222"));
+        assert_eq!(
+            broad.get("q_stream"),
+            Some(&QuestHeartbeatTarget {
+                application_id: "333".to_owned(),
+                executable_path: None,
+                stream_key: Some("guild:10:20:30".to_owned()),
+            })
+        );
     }
 
     #[test]
@@ -4939,6 +5345,16 @@ mod tests {
         assert_eq!(quests[0].user_status.as_ref().unwrap().claimed_at, None);
         assert!(matches!(
             modal,
+            Some(super::super::quest_reward_modal::QuestRewardModalState::Error { ref quest_id })
+                if quest_id == "q_claim_fail"
+        ));
+
+        let mut loading_modal = Some(super::super::quest_reward_modal::QuestRewardModalState::Loading {
+            quest_id: "q_claim_fail".to_owned(),
+        });
+        rollback_quest_claim(&mut quests, &mut loading_modal, "q_claim_fail");
+        assert!(matches!(
+            loading_modal,
             Some(super::super::quest_reward_modal::QuestRewardModalState::Error { ref quest_id })
                 if quest_id == "q_claim_fail"
         ));

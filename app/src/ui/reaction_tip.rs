@@ -138,14 +138,33 @@ impl super::Root {
         let id = reaction.emoji_id;
         let custom = id.is_some();
         let key = image_key(name, id);
+        let animate = self.pref_on("animate_emojis", true) && !super::motion::reduced();
+        let scale = self.ui_scale.get().max(1.);
+        let pixels = (side * scale).round().max(1.) as u32;
         let art = if let Some(image) = self.images.get(&key).cloned() {
-            let name = name.clone();
-            Some(
-                img(image)
-                    .size(px(side))
-                    .with_fallback(move || fallback_element(name.clone(), side, max_width, custom))
-                    .into_any_element(),
-            )
+            if animate && super::gif_tiles::animated(image.bytes()) {
+                Some(self.media_tile_weak(
+                    &format!("reaction-pill-{key}"),
+                    image,
+                    super::gif_tiles::TileLook {
+                        pixels: (pixels, pixels),
+                        radius: 0.,
+                        cover: false,
+                        post: None,
+                        wanted: true,
+                    },
+                ))
+            } else {
+                let name = name.clone();
+                Some(
+                    img(image)
+                        .size(px(side))
+                        .with_fallback(move || {
+                            fallback_element(name.clone(), side, max_width, custom)
+                        })
+                        .into_any_element(),
+                )
+            }
         } else {
             let url = image_url(name, id);
             let fallback = emoji_text_fallback(
@@ -163,6 +182,7 @@ impl super::Root {
             fallback
         };
         div()
+            .relative()
             .h(px(side))
             .min_w(px(side))
             .max_w(px(max_width))

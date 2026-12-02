@@ -393,6 +393,9 @@ fn is_vocal_kind(kind: ChannelKind) -> bool {
 }
 
 fn can_view_guild_channel(stores: &Stores, guild: &Guild, channel: &Channel) -> bool {
+    if channel.is_obfuscated() {
+        return false;
+    }
     if guild.role_permissions.is_empty() {
         return true;
     }

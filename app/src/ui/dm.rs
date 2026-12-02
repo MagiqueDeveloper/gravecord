@@ -860,8 +860,12 @@ impl Root {
             .line_height(px(22.))
             .text_color(color("--channels-default"))
             .child(spaced(&before))
-            .child(self.system_username(
+            .child(self.system_username_in(
                 format!("join-name-{}", message.id),
+                self.stores
+                    .guild_of_channel(message.channel_id)
+                    .map(|guild| guild.id)
+                    .or(self.guild),
                 &message.author,
                 cx,
             ))

@@ -116,7 +116,7 @@ mod tests {
                 BannerPart::Text(" Stable 350000 (abcdef123)".to_owned()),
                 BannerPart::Newline,
                 BannerPart::Icon("equicord"),
-                BannerPart::Text(" gravecord".to_owned()),
+                BannerPart::Text(format!(" {}", crate::branding::PRODUCT_NAME)),
             ]
         );
     }

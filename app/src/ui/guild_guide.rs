@@ -177,15 +177,18 @@ impl Root {
         }))
     }
 
+    pub(super) fn guild_has_guide(&self, guild: &Guild) -> bool {
+        enabled(guild)
+            && (new_member(guild, chrono::Utc::now().timestamp_millis())
+                || guild
+                    .channels
+                    .iter()
+                    .any(|channel| channel.flags & 128 != 0))
+    }
+
     pub(super) fn has_guild_guide(&self) -> bool {
-        self.current_guild().is_some_and(|guild| {
-            enabled(guild)
-                && (new_member(guild, chrono::Utc::now().timestamp_millis())
-                    || guild
-                        .channels
-                        .iter()
-                        .any(|channel| channel.flags & 128 != 0))
-        })
+        self.current_guild()
+            .is_some_and(|guild| self.guild_has_guide(guild))
     }
 
     pub(super) fn prepare_guild_guide(&mut self) {

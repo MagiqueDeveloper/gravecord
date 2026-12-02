@@ -134,7 +134,6 @@ pub(in crate::ui) mod scheduled_messages;
 pub(in crate::ui) mod sekai_stickers;
 pub(in crate::ui) mod shiki_codeblocks;
 mod show_badges_in_chat;
-pub(in crate::ui) mod show_hidden_channels;
 pub(in crate::ui) mod show_me_your_name;
 pub(in crate::ui) mod show_message_embeds;
 pub(in crate::ui) mod show_timeout_duration;

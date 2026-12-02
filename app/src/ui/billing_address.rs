@@ -7,13 +7,20 @@
 
 use super::discover::text;
 use super::{Root, color, icon};
+use crate::editor::{Editor, EditorEvent};
 use crate::net::Request;
-use gpui::{AnyElement, Context, IntoElement, SharedString, deferred, div, prelude::*, px, rgba};
+use base64::Engine as _;
+use gpui::{
+    AnyElement, Context, Entity, IntoElement, SharedString, Subscription, deferred, div,
+    prelude::*, px, rgba,
+};
 use serde_json::{Value, json};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 
 /// REST response key for `POST /users/@me/billing/invoice` (module 206049).
 pub(super) const BILLING_INVOICE_KEY: &str = "billing-invoice-pdf";
+pub(in crate::ui) const PAYMENT_SOURCE_PATCH_PREFIX: &str = "billing:patch-payment-source:";
+pub(in crate::ui) const PAYMENT_SOURCE_DELETE_PREFIX: &str = "billing:delete-payment-source:";
 
 /// Canadian provinces & territories (`s` of module 718718).
 pub const CA_PROVINCES: &[(&str, &str)] = &[
@@ -148,7 +155,7 @@ pub enum BillingMode {
     Edit,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum BillingField {
     Name,
     Country,
@@ -334,7 +341,6 @@ pub fn billing_invoice_request(
 
 /// Open modal state for the standalone Billing Address dialog (module 718718) and
 /// Download Extended Purchase Receipt modal (module 206049).
-#[derive(Clone, Debug)]
 pub struct BillingAddressModal {
     pub values: BillingAddressValues,
     pub layout: BillingLayout,
@@ -343,6 +349,13 @@ pub struct BillingAddressModal {
     pub country_open: bool,
     pub state_open: bool,
     pub receipt: Option<ExtendedReceiptState>,
+    pub payment_source_id: Option<String>,
+    pub is_default: bool,
+    pub busy: bool,
+    pub confirm_delete: bool,
+    pub error: Option<String>,
+    pub editors: HashMap<BillingField, Entity<Editor>>,
+    pub editor_subs: Vec<Subscription>,
 }
 
 impl BillingAddressModal {
@@ -370,9 +383,64 @@ impl BillingAddressModal {
                 loading: false,
                 error: None,
             }),
+            payment_source_id: None,
+            is_default: false,
+            busy: false,
+            confirm_delete: false,
+            error: None,
+            editors: HashMap::new(),
+            editor_subs: Vec::new(),
         }
     }
 
+    pub(in crate::ui) fn edit_payment_source(
+        source: &super::settings::payment_sources::PaymentSource,
+        raw: Option<&Value>,
+    ) -> Self {
+        let addr = raw.and_then(|v| v.get("billing_address"));
+        let str_field = |k: &str| {
+            addr.and_then(|a| a[k].as_str())
+                .unwrap_or_default()
+                .to_owned()
+        };
+        let country = addr
+            .and_then(|a| a["country"].as_str())
+            .or_else(|| raw.and_then(|r| r["country"].as_str()))
+            .filter(|s| !s.is_empty())
+            .unwrap_or("US")
+            .to_owned();
+        let layout = if country == "US" {
+            BillingLayout::ModalUsWithName
+        } else {
+            BillingLayout::ModalInternationalWithName
+        };
+        Self {
+            values: BillingAddressValues {
+                name: str_field("name"),
+                country,
+                line1: str_field("line_1"),
+                line2: str_field("line_2"),
+                city: str_field("city"),
+                state: str_field("state"),
+                postal_code: str_field("postal_code"),
+            },
+            layout,
+            mode: BillingMode::Edit,
+            show_errors: false,
+            country_open: false,
+            state_open: false,
+            receipt: None,
+            payment_source_id: Some(source.id.clone()),
+            is_default: source.is_default,
+            busy: false,
+            confirm_delete: false,
+            error: None,
+            editors: HashMap::new(),
+            editor_subs: Vec::new(),
+        }
+    }
+
+    #[cfg(feature = "capture")]
     pub fn demo(country: &str, with_errors: bool) -> Self {
         let layout = if country == "US" {
             BillingLayout::ModalUsWithName
@@ -428,6 +496,13 @@ impl BillingAddressModal {
             country_open: false,
             state_open: false,
             receipt: None,
+            payment_source_id: None,
+            is_default: false,
+            busy: false,
+            confirm_delete: false,
+            error: None,
+            editors: HashMap::new(),
+            editor_subs: Vec::new(),
         }
     }
 
@@ -470,6 +545,118 @@ fn parse_billing_invoice_response(envelope: &Value) -> Result<(), String> {
 }
 
 impl Root {
+    pub(in crate::ui) fn ensure_billing_address_editors(&mut self, cx: &mut Context<Self>) {
+        let to_create: Vec<(BillingField, String, Option<&'static str>)> = {
+            let Some(modal) = self.billing_address_modal.as_ref() else {
+                return;
+            };
+            if modal.receipt.as_ref().is_some_and(|r| !r.override_enabled) {
+                return;
+            }
+            let country = &modal.values.country;
+            let state_is_select = matches!(country.as_str(), "US" | "CA");
+            let mut missing = Vec::new();
+            for field in [
+                BillingField::Name,
+                BillingField::Line1,
+                BillingField::Line2,
+                BillingField::City,
+                BillingField::PostalCode,
+                BillingField::State,
+            ] {
+                if field == BillingField::State && state_is_select {
+                    continue;
+                }
+                if !modal.editors.contains_key(&field) {
+                    let (_, placeholder) = field_meta(field, country);
+                    missing.push((field, modal.field_value(field).to_owned(), placeholder));
+                }
+            }
+            missing
+        };
+        if to_create.is_empty() {
+            return;
+        }
+        let mut created = Vec::with_capacity(to_create.len());
+        for (field, initial, placeholder) in to_create {
+            let ed = cx.new(|cx| {
+                let mut editor = Editor::new(super::editor_style(), cx);
+                editor.set_single_line(true);
+                editor.set_reports_all_edits(true);
+                if !initial.is_empty() {
+                    editor.set_text(&initial);
+                }
+                if let Some(ph) = placeholder {
+                    editor.set_placeholder(ph.to_owned());
+                }
+                editor
+            });
+            let sub = cx.subscribe(&ed, move |this, entity, ev: &EditorEvent, cx| {
+                if matches!(ev, EditorEvent::Edited)
+                    && let Some(m) = this.billing_address_modal.as_mut()
+                {
+                    let val = entity.read(cx).text().to_owned();
+                    match field {
+                        BillingField::Name => m.values.name = val,
+                        BillingField::Line1 => m.values.line1 = val,
+                        BillingField::Line2 => m.values.line2 = val,
+                        BillingField::City => m.values.city = val,
+                        BillingField::State => m.values.state = val,
+                        BillingField::PostalCode => m.values.postal_code = val,
+                        BillingField::Country => {}
+                    }
+                    m.error = None;
+                    cx.notify();
+                }
+            });
+            created.push((field, ed, sub));
+        }
+        if let Some(modal) = self.billing_address_modal.as_mut() {
+            for (field, ed, sub) in created {
+                modal.editors.insert(field, ed);
+                modal.editor_subs.push(sub);
+            }
+        }
+    }
+
+    pub(super) fn handle_payment_source_mutation_response(
+        &mut self,
+        body: &Value,
+        is_delete: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let (ok, inner) = super::unwrap_rest_response(body);
+        if ok {
+            self.billing_address_modal = None;
+            let _ = self.requests.send(Request::Fetch {
+                key: super::nitro::SOURCES_KEY.to_owned(),
+                route: "/users/@me/billing/payment-sources".to_owned(),
+            });
+            self.show_success_toast(
+                if is_delete {
+                    "Payment method removed.".to_owned()
+                } else {
+                    "Payment method updated.".to_owned()
+                },
+                cx,
+            );
+            cx.notify();
+            return;
+        }
+        let msg = inner["message"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+            .unwrap_or_else(|| dc_intl::t("5mlOCW").to_owned());
+        if let Some(modal) = self.billing_address_modal.as_mut() {
+            modal.busy = false;
+            modal.error = Some(msg);
+        } else {
+            self.put_app_toast(msg, false, cx);
+        }
+        cx.notify();
+    }
+
     /// Handles `POST /users/@me/billing/invoice` responses (module 206049).
     pub(super) fn handle_billing_invoice_response(&mut self, body: &Value, cx: &mut Context<Self>) {
         let Some(modal) = self.billing_address_modal.as_mut() else {
@@ -484,7 +671,40 @@ impl Root {
             cx.notify();
             return;
         }
+        let (_, inner) = super::unwrap_rest_response(body);
         let payment_id = receipt.payment_id.clone();
+        let pdf_b64 = inner["pdf"]
+            .as_str()
+            .or_else(|| inner.as_str())
+            .map(str::to_owned);
+        if let Some(b64) = pdf_b64 {
+            match base64::engine::general_purpose::STANDARD.decode(b64.trim()) {
+                Ok(bytes) => {
+                    let Some(folder) = crate::storage::home_dir().map(|h| h.join("Downloads")) else {
+                        receipt.error = Some("Could not locate Downloads folder.".to_owned());
+                        cx.notify();
+                        return;
+                    };
+                    let filename = format!("receipt_{payment_id}.pdf");
+                    if let Err(err) = std::fs::create_dir_all(&folder)
+                        .and_then(|()| std::fs::write(folder.join(&filename), bytes))
+                    {
+                        receipt.error = Some(format!("Could not save PDF: {err}"));
+                        cx.notify();
+                        return;
+                    }
+                    self.billing_address_modal = None;
+                    self.show_success_toast(format!("Saved {filename} to Downloads"), cx);
+                    cx.notify();
+                    return;
+                }
+                Err(err) => {
+                    receipt.error = Some(format!("Invalid invoice PDF data: {err}"));
+                    cx.notify();
+                    return;
+                }
+            }
+        }
         self.billing_address_modal = None;
         self.put_app_toast(format!("receipt_{payment_id}.pdf"), true, cx);
         cx.notify();
@@ -579,6 +799,9 @@ impl Root {
                             || (field == BillingField::State && matches!(country.as_str(), "US" | "CA"));
                         let show_dropdown = (field == BillingField::Country && modal.country_open)
                             || (field == BillingField::State && modal.state_open);
+                        let editor = (!is_select)
+                            .then(|| modal.editors.get(&field).cloned())
+                            .flatten();
 
                         div()
                             .relative()
@@ -623,8 +846,20 @@ impl Root {
                                             cx.notify();
                                         }))
                                     })
-                                    .child(
-                                        text(
+                                    .when_some(editor.clone(), |el, ed_for_focus| {
+                                        el.cursor_text().on_click(cx.listener(move |_, _, window, cx| {
+                                            window.focus(
+                                                &gpui::Focusable::focus_handle(
+                                                    ed_for_focus.read(cx),
+                                                    cx,
+                                                ),
+                                                cx,
+                                            );
+                                        }))
+                                    })
+                                    .child(match editor {
+                                        Some(ed) => div().flex_1().min_w_0().child(ed).into_any_element(),
+                                        None => text(
                                             14.,
                                             18.,
                                             400.,
@@ -640,8 +875,9 @@ impl Root {
                                             placeholder.unwrap_or("").to_owned()
                                         } else {
                                             display_val
-                                        }),
-                                    )
+                                        })
+                                        .into_any_element(),
+                                    })
                                     .when(is_select, |el| {
                                         el.child(icon("automod_chevron_down", 14., "--text-muted"))
                                     }),
@@ -701,7 +937,14 @@ impl Root {
                                                             if field == BillingField::Country {
                                                                 m.values.country = code.to_owned();
                                                                 m.values.state.clear();
-                                                                m.layout = if code == "US" {
+                                                                m.editors.remove(&BillingField::State);
+                                                                m.layout = if m.receipt.is_some() {
+                                                                    if code == "US" {
+                                                                        BillingLayout::SettingsUs
+                                                                    } else {
+                                                                        BillingLayout::SettingsInternational
+                                                                    }
+                                                                } else if code == "US" {
                                                                     BillingLayout::ModalUsWithName
                                                                 } else {
                                                                     BillingLayout::ModalInternationalWithName
@@ -927,6 +1170,12 @@ impl Root {
             );
         }
 
+        let payment_source_id = modal.payment_source_id.clone();
+        let is_default = modal.is_default;
+        let is_busy = modal.busy;
+        let confirm_delete = modal.confirm_delete;
+        let modal_error = modal.error.clone();
+
         let card = div()
             .id("billing-address-modal")
             .occlude()
@@ -971,7 +1220,61 @@ impl Root {
                     .flex()
                     .flex_col()
                     .gap(px(12.))
-                    .children(form_rows),
+                    .children(form_rows)
+                    .when(payment_source_id.is_some(), |body| {
+                        body.child(
+                            div()
+                                .id("billing-default-toggle")
+                                .pt(px(4.))
+                                .cursor_pointer()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    if let Some(m) = this.billing_address_modal.as_mut()
+                                        && !m.busy
+                                    {
+                                        m.is_default = !m.is_default;
+                                    }
+                                    cx.notify();
+                                }))
+                                .child(
+                                    text(14., 18., 500., "--text-default")
+                                        .child("Default Payment Method"),
+                                )
+                                .child(
+                                    div()
+                                        .w(px(36.))
+                                        .h(px(20.))
+                                        .rounded_full()
+                                        .p(px(2.))
+                                        .bg(if is_default {
+                                            color("--control-primary-background-default")
+                                        } else {
+                                            color("--background-mod-strong")
+                                        })
+                                        .flex()
+                                        .items_center()
+                                        .when(is_default, |d| d.justify_end())
+                                        .child(
+                                            div().size(px(16.)).rounded_full().bg(color("--white")),
+                                        ),
+                                ),
+                        )
+                    })
+                    .when_some(modal_error, |body, err| {
+                        body.child(
+                            div()
+                                .p(px(10.))
+                                .rounded(px(8.))
+                                .border_1()
+                                .border_color(color("--status-danger"))
+                                .bg(rgba(0xda373c1a))
+                                .text_size(px(13.))
+                                .text_color(color("--text-feedback-critical"))
+                                .child(err),
+                        )
+                    }),
             )
             .child(
                 div()
@@ -983,46 +1286,158 @@ impl Root {
                     .rounded_b(px(12.))
                     .flex()
                     .items_center()
-                    .justify_end()
-                    .gap(px(8.))
-                    .child(
-                        div()
-                            .id("billing-address-cancel")
+                    .justify_between()
+                    .child(match payment_source_id.clone() {
+                        Some(ps_id) => div()
+                            .id("billing-source-delete")
                             .h(px(36.))
-                            .px(px(16.))
+                            .px(px(12.))
                             .rounded(px(8.))
-                            .hover(|s| s.bg(color("--background-mod-subtle")))
-                            .cursor_pointer()
-                            .flex()
-                            .items_center()
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.billing_address_modal = None;
-                                cx.notify();
+                            .border_1()
+                            .border_color(color("--control-critical-secondary-border-default"))
+                            .bg(color(if confirm_delete {
+                                "--control-critical-primary-background-default"
+                            } else {
+                                "--control-critical-secondary-background-default"
                             }))
-                            .child(
-                                text(14., 18., 500., "--text-default").child(dc_intl::t("cpT0Cq")),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .id("billing-address-validate")
-                            .h(px(36.))
-                            .px(px(18.))
-                            .rounded(px(8.))
-                            .bg(color("--control-primary-background-default"))
-                            .hover(|s| s.bg(color("--control-primary-background-hover")))
-                            .cursor_pointer()
+                            .when(!is_busy, |d| d.cursor_pointer())
+                            .when(is_busy, |d| d.opacity(0.6))
                             .flex()
                             .items_center()
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                if let Some(m) = this.billing_address_modal.as_mut() {
-                                    m.show_errors = true;
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                let Some(m) = this.billing_address_modal.as_mut() else {
+                                    return;
+                                };
+                                if m.busy {
+                                    return;
                                 }
+                                if !m.confirm_delete {
+                                    m.confirm_delete = true;
+                                    cx.notify();
+                                    return;
+                                }
+                                m.busy = true;
+                                m.error = None;
+                                let _ = this.requests.send(Request::Rest {
+                                    key: Some(format!("{PAYMENT_SOURCE_DELETE_PREFIX}{ps_id}")),
+                                    method: reqwest::Method::DELETE,
+                                    route: format!("/users/@me/billing/payment-sources/{ps_id}"),
+                                    body: None,
+                                });
                                 cx.notify();
                             }))
                             .child(
-                                text(14., 18., 600., "--control-primary-text-default")
-                                    .child(dc_intl::t("PDTjLN")),
+                                text(
+                                    13.,
+                                    18.,
+                                    600.,
+                                    if confirm_delete {
+                                        "--white"
+                                    } else {
+                                        "--control-critical-secondary-text-default"
+                                    },
+                                )
+                                .child(if confirm_delete {
+                                    "Confirm Delete"
+                                } else {
+                                    "Delete Payment Method"
+                                }),
+                            )
+                            .into_any_element(),
+                        None => div().into_any_element(),
+                    })
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(8.))
+                            .child(
+                                div()
+                                    .id("billing-address-cancel")
+                                    .h(px(36.))
+                                    .px(px(16.))
+                                    .rounded(px(8.))
+                                    .hover(|s| s.bg(color("--background-mod-subtle")))
+                                    .cursor_pointer()
+                                    .flex()
+                                    .items_center()
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.billing_address_modal = None;
+                                        cx.notify();
+                                    }))
+                                    .child(
+                                        text(14., 18., 500., "--text-default")
+                                            .child(dc_intl::t("cpT0Cq")),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .id("billing-address-validate")
+                                    .h(px(36.))
+                                    .px(px(18.))
+                                    .rounded(px(8.))
+                                    .bg(color("--control-primary-background-default"))
+                                    .when(!is_busy, |d| {
+                                        d.cursor_pointer().hover(|s| {
+                                            s.bg(color("--control-primary-background-hover"))
+                                        })
+                                    })
+                                    .when(is_busy, |d| d.opacity(0.6))
+                                    .flex()
+                                    .items_center()
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        let Some(m) = this.billing_address_modal.as_mut() else {
+                                            return;
+                                        };
+                                        if m.busy {
+                                            return;
+                                        }
+                                        m.show_errors = true;
+                                        if let Some(ps_id) = m.payment_source_id.clone() {
+                                            if !validate_billing_address(&m.values, m.mode).is_empty()
+                                            {
+                                                cx.notify();
+                                                return;
+                                            }
+                                            m.busy = true;
+                                            m.error = None;
+                                            let payload = json!({
+                                                "billing_address": {
+                                                    "name": m.values.name,
+                                                    "line_1": m.values.line1,
+                                                    "line_2": m.values.line2,
+                                                    "city": m.values.city,
+                                                    "state": m.values.state,
+                                                    "postal_code": m.values.postal_code,
+                                                    "country": m.values.country,
+                                                },
+                                                "default": m.is_default,
+                                            });
+                                            let _ = this.requests.send(Request::Rest {
+                                                key: Some(format!(
+                                                    "{PAYMENT_SOURCE_PATCH_PREFIX}{ps_id}"
+                                                )),
+                                                method: reqwest::Method::PATCH,
+                                                route: format!(
+                                                    "/users/@me/billing/payment-sources/{ps_id}"
+                                                ),
+                                                body: Some(payload),
+                                            });
+                                        }
+                                        cx.notify();
+                                    }))
+                                    .child(
+                                        text(14., 18., 600., "--control-primary-text-default")
+                                            .child(if payment_source_id.is_some() {
+                                                if is_busy {
+                                                    "Saving..."
+                                                } else {
+                                                    "Save"
+                                                }
+                                            } else {
+                                                dc_intl::t("PDTjLN")
+                                            }),
+                                    ),
                             ),
                     ),
             );

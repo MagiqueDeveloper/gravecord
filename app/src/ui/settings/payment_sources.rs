@@ -314,10 +314,6 @@ impl PaymentSource {
     /// gift card, Pix and iDEAL).
     pub(in crate::ui) fn art(&self) -> Option<String> {
         let kind = self.type_string();
-        if matches!(kind, "bank" | "pix" | "ideal") {
-            // GAP: `BankIcon`, `PaymentTypePixLogoIcon` and `PaymentTypeIDealWeroIcon` are not in the icon set.
-            return None;
-        }
         let hash = CARD_ART
             .iter()
             .find(|(name, _)| *name == kind)
@@ -597,10 +593,13 @@ impl Root {
                                 })
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.payment_source_picker = None;
-                                    this.billing_address_modal = Some(
-                                        crate::ui::billing_address::BillingAddressModal::demo(
-                                            "US", false,
-                                        ),
+                                    this.open_billing_browser_handoff(
+                                        "/billing/payment-sources/create",
+                                    );
+                                    this.put_app_toast(
+                                        "Complete payment method setup in your browser, then refresh.".to_owned(),
+                                        true,
+                                        cx,
                                     );
                                     cx.notify();
                                 })),
@@ -1814,16 +1813,13 @@ impl crate::ui::Root {
                                         }
                                     }
                                     AddPaymentStep::ExternalMethod | AddPaymentStep::Address => {
-                                        let _ = this.requests.send(create_payment_source_request(
-                                            "user_settings",
-                                            1,
-                                            "tok_demo",
-                                            None,
-                                            true,
-                                        ));
+                                        this.open_billing_browser_handoff(
+                                            "/billing/payment-sources/create",
+                                        );
                                         this.add_payment_method_modal = None;
-                                        this.show_success_toast(
-                                            dc_intl::t("VJPg+l").to_owned(),
+                                        this.put_app_toast(
+                                            "Complete payment method setup in your browser, then refresh.".to_owned(),
+                                            true,
                                             cx,
                                         );
                                     }
@@ -1917,8 +1913,21 @@ pub(in crate::ui) fn picker_option_label(source: &PaymentSource, hide_pii: bool)
     match source.kind {
         kind::CARD => {
             if source.is_link_bank() {
-                let date = if hide_pii { "********" } else { "2026-01-01" };
-                dc_intl::format("ixNwPL", &[("date", Arg::Str(Cow::Borrowed(date)))])
+                let date = if hide_pii {
+                    "********".to_owned()
+                } else {
+                    source
+                        .id
+                        .parse::<u64>()
+                        .ok()
+                        .and_then(|id| {
+                            let secs = (((id >> 22) + 1_420_070_400_000) / 1000) as i64;
+                            chrono::DateTime::from_timestamp(secs, 0)
+                                .map(|dt| dt.format("%Y-%m-%d").to_string())
+                        })
+                        .unwrap_or_default()
+                };
+                dc_intl::format("ixNwPL", &[("date", Arg::Str(Cow::Owned(date)))])
             } else {
                 let last4 = if hide_pii { "****" } else { &source.last4 };
                 dc_intl::format("QvBAQk", &[("last4", Arg::Str(Cow::Borrowed(last4)))])

@@ -605,6 +605,47 @@ fn cached_data_render_image(key: &str, data_url: &str) -> Option<Arc<RenderImage
     })
 }
 
+pub(super) fn compute_folder_media_state(
+    stores: &Stores,
+    folder_guilds: &[Id],
+    call: Option<(Id, Id, bool)>,
+    in_a_stream: bool,
+    activities: &[super::activity_launch::Instance],
+    show_muted_badges: bool,
+    now: DateTime<Utc>,
+) -> GuildMediaState {
+    if let Some((call_guild, _, _)) = call.filter(|(g, _, _)| folder_guilds.contains(g)) {
+        return compute_guild_media_state(
+            stores,
+            call_guild,
+            call,
+            in_a_stream,
+            activities,
+            show_muted_badges,
+            now,
+        );
+    }
+    let mut agg = GuildMediaState::default();
+    for &guild_id in folder_guilds {
+        let s = compute_guild_media_state(
+            stores,
+            guild_id,
+            call,
+            in_a_stream,
+            activities,
+            show_muted_badges,
+            now,
+        );
+        agg.audio |= s.audio;
+        agg.video |= s.video;
+        agg.screenshare |= s.screenshare;
+        agg.live_stage |= s.live_stage;
+        agg.active_event |= s.active_event;
+        agg.activity |= s.activity;
+    }
+    agg
+}
+
 impl Root {
     fn rail_dm_entries(&self) -> Vec<(PrivateChannel, u64)> {
         #[cfg(feature = "capture")]
@@ -743,36 +784,16 @@ impl Root {
     }
 
     pub(super) fn folder_media_state(&self, folder_guilds: &[Id]) -> GuildMediaState {
-        let Some(call) = self
-            .call
-            .as_ref()
-            .filter(|c| folder_guilds.contains(&c.guild))
-        else {
-            return GuildMediaState::default();
-        };
-        let members = self.stores.voice_members(call.guild, call.channel);
-        let video = call.camera || members.iter().any(|vs| vs.self_video);
-        let screenshare = self.in_a_stream()
-            || self.stores.current_user.as_ref().is_some_and(|me| {
-                members
-                    .iter()
-                    .any(|vs| vs.user_id == me.id && vs.self_stream)
-            });
-        let live_stage = self.stores.guild(call.guild).is_some_and(|guild| {
-            guild
-                .channels
-                .iter()
-                .any(|ch| ch.id == call.channel && ch.kind == ChannelKind::Other(13))
-        });
-        GuildMediaState {
-            audio: !video,
-            video,
-            screenshare,
-            live_stage,
-            active_event: false,
-            activity: false,
-            is_current_user_connected: true,
-        }
+        let call = self.call.as_ref().map(|c| (c.guild, c.channel, c.camera));
+        compute_folder_media_state(
+            &self.stores,
+            folder_guilds,
+            call,
+            self.in_a_stream(),
+            &self.activities.instances,
+            super::plugin_hooks::show_muted_server_activity_badges(),
+            Utc::now(),
+        )
     }
 
     pub(super) fn guild_tooltip_rows(&self, guild: &dc_state::Guild) -> GuildTooltipRows {
@@ -1323,10 +1344,10 @@ impl Root {
 #[cfg(test)]
 mod tests {
     use super::{
-        GuildMediaState, compute_guild_media_state, compute_guild_tooltip_rows,
-        compute_rail_dm_entries, compute_upper_badge, decode_data_image, decode_data_render_image,
-        dm_tooltip_rows, group_icon, guild_media_badge, show_left_pill, summary_layout,
-        uses_diagonal_facepile,
+        GuildMediaState, compute_folder_media_state, compute_guild_media_state,
+        compute_guild_tooltip_rows, compute_rail_dm_entries, compute_upper_badge,
+        decode_data_image, decode_data_render_image, dm_tooltip_rows, group_icon,
+        guild_media_badge, show_left_pill, summary_layout, uses_diagonal_facepile,
     };
     use chrono::{DateTime, Utc};
     use dc_state::{Stores, VoiceState};
@@ -1667,5 +1688,24 @@ mod tests {
         assert_eq!(tooltip.stage_listeners, 1);
         assert!(tooltip.voice.is_empty());
         assert!(tooltip.stream.is_empty());
+
+        // Collapsed folders aggregate unmuted member activity badges (while respecting mute unless overridden).
+        assert_eq!(
+            compute_folder_media_state(&stores, &[10, 999], None, false, &[], false, now),
+            GuildMediaState::default()
+        );
+        let folder_unlocked =
+            compute_folder_media_state(&stores, &[10, 999], None, false, &[], true, now);
+        assert!(folder_unlocked.live_stage && !folder_unlocked.is_current_user_connected);
+        let folder_connected = compute_folder_media_state(
+            &stores,
+            &[10, 999],
+            Some((10, 101, false)),
+            false,
+            &[],
+            false,
+            now,
+        );
+        assert!(folder_connected.is_current_user_connected && folder_connected.audio);
     }
 }

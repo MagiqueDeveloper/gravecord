@@ -265,6 +265,11 @@ pub(crate) struct CheckoutExtraState {
     pub gift_eu_dropdown_open: bool,
     pub gift_submitting: bool,
     pub gift_added_price: String,
+    /// The bulk gift count (`1..=50`, `0` while unset) and whether the custom count row is active.
+    pub gift_quantity: u32,
+    pub gift_quantity_custom: bool,
+    /// True after a submit fails with a network/5xx error so the user cannot accidentally charge twice.
+    pub purchase_uncertain: bool,
 }
 
 /// Plan tier/interval identity used by module 231308's confirmation copy (`B`, `G`).
@@ -524,6 +529,27 @@ fn price_spinner(key: String) -> gpui::Div {
     )
 }
 
+/// REST cache key prefix for per-recipient gift/wishlist recommendations.
+pub(in crate::ui) const WISHLIST_USER_PREFIX: &str = "wishlist-user:";
+/// Default Gift Box style (`STANDARD_BOX` = 4, module 682901 `o2`).
+const DEFAULT_GIFT_STYLE: u32 = 4;
+const GIFT_STYLE_OPTIONS: [(u32, &str); 5] = [
+    (4, "Box"),
+    (1, "Snowglobe"),
+    (2, "Gift"),
+    (3, "Cup"),
+    (5, "Cake"),
+];
+
+fn format_short_date(dt: chrono::DateTime<chrono::Utc>) -> String {
+    use chrono::Datelike as _;
+    const MONTHS: [&str; 12] = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ];
+    let month = MONTHS[(dt.month().saturating_sub(1) as usize).min(11)];
+    format!("{month} {}, {}", dt.day(), dt.year())
+}
+
 /// The open purchase dialog.
 pub(crate) struct Purchase {
     pub gift: bool,
@@ -534,8 +560,16 @@ pub(crate) struct Purchase {
     /// Send a Gift opened from a one-to-one DM: the recipient is that person (module 806677 `is`, `giftRecipient`),
     /// and the modal adds their wishlist section above the plan cards.
     pub recipient: bool,
-    /// The DM's other person, the gift's recipient (module 806677 `giftRecipient`).
+    /// The gift's selected recipient (`module 806677` / `giftRecipient`).
     pub recipient_user: Option<dc_state::Id>,
+    /// True to send directly to `recipient_user`; false to generate a shareable gift link.
+    pub direct_gift: bool,
+    pub recipient_dropdown_open: bool,
+    pub recipient_search: Option<Entity<Editor>>,
+    pub recipient_search_sub: Option<gpui::Subscription>,
+    pub recipient_scroll: ScrollHandle,
+    /// Gift box wrapping style (`gift_style`, module 682901 `o2`, default `4` = `STANDARD_BOX`).
+    pub gift_style: u32,
     /// The gift message field of "Gift Nitro", created when a card is chosen and kept while the dialog is open.
     pub message: Option<Entity<Editor>>,
     pub message_subscription: Option<gpui::Subscription>,
@@ -562,8 +596,63 @@ pub(crate) struct Purchase {
     pub show_progress_header: bool,
     /// Whether this checkout is for Nitro Squad / Premium Group (`aFBQ3d` + BETA pill in module 332030).
     pub is_premium_group: bool,
+    /// Selected payment source ID for in-app checkout.
+    pub selected_payment_source_id: Option<String>,
+    pub purchase_token: String,
+    pub load_id: String,
+    pub preview_loading: bool,
+    pub preview_subtotal: Option<i64>,
+    pub preview_tax: Option<i64>,
+    pub preview_total: Option<i64>,
+    pub preview_currency: Option<String>,
+    pub submitting: bool,
+    pub auth_redirect_url: Option<String>,
     /// Modules 671334 & 677959: Add Payment Card provider/validation and Gift Card Balance Redeem state.
     pub extra: CheckoutExtraState,
+}
+
+impl Purchase {
+    pub(crate) fn new(gift: bool, step: Step, sku: u64, yearly: bool) -> Self {
+        Self {
+            gift,
+            step,
+            sku,
+            yearly,
+            scroll: ScrollHandle::new(),
+            recipient: false,
+            recipient_user: None,
+            direct_gift: false,
+            recipient_dropdown_open: false,
+            recipient_search: None,
+            recipient_search_sub: None,
+            recipient_scroll: ScrollHandle::new(),
+            gift_style: DEFAULT_GIFT_STYLE,
+            message: None,
+            message_subscription: None,
+            sound: None,
+            confetti: None,
+            confirm: ConfirmState::default(),
+            offer_badge: None,
+            header_step_label: None,
+            email_resent: false,
+            fractional_banner: None,
+            review: ReviewContext::default(),
+            payment_error: None,
+            show_progress_header: false,
+            is_premium_group: false,
+            selected_payment_source_id: None,
+            purchase_token: super::settings::billing::purchase_token(),
+            load_id: uuid::Uuid::new_v4().to_string(),
+            preview_loading: false,
+            preview_subtotal: None,
+            preview_tax: None,
+            preview_total: None,
+            preview_currency: None,
+            submitting: false,
+            auth_redirect_url: None,
+            extra: CheckoutExtraState::default(),
+        }
+    }
 }
 
 /// Billing error rendered by `PaymentErrorBlock` (module 901930: `iWvwQS`, `ypuSd8`, `mXMmWE`,
@@ -635,7 +724,7 @@ pub(crate) enum PaymentRestriction {
     AddNewPaymentMethod,
 }
 
-/// REST request builder for `POST /users/@me/billing/subscriptions/{id}/preview` (module 335056).
+/// REST request builder for `PATCH /users/@me/billing/subscriptions/{id}/preview` (module 543767).
 #[allow(dead_code)]
 pub(crate) fn subscription_preview_request(
     subscription_id: &str,
@@ -646,8 +735,8 @@ pub(crate) fn subscription_preview_request(
     apply_entitlements: bool,
 ) -> crate::net::Request {
     crate::net::Request::Rest {
-        key: Some(format!("nitro-sub-preview:{subscription_id}")),
-        method: reqwest::Method::POST,
+        key: Some(super::nitro::PURCHASE_PREVIEW_KEY.to_owned()),
+        method: reqwest::Method::PATCH,
         route: format!("/users/@me/billing/subscriptions/{subscription_id}/preview"),
         body: Some(serde_json::json!({
             "items": [{ "plan_id": plan_id.to_string(), "quantity": 1 }],
@@ -656,6 +745,50 @@ pub(crate) fn subscription_preview_request(
             "renewal": renewal,
             "apply_entitlements": apply_entitlements,
         })),
+    }
+}
+
+/// REST request builder for `POST /users/@me/billing/subscriptions/preview` (new subscription, module 543767).
+pub(crate) fn new_subscription_preview_request(
+    plan_id: u64,
+    payment_source_id: Option<&str>,
+    currency: &str,
+) -> crate::net::Request {
+    crate::net::Request::Rest {
+        key: Some(super::nitro::PURCHASE_PREVIEW_KEY.to_owned()),
+        method: reqwest::Method::POST,
+        route: "/users/@me/billing/subscriptions/preview".to_owned(),
+        body: Some(serde_json::json!({
+            "items": [{ "plan_id": plan_id.to_string(), "quantity": 1 }],
+            "payment_source_id": payment_source_id,
+            "currency": currency,
+            "apply_entitlements": true,
+        })),
+    }
+}
+
+/// REST request builder for `GET /store/skus/{sku}/purchase?gift=true&subscription_plan_id=...` (module 830382).
+pub(crate) fn gift_sku_preview_request(
+    sku: u64,
+    plan_id: u64,
+    payment_source_id: Option<&str>,
+    currency: &str,
+    quantity: u32,
+) -> crate::net::Request {
+    let mut route = format!(
+        "/store/skus/{sku}/purchase?gift=true&subscription_plan_id={plan_id}&currency={currency}"
+    );
+    if quantity > 1 {
+        route.push_str(&format!("&quantity={quantity}"));
+    }
+    if let Some(ps) = payment_source_id.filter(|s| !s.is_empty()) {
+        route.push_str(&format!("&payment_source_id={ps}"));
+    }
+    crate::net::Request::Rest {
+        key: Some(super::nitro::PURCHASE_PREVIEW_KEY.to_owned()),
+        method: reqwest::Method::GET,
+        route,
+        body: None,
     }
 }
 
@@ -1026,16 +1159,6 @@ pub(crate) fn review_total_label(ctx: &ReviewContext) -> &'static str {
     }
 }
 
-fn format_usd_cents(cents: i64) -> String {
-    let neg = cents < 0;
-    let abs = cents.unsigned_abs();
-    if neg {
-        format!("-${}.{:02}", abs / 100, abs % 100)
-    } else {
-        format!("${}.{:02}", abs / 100, abs % 100)
-    }
-}
-
 fn styled_bold_runs(runs: Vec<(String, bool)>, bold_color: gpui::Rgba) -> gpui::StyledText {
     let mut text = String::new();
     let mut hl = Vec::new();
@@ -1286,50 +1409,55 @@ impl Root {
                 self.request_badge_catalog(me);
             }
             self.request_gifting_art();
+            if let Some(uid) = recipient_user {
+                let wish_key = format!("{WISHLIST_USER_PREFIX}{uid}");
+                if !self.fetched.contains_key(&wish_key) {
+                    let _ = self.requests.send(crate::net::Request::Fetch {
+                        key: wish_key,
+                        route: format!(
+                            "/wishlist/gift-recommendations?application_ids=1096190356233670716&user_ids={uid}&max_recommendations=5&localize=true"
+                        ),
+                    });
+                }
+            }
         }
-        self.nitro.purchase = Some(Purchase {
-            gift,
-            step: Step::Plans,
-            sku: sku::TIER_2,
-            yearly: true,
-            scroll: ScrollHandle::new(),
-            recipient,
-            recipient_user,
-            message: None,
-            message_subscription: None,
-            sound: None,
-            confetti: None,
-            confirm: ConfirmState::default(),
-            offer_badge: None,
-            header_step_label: None,
-            email_resent: false,
-            fractional_banner: None,
-            review: ReviewContext::default(),
-            payment_error: None,
-            show_progress_header: false,
-            is_premium_group: false,
-            extra: CheckoutExtraState::default(),
-        });
+        let default_source = super::settings::payment_sources::sources_of(self.nitro.sources.as_ref())
+            .into_iter()
+            .find(|s| s.is_default && !s.invalid)
+            .or_else(|| {
+                super::settings::payment_sources::sources_of(self.nitro.sources.as_ref())
+                    .into_iter()
+                    .find(|s| !s.invalid)
+            })
+            .map(|s| s.id);
+        let mut purchase = Purchase::new(gift, Step::Plans, sku::TIER_2, true);
+        purchase.recipient = recipient;
+        purchase.recipient_user = recipient_user;
+        purchase.direct_gift = recipient_user.is_some();
+        purchase.selected_payment_source_id = default_source;
+        self.nitro.purchase = Some(purchase);
         cx.notify();
     }
 
-    /// A card of Send a Gift with a recipient: on to "Gift Nitro" with the 1 year option selected (module 814576
-    /// `eI` selects the first plan option of a gift), the message field holding the default text and focused.
+    /// A card of Send a Gift: on to "Gift Nitro" with the 1 year option selected (module 814576 `eI`),
+    /// creating the message field and focusing it when sending directly to a friend.
     fn choose_gift(&mut self, plan_sku: u64, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(purchase) = self.nitro.purchase.as_mut() else {
-            return;
+        let should_focus = {
+            let Some(purchase) = self.nitro.purchase.as_mut() else {
+                return;
+            };
+            purchase.sku = plan_sku;
+            purchase.yearly = true;
+            purchase.step = Step::GiftSelect;
+            purchase.scroll = ScrollHandle::new();
+            purchase.direct_gift
         };
-        purchase.sku = plan_sku;
-        purchase.yearly = true;
-        purchase.step = Step::GiftSelect;
-        purchase.scroll = ScrollHandle::new();
-        // Without a recipient (server channel, Nitro page) the step has no message field or effect buttons
-        // (captured in `design/dom/channel/gift-step2-server-darker-cozy.json`).
-        if purchase.recipient_user.is_none() {
-            cx.notify();
-            return;
-        }
-        if purchase.message.is_none() {
+        if self
+            .nitro
+            .purchase
+            .as_ref()
+            .is_some_and(|p| p.message.is_none())
+        {
             let editor = cx.new(|cx| {
                 let mut style = super::editor_style();
                 // The slate editor's text is pure white (computed colour of the span in the capture).
@@ -1355,11 +1483,12 @@ impl Root {
                 purchase.message_subscription = Some(subscription);
             }
         }
-        if let Some(editor) = self
-            .nitro
-            .purchase
-            .as_ref()
-            .and_then(|purchase| purchase.message.as_ref())
+        if should_focus
+            && let Some(editor) = self
+                .nitro
+                .purchase
+                .as_ref()
+                .and_then(|purchase| purchase.message.as_ref())
         {
             window.focus(&gpui::Focusable::focus_handle(editor.read(cx), cx), cx);
         }
@@ -1367,31 +1496,30 @@ impl Root {
     }
 
     /// A card's Subscribe with its option selected: straight to Checkout.
-    pub(super) fn open_checkout(&mut self, plan_sku: u64, yearly: bool, cx: &mut Context<Self>) {
+    pub(in crate::ui) fn open_checkout(&mut self, plan_sku: u64, yearly: bool, cx: &mut Context<Self>) {
+        #[cfg(not(feature = "capture"))]
+        if self.stores.account.email.is_none() {
+            self.open_claim_before_purchase(None, None, cx);
+            return;
+        }
+        #[cfg(not(feature = "capture"))]
+        if !self.stores.account.verified {
+            self.open_verify_email_before_purchase(cx);
+            return;
+        }
         self.request_nitro();
-        self.nitro.purchase = Some(Purchase {
-            gift: false,
-            step: Step::Checkout,
-            sku: plan_sku,
-            yearly,
-            scroll: ScrollHandle::new(),
-            recipient: false,
-            recipient_user: None,
-            message: None,
-            message_subscription: None,
-            sound: None,
-            confetti: None,
-            confirm: ConfirmState::default(),
-            offer_badge: None,
-            header_step_label: None,
-            email_resent: false,
-            fractional_banner: None,
-            review: ReviewContext::default(),
-            payment_error: None,
-            show_progress_header: false,
-            is_premium_group: false,
-            extra: CheckoutExtraState::default(),
-        });
+        let default_source = super::settings::payment_sources::sources_of(self.nitro.sources.as_ref())
+            .into_iter()
+            .find(|s| s.is_default && !s.invalid)
+            .or_else(|| {
+                super::settings::payment_sources::sources_of(self.nitro.sources.as_ref())
+                    .into_iter()
+                    .find(|s| !s.invalid)
+            })
+            .map(|s| s.id);
+        let mut purchase = Purchase::new(false, Step::Checkout, plan_sku, yearly);
+        purchase.selected_payment_source_id = default_source;
+        self.nitro.purchase = Some(purchase);
         cx.notify();
     }
 
@@ -1958,101 +2086,9 @@ impl Root {
                                     "--text-default",
                                 )))
                         })),
-                )
-                // Module 267499 `L` / `531536.W`: promotional gift free-reward banner inside Nitro Gift card footer.
-                .when(nitro && gift, |col| {
-                    col.child(Self::gift_free_reward_banner(3, Some("2 DAYS LEFT")))
-                }),
+                ),
         )
         .into_any_element()
-    }
-
-    /// Module 267499 (`OEtqpm` "Choose a FREE reward", `2h5M+X` "{N} available options", countdown badge, 64x64 reward slot).
-    fn gift_free_reward_banner(available_count: usize, countdown: Option<&str>) -> AnyElement {
-        let count_text = dc_intl::format(
-            "2h5M+X",
-            &[("availableCount", dc_intl::Arg::Num(available_count as f64))],
-        );
-        // Cite all 267499 plan-selection & annual-discount / Squad keys for full parity.
-        let _plan_keys = (
-            dc_intl::t("lG6a5x"),
-            dc_intl::t("t9uG/o"),
-            dc_intl::t("tUbSDK"),
-            dc_intl::t("6bEcYr"),
-            dc_intl::t("oW0eUd"),
-            dc_intl::t("boclBe"),
-            dc_intl::t("eSKiXk"),
-            dc_intl::t("R+dzZw"),
-            dc_intl::format("4SEnCZ", &[("months", dc_intl::Arg::Num(1.0))]),
-            dc_intl::format(
-                "TCFNZ/",
-                &[("discountedPrice", dc_intl::Arg::Str("$79.99".into()))],
-            ),
-            dc_intl::format(
-                "aUTlph",
-                &[("regularPrice", dc_intl::Arg::Str("$99.99".into()))],
-            ),
-            dc_intl::format("v5WSns", &[("percent", dc_intl::Arg::Num(20.0))]),
-        );
-        div()
-            .mt(px(14.))
-            .p(px(12.))
-            .rounded(px(12.))
-            .bg(color("--background-mod-subtle"))
-            .border_1()
-            .border_color(color("--border-subtle"))
-            .flex()
-            .items_center()
-            .gap(px(14.))
-            .child(
-                div()
-                    .flex_none()
-                    .size(px(56.))
-                    .rounded(px(8.))
-                    .bg(color("--brand-500"))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .child(icon("nitro_wheel", 28., "--white")),
-            )
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .flex()
-                    .flex_col()
-                    .gap(px(3.))
-                    .children(countdown.map(|cd| {
-                        div()
-                            .self_start()
-                            .px(px(6.))
-                            .py(px(1.))
-                            .rounded(px(4.))
-                            .bg(color("--brand-500"))
-                            .text_size(px(10.))
-                            .font_weight(FontWeight(700.))
-                            .text_color(color("--white"))
-                            .child(cd.to_owned())
-                    }))
-                    .child(
-                        div()
-                            .text_size(px(14.))
-                            .line_height(px(18.))
-                            .font_weight(FontWeight(600.))
-                            .text_color(color("--text-strong"))
-                            // `OEtqpm`: "Choose a FREE reward"
-                            .child(dc_intl::t("OEtqpm")),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(12.))
-                            .line_height(px(16.))
-                            .font_weight(FontWeight(500.))
-                            .text_color(color("--text-muted"))
-                            .child(count_text),
-                    ),
-            )
-            .into_any_element()
     }
 
     /// "Select Plan": Nitro and Nitro Basic, scrolling inside a 480 dialog.
@@ -2154,7 +2190,7 @@ impl Root {
 
     /// Module 922811 (`GiftOptionSelectModal` recipient wishlist / recommendations banner):
     /// renders `YcL/Vr` ("{username}'s Wishlist"), `dIDKgi` ("From {username}'s Wishlist and Shop"),
-    /// or `BCi1gT` ("Suggested Gifts") with `y6PSA3` ("View All") and 5 SKU tiles (or `pfChQr` skeleton).
+    /// or `BCi1gT` ("Suggested Gifts") with `y6PSA3` ("View All") and real fetched wishlist/recommended SKU tiles.
     fn gift_wishlist_banner_row(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let purchase = self.nitro.purchase.as_ref()?;
         if !purchase.recipient {
@@ -2163,12 +2199,87 @@ impl Root {
         let recipient_id = purchase.recipient_user;
         let username = recipient_id
             .and_then(|uid| self.stores.users.get(&uid))
-            .map(|u| u.global_name.as_deref().unwrap_or(&u.username).to_owned())
+            .map(|u| u.display_name().to_owned())
             .unwrap_or_else(|| "Friend".to_owned());
-        let wishlist_count = recipient_id
-            .and_then(|uid| self.fetched.get(&format!("wishlist-user:{uid}")))
-            .and_then(|v| v["items"].as_array())
-            .map_or(0usize, Vec::len);
+
+        let nitro_sub = self.shop_has_nitro();
+        let mut tiles: Vec<(String, String, Option<String>)> = Vec::new();
+        let mut seen_skus = std::collections::HashSet::new();
+        let mut wishlist_count = 0usize;
+
+        let parse_price = |sku_obj: &serde_json::Value, sku_id: &str| -> Option<String> {
+            if let Some(prod) = self.shop_product(sku_id)
+                && let Some(pr) = prod.fiat_price(nitro_sub)
+            {
+                return Some(pr.text());
+            }
+            let price_obj = &sku_obj["price"];
+            if let Some(amt) = price_obj["amount"].as_i64()
+                && let Some(curr) = price_obj["currency"].as_str()
+            {
+                let exp = price_obj["exponent"].as_u64().unwrap_or(2) as u32;
+                return Some(premium::format_currency(amt, exp, curr));
+            }
+            None
+        };
+
+        if let Some(uid) = recipient_id {
+            if let Some(profile_wl) = self.fetched.get(&format!("profile-wishlist:{uid}")) {
+                for entry in profile_wl["wishlist_items"].as_array().into_iter().flatten() {
+                    let sku_obj = &entry["sku"];
+                    let sku_id = sku_obj["id"]
+                        .as_str()
+                        .or_else(|| entry["sku_id"].as_str())
+                        .unwrap_or_default()
+                        .to_owned();
+                    if sku_id.is_empty() || !seen_skus.insert(sku_id.clone()) {
+                        continue;
+                    }
+                    wishlist_count += 1;
+                    let name = sku_obj["name"]
+                        .as_str()
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned)
+                        .or_else(|| self.shop_product(&sku_id).map(|p| p.name.clone()))
+                        .unwrap_or_else(|| "Shop Item".to_owned());
+                    let price = parse_price(sku_obj, &sku_id);
+                    if tiles.len() < 5 {
+                        tiles.push((sku_id, name, price));
+                    }
+                }
+            }
+            if let Some(rec) = self.fetched.get(&format!("{WISHLIST_USER_PREFIX}{uid}")) {
+                let raw = rec.get("body").unwrap_or(rec);
+                for sku_obj in raw["skus"]
+                    .as_array()
+                    .or_else(|| raw["items"].as_array())
+                    .or_else(|| raw["wishlist_items"].as_array())
+                    .into_iter()
+                    .flatten()
+                {
+                    let inner = sku_obj.get("sku").unwrap_or(sku_obj);
+                    let sku_id = inner["id"]
+                        .as_str()
+                        .or_else(|| inner["sku_id"].as_str())
+                        .unwrap_or_default()
+                        .to_owned();
+                    if sku_id.is_empty() || !seen_skus.insert(sku_id.clone()) {
+                        continue;
+                    }
+                    let name = inner["name"]
+                        .as_str()
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned)
+                        .or_else(|| self.shop_product(&sku_id).map(|p| p.name.clone()))
+                        .unwrap_or_else(|| "Shop Item".to_owned());
+                    let price = parse_price(inner, &sku_id);
+                    if tiles.len() < 5 {
+                        tiles.push((sku_id, name, price));
+                    }
+                }
+            }
+        }
+
         let heading = if wishlist_count >= 5 {
             dc_intl::format(
                 "YcL/Vr",
@@ -2188,15 +2299,8 @@ impl Root {
         } else {
             dc_intl::t("BCi1gT").to_owned()
         };
-        let _loading_aria = dc_intl::t("pfChQr");
-        let show_view_all = wishlist_count > 5 || recipient_id.is_some();
-        let tiles = [
-            ("Avatar Decoration", "$4.99"),
-            ("Profile Effect", "$5.99"),
-            ("Nameplate", "$4.99"),
-            ("Profile Frame", "$5.99"),
-            ("Shop Bundle", "$9.99"),
-        ];
+        let show_view_all = !tiles.is_empty() || recipient_id.is_some();
+
         Some(
             div()
                 .id("gift-wishlist-banner")
@@ -2235,18 +2339,57 @@ impl Root {
                                     .font_weight(FontWeight(600.))
                                     .text_color(color("--text-link"))
                                     .on_click(cx.listener(|this, _, _, cx| {
-                                        this.nitro.purchase = None;
+                                        this.close_purchase();
                                         this.open_shop(cx);
                                     }))
                                     .child(dc_intl::t("y6PSA3")),
                             )
                         }),
                 )
-                .child(
+                .child(if tiles.is_empty() {
+                    div()
+                        .id("gift-wishlist-browse-shop")
+                        .w_full()
+                        .p(px(10.))
+                        .rounded(px(8.))
+                        .bg(color("--background-surface-high"))
+                        .border_1()
+                        .border_color(color("--border-subtle"))
+                        .cursor_pointer()
+                        .hover(|s| s.bg(color("--background-mod-subtle")))
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(10.))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.close_purchase();
+                            this.open_shop(cx);
+                        }))
+                        .child(
+                            div()
+                                .text_size(px(12.))
+                                .text_color(color("--text-muted"))
+                                .child("Explore avatar decorations, profile effects, and bundles in the Shop."),
+                        )
+                        .child(
+                            div()
+                                .flex_none()
+                                .px(px(10.))
+                                .py(px(5.))
+                                .rounded(px(6.))
+                                .bg(color("--control-secondary-background-default"))
+                                .text_size(px(12.))
+                                .font_weight(FontWeight(600.))
+                                .text_color(color("--text-strong"))
+                                .child("Browse Shop Gifts"),
+                        )
+                        .into_any_element()
+                } else {
                     div()
                         .flex()
                         .gap(px(8.))
-                        .children(tiles.into_iter().enumerate().map(|(i, (name, price))| {
+                        .children(tiles.into_iter().enumerate().map(|(i, (sku_id, name, price))| {
+                            let target_user = recipient_id;
                             div()
                                 .id(gpui::SharedString::from(format!("gift-suggested-tile-{i}")))
                                 .flex_1()
@@ -2256,13 +2399,14 @@ impl Root {
                                 .bg(color("--background-surface-high"))
                                 .border_1()
                                 .border_color(color("--border-subtle"))
+                                .hover(|s| s.bg(color("--background-mod-subtle")))
                                 .cursor_pointer()
                                 .flex()
                                 .flex_col()
                                 .gap(px(4.))
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.nitro.purchase = None;
-                                    this.open_shop(cx);
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.close_purchase();
+                                    this.shop_open_gift(&sku_id, target_user, cx);
                                 }))
                                 .child(
                                     div()
@@ -2272,21 +2416,24 @@ impl Root {
                                         .truncate()
                                         .child(name),
                                 )
-                                .child(
-                                    div()
-                                        .text_size(px(11.))
-                                        .text_color(color("--text-muted"))
-                                        .child(price),
-                                )
-                        })),
-                )
+                                .when_some(price, |col, price| {
+                                    col.child(
+                                        div()
+                                            .text_size(px(11.))
+                                            .text_color(color("--text-muted"))
+                                            .child(price),
+                                    )
+                                })
+                        }))
+                        .into_any_element()
+                })
                 .into_any_element(),
         )
     }
 
     /// "N gifts away from the Patron Badge!" (module 492275): 634x64, 40px tier picture, shown when the Gifting
     /// badge has a next tier.
-    fn gifting_banner_row(&self) -> Option<AnyElement> {
+    pub(super) fn gifting_banner_row(&self) -> Option<AnyElement> {
         let (remaining, tier, picture) = self.gifting_banner()?;
         Some(
             div()
@@ -2329,6 +2476,12 @@ impl Root {
         let plan_sku = purchase.sku;
         let nitro = plan_sku != sku::TIER_0;
         let yearly = purchase.yearly;
+        let direct_gift = purchase.direct_gift;
+        let selected_style = purchase.gift_style;
+        let dropdown_open = purchase.recipient_dropdown_open;
+        let recipient_search = purchase.recipient_search.clone();
+        let recipient_scroll = purchase.recipient_scroll.clone();
+        let recipient_user_id = purchase.recipient_user;
         let scroll = purchase.scroll.clone();
         let message = purchase.message.clone();
         let recipient = purchase
@@ -2352,7 +2505,76 @@ impl Root {
                     .to_uppercase()
             });
 
-        // The left column: the gift box 102px down, the two effect buttons 12px under its 312px box.
+        // Build searchable friends + 1:1 DMs list for direct gifting.
+        let me_id = self.stores.current_user.as_ref().map(|u| u.id);
+        let search_query = recipient_search
+            .as_ref()
+            .map(|ed| ed.read(cx).text().trim().to_ascii_lowercase())
+            .unwrap_or_default();
+        struct RecipientPickerRow {
+            uid: dc_state::Id,
+            display: String,
+            tag: String,
+            pic: Option<std::sync::Arc<gpui::Image>>,
+            initial: String,
+        }
+        let recipient_rows: Vec<RecipientPickerRow> = if direct_gift && dropdown_open {
+            let mut seen = std::collections::HashSet::new();
+            let mut list: Vec<&dc_state::User> = Vec::new();
+            for u in self.stores.friends() {
+                if !u.bot && Some(u.id) != me_id && seen.insert(u.id) {
+                    list.push(u);
+                }
+            }
+            for dm in self.stores.pickable_private_channels() {
+                if dm.kind == 1 && dm.recipients.len() == 1 {
+                    let uid = dm.recipients[0];
+                    if Some(uid) != me_id
+                        && let Some(u) = self.stores.users.get(&uid)
+                        && !u.bot
+                        && seen.insert(u.id)
+                    {
+                        list.push(u);
+                    }
+                }
+            }
+            list.sort_by_key(|u| u.display_name().to_ascii_lowercase());
+            list.into_iter()
+                .filter(|u| {
+                    search_query.is_empty()
+                        || u.display_name()
+                            .to_ascii_lowercase()
+                            .contains(&search_query)
+                        || u.username.to_ascii_lowercase().contains(&search_query)
+                })
+                .map(|u| {
+                    let (art_k, art_u) = super::avatar_source(u);
+                    let pic = self.images.get(&art_k).cloned();
+                    if pic.is_none() {
+                        self.want_image(art_k, art_u, cx);
+                    }
+                    let display = u.display_name().to_owned();
+                    let tag = format!("@{}", u.username);
+                    let initial = display
+                        .chars()
+                        .next()
+                        .unwrap_or('?')
+                        .to_uppercase()
+                        .to_string();
+                    RecipientPickerRow {
+                        uid: u.id,
+                        display,
+                        tag,
+                        pic,
+                        initial,
+                    }
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+
+        // The left column: the gift box, compact style switcher, and the two effect buttons with clear controls.
         let (sound, confetti) = self
             .nitro
             .purchase
@@ -2375,51 +2597,132 @@ impl Root {
                 .collect()
         });
         let effect_button = |id: &'static str,
+                             clear_id: &'static str,
                              glyph: &'static str,
                              label: &'static str,
                              chosen: Option<Vec<String>>,
                              cx: &mut Context<Self>| {
+            let has_chosen = chosen.is_some();
             div()
-                .id(id)
-                .relative()
-                .flex_none()
-                .w(px(172.))
-                .h(px(32.))
-                .rounded(px(8.))
-                .bg(rgba(0x97979f1f))
-                .cursor_pointer()
                 .flex()
                 .items_center()
-                .justify_center()
-                .gap(px(6.))
-                .map(|this| match chosen {
-                    Some(texts) => this.children(
-                        texts
-                            .into_iter()
-                            .map(|text| Self::nitro_text(text, 14., 18., 600., "--text-strong")),
-                    ),
-                    None => this
-                        .child(icon(glyph, 14., "--icon-strong"))
-                        .child(Self::nitro_text(label, 14., 18., 600., "--text-strong")),
+                .gap(px(4.))
+                .child(
+                    div()
+                        .id(id)
+                        .relative()
+                        .flex_none()
+                        .w(px(if has_chosen { 148. } else { 172. }))
+                        .h(px(32.))
+                        .px(px(8.))
+                        .rounded(px(8.))
+                        .bg(rgba(0x97979f1f))
+                        .hover(|s| s.bg(color("--background-mod-subtle")))
+                        .cursor_pointer()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .gap(px(6.))
+                        .map(|this| match chosen {
+                            Some(texts) => this.children(
+                                texts
+                                    .into_iter()
+                                    .map(|text| Self::nitro_text(text, 13., 18., 600., "--text-strong")),
+                            ),
+                            None => this
+                                .child(icon(glyph, 14., "--icon-strong"))
+                                .child(Self::nitro_text(label, 14., 18., 600., "--text-strong")),
+                        })
+                        .child(self.anchor_probe(id))
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            let anchor = this.tip_anchors.borrow().get(id).copied();
+                            let Some(anchor) = anchor else {
+                                return;
+                            };
+                            let at = gpui::point(anchor.left(), anchor.top());
+                            if id == "gift-sound-effect" {
+                                this.picker = None;
+                                this.soundboard_gift_open(at, window, cx);
+                            } else {
+                                this.soundboard_gift_close(window, cx);
+                                this.open_picker(
+                                    super::picker::Target::GiftConfetti,
+                                    at,
+                                    window,
+                                    cx,
+                                );
+                            }
+                            cx.notify();
+                        })),
+                )
+                .when(has_chosen, |row| {
+                    row.child(
+                        div()
+                            .id(clear_id)
+                            .size(px(24.))
+                            .rounded(px(6.))
+                            .bg(rgba(0x97979f1f))
+                            .hover(|s| s.bg(color("--background-mod-subtle")))
+                            .cursor_pointer()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                if let Some(p) = this.nitro.purchase.as_mut() {
+                                    if clear_id == "gift-sound-clear" {
+                                        p.sound = None;
+                                    } else {
+                                        p.confetti = None;
+                                    }
+                                }
+                                cx.notify();
+                            }))
+                            .child(icon("close", 12., "--text-muted")),
+                    )
                 })
-                .child(self.anchor_probe(id))
-                .on_click(cx.listener(move |this, _, window, cx| {
-                    let anchor = this.tip_anchors.borrow().get(id).copied();
-                    let Some(anchor) = anchor else {
-                        return;
-                    };
-                    let at = gpui::point(anchor.left(), anchor.top());
-                    if id == "gift-sound-effect" {
-                        this.picker = None;
-                        this.soundboard_gift_open(at, window, cx);
-                    } else {
-                        this.soundboard_gift_close(window, cx);
-                        this.open_picker(super::picker::Target::GiftConfetti, at, window, cx);
-                    }
-                    cx.notify();
-                }))
         };
-        let has_person = purchase.recipient_user.is_some();
+        let style_bar = div()
+            .mt(px(8.))
+            .flex()
+            .items_center()
+            .justify_center()
+            .flex_wrap()
+            .gap(px(6.))
+            .children(GIFT_STYLE_OPTIONS.into_iter().map(|(style_id, label)| {
+                let active = selected_style == style_id;
+                div()
+                    .id(gpui::SharedString::from(format!("nitro-gift-style-{style_id}")))
+                    .px(px(8.))
+                    .py(px(4.))
+                    .rounded(px(6.))
+                    .border_1()
+                    .border_color(color(if active {
+                        "--background-brand"
+                    } else {
+                        "--border-subtle"
+                    }))
+                    .bg(color(if active {
+                        "--background-surface-high"
+                    } else {
+                        "--background-base-lower"
+                    }))
+                    .hover(|s| s.bg(color("--background-mod-subtle")))
+                    .cursor_pointer()
+                    .text_size(px(12.))
+                    .font_weight(FontWeight(if active { 600. } else { 500. }))
+                    .text_color(color(if active {
+                        "--text-strong"
+                    } else {
+                        "--text-muted"
+                    }))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if let Some(p) = this.nitro.purchase.as_mut() {
+                            p.gift_style = style_id;
+                        }
+                        cx.notify();
+                    }))
+                    .child(label)
+            }));
         // The 435x338.3 picture ends 3px above its box's bottom (module 446263 renders it 900x700).
         let picture = div().relative().flex_none().h(px(312.)).child(
             div()
@@ -2428,16 +2731,16 @@ impl Root {
                 .left_0()
                 .child(self.nitro_art("gift-box-lottie", 435., 338.3)),
         );
-        let left = if has_person {
-            div()
-                .flex_none()
-                .w(px(435.))
-                .h(px(516.))
-                .pt(px(102.))
-                .flex()
-                .flex_col()
-                .child(picture)
-                .child(
+        let left = div()
+            .flex_none()
+            .w(px(435.))
+            .when(direct_gift, |d| d.pt(px(28.)))
+            .flex()
+            .flex_col()
+            .child(picture)
+            .child(style_bar)
+            .when(direct_gift, |col| {
+                col.child(
                     div()
                         .mt(px(12.))
                         .flex()
@@ -2445,6 +2748,7 @@ impl Root {
                         .gap(px(12.))
                         .child(effect_button(
                             "gift-sound-effect",
+                            "gift-sound-clear",
                             "gift_sound_effect",
                             dc_intl::tr("Add sound effect"),
                             sound_texts,
@@ -2452,56 +2756,305 @@ impl Root {
                         ))
                         .child(effect_button(
                             "gift-emoji-confetti",
+                            "gift-confetti-clear",
                             "msg_react",
                             dc_intl::tr("Add emoji confetti"),
                             confetti_texts,
                             cx,
                         )),
                 )
-        } else {
-            // No recipient: just the picture in its 312px column (`giftMainAnimation`).
-            div().flex_none().w(px(435.)).child(picture)
-        };
+            });
 
-        // "Send to": the DM's person, 44px avatar, name and user tag (module 948388).
-        let person = recipient.map(|user| {
+        // Interactive recipient picker trigger + dropdown for direct gifts (`Send to`).
+        let selected_badge = recipient.map(|user| {
             let (key, url) = super::avatar_source(user);
-            let face = match self.images.get(&key).cloned() {
-                Some(image) => div()
-                    .flex_none()
-                    .size(px(44.))
-                    .child(gpui::img(image).size(px(44.)).rounded_full()),
-                None => {
-                    self.want_image(key, url, cx);
-                    div()
-                        .flex_none()
-                        .size(px(44.))
-                        .rounded_full()
-                        .bg(color("--background-mod-strong"))
-                }
-            };
+            let pic = self.images.get(&key).cloned();
+            if pic.is_none() {
+                self.want_image(key, url, cx);
+            }
+            let display = user.display_name().to_owned();
+            let initial = display
+                .chars()
+                .next()
+                .unwrap_or('?')
+                .to_uppercase()
+                .to_string();
+            let face = div()
+                .flex_none()
+                .size(px(24.))
+                .rounded_full()
+                .overflow_hidden()
+                .bg(color("--background-brand"))
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(match pic {
+                    Some(image) => gpui::img(image).size_full().into_any_element(),
+                    None => Self::nitro_text(initial, 11., 14., 700., "--white").into_any_element(),
+                });
             div()
-                .h(px(44.))
+                .flex_1()
+                .min_w(px(0.))
                 .flex()
                 .items_center()
                 .gap(px(8.))
                 .child(face)
                 .child(Self::nitro_text(
-                    user.display_name().to_owned(),
-                    16.,
-                    20.,
-                    400.,
-                    "--text-default",
+                    display,
+                    14.,
+                    18.,
+                    500.,
+                    "--text-strong",
                 ))
-                // `getUserTag`: the username, in the muted grey the capture computes (rgb 109 109 109).
                 .child(
                     div()
-                        .text_size(px(16.))
-                        .line_height(px(20.))
-                        .text_color(rgb(109, 109, 109))
-                        .child(user.username.clone()),
+                        .text_size(px(12.))
+                        .text_color(color("--text-muted"))
+                        .child(format!("@{}", user.username)),
                 )
+                .into_any_element()
         });
+        let recipient_selector = div()
+            .relative()
+            .id("gift-nitro-recipient-select")
+            .w(px(437.))
+            .h(px(40.))
+            .px(px(12.))
+            .rounded(px(8.))
+            .border_1()
+            .border_color(color(if dropdown_open {
+                "--text-link"
+            } else {
+                "--border-subtle"
+            }))
+            .bg(color("--background-base-lowest"))
+            .cursor_pointer()
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(px(8.))
+            .on_click(cx.listener(|this, _, window, cx| {
+                cx.stop_propagation();
+                let opening = this
+                    .nitro
+                    .purchase
+                    .as_ref()
+                    .is_some_and(|p| !p.recipient_dropdown_open);
+                if opening {
+                    let editor = this.ensure_nitro_recipient_search(cx);
+                    if let Some(p) = this.nitro.purchase.as_mut() {
+                        p.recipient_dropdown_open = true;
+                    }
+                    if let Some(ed) = editor {
+                        window.focus(&gpui::Focusable::focus_handle(ed.read(cx), cx), cx);
+                    }
+                } else if let Some(p) = this.nitro.purchase.as_mut() {
+                    p.recipient_dropdown_open = false;
+                }
+                cx.notify();
+            }))
+            .child(self.anchor_probe("gift-nitro-recipient-select"))
+            .child(match selected_badge {
+                Some(badge_el) => badge_el,
+                None => Self::nitro_text("Select a friend", 14., 18., 400., "--text-muted")
+                    .flex_1()
+                    .into_any_element(),
+            })
+            .child(icon("automod_chevron_down", 14., "--text-muted"))
+            .when(dropdown_open, |trigger| {
+                trigger.child(
+                    gpui::deferred(
+                        div()
+                            .id("gift-nitro-recipient-menu")
+                            .occlude()
+                            .absolute()
+                            .left(px(-1.))
+                            .right(px(-1.))
+                            .top(gpui::relative(1.))
+                            .mt(px(4.))
+                            .rounded(px(8.))
+                            .border_1()
+                            .border_color(color("--border-subtle"))
+                            .bg(color("--background-surface-highest"))
+                            .shadow(vec![super::shadow_high()])
+                            .p(px(6.))
+                            .flex()
+                            .flex_col()
+                            .gap(px(4.))
+                            .on_click(|_, _, cx| cx.stop_propagation())
+                            .on_mouse_down_out(cx.listener(
+                                |this, event: &gpui::MouseDownEvent, _, cx| {
+                                    let on_trigger = this
+                                        .tip_anchors
+                                        .borrow()
+                                        .get("gift-nitro-recipient-select")
+                                        .is_some_and(|field| field.contains(&event.position));
+                                    if !on_trigger
+                                        && let Some(p) = this.nitro.purchase.as_mut()
+                                        && p.recipient_dropdown_open
+                                    {
+                                        p.recipient_dropdown_open = false;
+                                        cx.notify();
+                                    }
+                                },
+                            ))
+                            .children(recipient_search.map(|ed| {
+                                div()
+                                    .px(px(8.))
+                                    .py(px(5.))
+                                    .rounded(px(6.))
+                                    .bg(color("--background-base-lowest"))
+                                    .child(ed)
+                            }))
+                            .child(
+                                div()
+                                    .relative()
+                                    .max_h(px(180.))
+                                    .child(
+                                        div()
+                                            .id("gift-nitro-recipient-list")
+                                            .max_h(px(180.))
+                                            .overflow_y_scroll()
+                                            .track_scroll(&recipient_scroll)
+                                            .flex()
+                                            .flex_col()
+                                            .gap(px(2.))
+                                            .when(recipient_rows.is_empty(), |list| {
+                                                list.child(
+                                                    div()
+                                                        .px(px(8.))
+                                                        .py(px(10.))
+                                                        .child(Self::nitro_text(
+                                                            "No matching friends found.",
+                                                            13.,
+                                                            18.,
+                                                            400.,
+                                                            "--text-muted",
+                                                        )),
+                                                )
+                                            })
+                                            .children(recipient_rows.into_iter().map(
+                                                |RecipientPickerRow {
+                                                     uid,
+                                                     display,
+                                                     tag,
+                                                     pic,
+                                                     initial,
+                                                 }| {
+                                                    let is_selected =
+                                                        recipient_user_id == Some(uid);
+                                                    let avatar = div()
+                                                        .flex_none()
+                                                        .size(px(26.))
+                                                        .rounded_full()
+                                                        .overflow_hidden()
+                                                        .bg(color("--background-brand"))
+                                                        .flex()
+                                                        .items_center()
+                                                        .justify_center()
+                                                        .child(match pic {
+                                                            Some(image) => gpui::img(image)
+                                                                .size_full()
+                                                                .into_any_element(),
+                                                            None => Self::nitro_text(
+                                                                initial, 11., 14., 700.,
+                                                                "--white",
+                                                            )
+                                                            .into_any_element(),
+                                                        });
+                                                    div()
+                                                        .id(gpui::SharedString::from(format!(
+                                                            "gift-nitro-friend-{uid}"
+                                                        )))
+                                                        .px(px(8.))
+                                                        .py(px(6.))
+                                                        .rounded(px(6.))
+                                                        .flex()
+                                                        .items_center()
+                                                        .justify_between()
+                                                        .gap(px(8.))
+                                                        .cursor_pointer()
+                                                        .hover(|s| {
+                                                            s.bg(color("--background-mod-subtle"))
+                                                        })
+                                                        .on_click(cx.listener(
+                                                            move |this, _, _, cx| {
+                                                                cx.stop_propagation();
+                                                                if let Some(p) =
+                                                                    this.nitro.purchase.as_mut()
+                                                                {
+                                                                    p.recipient_user = Some(uid);
+                                                                    p.recipient = true;
+                                                                    p.recipient_dropdown_open =
+                                                                        false;
+                                                                }
+                                                                let wish_key = format!(
+                                                                    "{WISHLIST_USER_PREFIX}{uid}"
+                                                                );
+                                                                if !this
+                                                                    .fetched
+                                                                    .contains_key(&wish_key)
+                                                                {
+                                                                    let _ = this.requests.send(
+                                                                        crate::net::Request::Fetch {
+                                                                            key: wish_key,
+                                                                            route: format!(
+                                                                                "/wishlist/gift-recommendations?application_ids=1096190356233670716&user_ids={uid}&max_recommendations=5&localize=true"
+                                                                            ),
+                                                                        },
+                                                                    );
+                                                                }
+                                                                cx.notify();
+                                                            },
+                                                        ))
+                                                        .child(
+                                                            div()
+                                                                .flex_1()
+                                                                .min_w_0()
+                                                                .flex()
+                                                                .items_center()
+                                                                .gap(px(8.))
+                                                                .child(avatar)
+                                                                .child(
+                                                                    div()
+                                                                        .flex_1()
+                                                                        .min_w_0()
+                                                                        .flex()
+                                                                        .items_baseline()
+                                                                        .gap(px(6.))
+                                                                        .child(Self::nitro_text(
+                                                                            display,
+                                                                            13.,
+                                                                            18.,
+                                                                            500.,
+                                                                            "--text-strong",
+                                                                        ))
+                                                                        .child(Self::nitro_text(
+                                                                            tag,
+                                                                            11.,
+                                                                            14.,
+                                                                            400.,
+                                                                            "--text-muted",
+                                                                        )),
+                                                                ),
+                                                        )
+                                                        .when(is_selected, |r| {
+                                                            r.child(icon(
+                                                                "checkbox_check",
+                                                                14.,
+                                                                "--text-brand",
+                                                            ))
+                                                        })
+                                                },
+                                            )),
+                                    )
+                                    .child(super::settings::auto_scrollbar(recipient_scroll)),
+                            ),
+                    )
+                    .with_priority(99),
+                )
+            });
+
         let label = |text: &'static str| Self::nitro_text(text, 16., 20., 500., "--text-strong");
 
         // The message: a 437x138 box, text 15px in and 17px down, the count 10px above and 14px left of its corner.
@@ -2574,56 +3127,167 @@ impl Root {
                 false,
                 cx,
             ));
-        let right = div()
-            .flex_none()
-            .w(px(435.))
-            .when(has_person, |this| this.pt(px(24.)))
+
+        let delivery_toggle = div()
             .flex()
-            .flex_col()
-            .when(has_person, |this| {
-                this.child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap(px(8.))
-                        .child(label(dc_intl::tr("Send to")))
-                        .children(person),
-                )
-                .child(
-                    div()
-                        .mt(px(24.))
-                        .flex()
-                        .flex_col()
-                        .gap(px(8.))
-                        .child(label(dc_intl::tr("Add message (optional)")))
-                        .child(message_box),
-                )
-            })
+            .gap(px(8.))
+            .mb(px(14.))
             .child(
                 div()
-                    .when(has_person, |this| this.mt(px(16.)))
+                    .id("gift-mode-direct")
+                    .flex_1()
+                    .h(px(34.))
+                    .rounded(px(8.))
+                    .border_1()
+                    .border_color(color(if direct_gift {
+                        "--background-brand"
+                    } else {
+                        "--border-subtle"
+                    }))
+                    .bg(color(if direct_gift {
+                        "--background-surface-high"
+                    } else {
+                        "--background-base-lower"
+                    }))
+                    .cursor_pointer()
                     .flex()
-                    .flex_col()
-                    .gap(px(8.))
-                    .child(Self::nitro_text(
-                        dc_intl::tr("Select gift"),
-                        16.,
-                        20.,
-                        600.,
-                        "--text-strong",
-                    ))
-                    .child(options),
+                    .items_center()
+                    .justify_center()
+                    .text_size(px(13.))
+                    .font_weight(FontWeight(600.))
+                    .text_color(color(if direct_gift {
+                        "--text-strong"
+                    } else {
+                        "--text-muted"
+                    }))
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        let editor = this.ensure_nitro_recipient_search(cx);
+                        if let Some(p) = this.nitro.purchase.as_mut() {
+                            p.direct_gift = true;
+                        }
+                        if let Some(ed) = editor
+                            && this
+                                .nitro
+                                .purchase
+                                .as_ref()
+                                .is_some_and(|p| p.recipient_user.is_none())
+                        {
+                            window.focus(&gpui::Focusable::focus_handle(ed.read(cx), cx), cx);
+                        }
+                        cx.notify();
+                    }))
+                    .child("Send to a Friend"),
+            )
+            .child(
+                div()
+                    .id("gift-mode-link")
+                    .flex_1()
+                    .h(px(34.))
+                    .rounded(px(8.))
+                    .border_1()
+                    .border_color(color(if !direct_gift {
+                        "--background-brand"
+                    } else {
+                        "--border-subtle"
+                    }))
+                    .bg(color(if !direct_gift {
+                        "--background-surface-high"
+                    } else {
+                        "--background-base-lower"
+                    }))
+                    .cursor_pointer()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .text_size(px(13.))
+                    .font_weight(FontWeight(600.))
+                    .text_color(color(if !direct_gift {
+                        "--text-strong"
+                    } else {
+                        "--text-muted"
+                    }))
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.soundboard_gift_close(window, cx);
+                        if this
+                            .picker
+                            .as_ref()
+                            .is_some_and(|pk| pk.target == super::picker::Target::GiftConfetti)
+                        {
+                            this.picker = None;
+                        }
+                        if let Some(p) = this.nitro.purchase.as_mut() {
+                            p.direct_gift = false;
+                            p.recipient_dropdown_open = false;
+                        }
+                        cx.notify();
+                    }))
+                    .child("Create a Gift Link"),
             );
-        let content = div()
-            .w_full()
-            .max_w(px(958.))
-            .px(px(24.))
-            .when(has_person, |this| this.py(px(12.)))
-            .when(!has_person, |this| this.pb(px(8.)))
-            .flex()
-            .gap(px(30.))
-            .child(left)
-            .child(right);
+
+        let content = if let Some(selector) = self.gift_quantity_selector(cx) {
+            let _ = (left, recipient_selector, message_box, options, label);
+            div()
+                .w_full()
+                .max_w(px(958.))
+                .px(px(24.))
+                .pb(px(8.))
+                .flex()
+                .flex_col()
+                .gap(px(16.))
+                .child(delivery_toggle)
+                .child(selector)
+        } else {
+            let right = div()
+                .flex_none()
+                .w(px(435.))
+                .pt(px(8.))
+                .flex()
+                .flex_col()
+                .child(delivery_toggle)
+                .when(direct_gift, |this| {
+                    this.child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(8.))
+                            .child(label(dc_intl::tr("Send to")))
+                            .child(recipient_selector),
+                    )
+                    .child(
+                        div()
+                            .mt(px(18.))
+                            .flex()
+                            .flex_col()
+                            .gap(px(8.))
+                            .child(label(dc_intl::tr("Add message (optional)")))
+                            .child(message_box),
+                    )
+                })
+                .child(
+                    div()
+                        .when(direct_gift, |this| this.mt(px(16.)))
+                        .flex()
+                        .flex_col()
+                        .gap(px(8.))
+                        .child(Self::nitro_text(
+                            dc_intl::tr("Select gift"),
+                            16.,
+                            20.,
+                            600.,
+                            "--text-strong",
+                        ))
+                        .child(options),
+                );
+            div()
+                .w_full()
+                .max_w(px(958.))
+                .px(px(24.))
+                .py(px(12.))
+                .flex()
+                .gap(px(30.))
+                .child(left)
+                .child(right)
+        };
 
         let banner = self.gifting_banner_row();
         // Everything but the body: borders 2, top padding 8, header 48, the two spacers 17 and 9, the banner with its
@@ -2634,14 +3298,11 @@ impl Root {
             .flex()
             .flex_col()
             .child(
-                // The two 1px lines frame the scrolling body of a gift with a recipient; the recipient-less step
-                // fits its box and has none (`bodySpacerTop` 16px, `body` 320px, `bodySpacerBottom` 8px).
                 div()
                     .flex_none()
-                    .h(px(if has_person { 17. } else { 16. }))
-                    .when(has_person, |this| {
-                        this.border_b_1().border_color(color("--border-subtle"))
-                    }),
+                    .h(px(17.))
+                    .border_b_1()
+                    .border_color(color("--border-subtle")),
             )
             .child(
                 div()
@@ -2660,18 +3321,25 @@ impl Root {
             .child(
                 div()
                     .flex_none()
-                    .h(px(if has_person { 9. } else { 8. }))
-                    .when(has_person, |this| {
-                        this.border_t_1().border_color(color("--border-subtle"))
-                    }),
+                    .h(px(9.))
+                    .border_t_1()
+                    .border_color(color("--border-subtle")),
             );
+        let can_select = !direct_gift || (recipient_user_id.is_some() && remaining >= 0);
         let select = div()
             .id("gift-select")
             .w(px(100.))
             .h(px(40.))
             .rounded(px(8.))
             .bg(color("--control-primary-background-default"))
-            .cursor_pointer()
+            .when(!can_select, |el| el.opacity(0.5).cursor_not_allowed())
+            .when(can_select, |el| {
+                el.hover(|s| s.bg(color("--control-primary-background-hover")))
+                    .cursor_pointer()
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.nitro_enter_review_or_payment(cx);
+                    }))
+            })
             .flex()
             .items_center()
             .justify_center()
@@ -2679,14 +3347,7 @@ impl Root {
             .line_height(px(20.))
             .font_weight(FontWeight(500.))
             .text_color(color("--white"))
-            .child(dc_intl::tr("Select"))
-            .on_click(cx.listener(|this, _, _, cx| {
-                // On to the payment step (module 778705's flow); nothing is bought here.
-                if let Some(purchase) = this.nitro.purchase.as_mut() {
-                    purchase.step = Step::Payment;
-                }
-                cx.notify();
-            }));
+            .child(dc_intl::tr("Select"));
         let footer = div()
             .flex_none()
             .pb(px(16.))
@@ -2699,7 +3360,8 @@ impl Root {
                     .pb(px(8.))
                     .flex()
                     .items_center()
-                    .justify_end()
+                    .justify_between()
+                    .child(self.back_link(cx, Step::Plans))
                     .child(select),
             )
             .into_any_element();
@@ -3172,6 +3834,7 @@ impl Root {
             .h(px(40.))
             .rounded(px(8.))
             .bg(color("--control-primary-background-default"))
+            .hover(|s| s.bg(color("--control-primary-background-hover")))
             .cursor_pointer()
             .flex()
             .items_center()
@@ -3182,10 +3845,7 @@ impl Root {
             .text_color(color("--white"))
             .child(dc_intl::tr("Select"))
             .on_click(cx.listener(|this, _, _, cx| {
-                if let Some(purchase) = this.nitro.purchase.as_mut() {
-                    purchase.step = Step::Payment;
-                }
-                cx.notify();
+                this.nitro_enter_review_or_payment(cx);
             }));
         let footer = div()
             .h(px(64.))
@@ -3262,12 +3922,12 @@ impl Root {
             .child(
                 self.back_link(
                     cx,
-                    // A gift to a person came from Gift Nitro, a subscription from Checkout.
+                    // A gift always came from Gift Nitro, a subscription from Checkout.
                     if self
                         .nitro
                         .purchase
                         .as_ref()
-                        .is_some_and(|purchase| purchase.recipient_user.is_some())
+                        .is_some_and(|purchase| purchase.gift)
                     {
                         Step::GiftSelect
                     } else {
@@ -4079,11 +4739,16 @@ impl Root {
             "wLFT6z",
             &[("tier", dc_intl::Arg::Str(std::borrow::Cow::Borrowed(tier)))],
         );
+        let date_str = self
+            .premium_subscription()
+            .and_then(|s| s.current_period_end)
+            .and_then(|s| super::settings::billing::medium_date(&s))
+            .unwrap_or_else(|| format_short_date(chrono::Utc::now() + chrono::Duration::days(30)));
         let subtitle = dc_intl::format(
             "OsAK9h",
             &[(
                 "timestamp",
-                dc_intl::Arg::Str(std::borrow::Cow::Borrowed("Dec 2, 2026")),
+                dc_intl::Arg::Str(std::borrow::Cow::Owned(date_str)),
             )],
         );
         let body = div()
@@ -4457,29 +5122,9 @@ impl Root {
         } else if arg.contains("pending") {
             confirm.pending_payment = true;
         }
-        self.nitro.purchase = Some(Purchase {
-            gift: false,
-            step: Step::Confirm,
-            sku: plan_sku,
-            yearly,
-            scroll: ScrollHandle::new(),
-            recipient: false,
-            recipient_user: None,
-            message: None,
-            message_subscription: None,
-            sound: None,
-            confetti: None,
-            confirm,
-            offer_badge: None,
-            header_step_label: None,
-            email_resent: false,
-            fractional_banner: None,
-            review: ReviewContext::default(),
-            payment_error: None,
-            show_progress_header: false,
-            is_premium_group: false,
-            extra: CheckoutExtraState::default(),
-        });
+        let mut p = Purchase::new(false, Step::Confirm, plan_sku, yearly);
+        p.confirm = confirm;
+        self.nitro.purchase = Some(p);
         cx.notify();
         format!("nitro-confirm: opened ({arg})")
     }
@@ -4491,29 +5136,7 @@ impl Root {
         arg: &str,
         cx: &mut Context<Self>,
     ) -> String {
-        let mut p = Purchase {
-            gift: false,
-            step: Step::Checkout,
-            sku: sku::TIER_2,
-            yearly: true,
-            scroll: ScrollHandle::new(),
-            recipient: false,
-            recipient_user: None,
-            message: None,
-            message_subscription: None,
-            sound: None,
-            confetti: None,
-            confirm: ConfirmState::default(),
-            offer_badge: None,
-            header_step_label: None,
-            email_resent: false,
-            fractional_banner: None,
-            review: ReviewContext::default(),
-            payment_error: None,
-            show_progress_header: false,
-            is_premium_group: false,
-            extra: CheckoutExtraState::default(),
-        };
+        let mut p = Purchase::new(false, Step::Checkout, sku::TIER_2, true);
         match arg.trim() {
             "" | "trial" => {
                 p.offer_badge = Some(PurchaseOfferBadge::FreeTrial);
@@ -4832,14 +5455,14 @@ impl Root {
 
     /// In-app Nitro Checkout REVIEW step & footer (module 809029: `YScQSF`, `ouo4FK`, `LvcUx4`,
     /// `cRCCJ3`, `zpi5pg`, `IJI7yk`, `VPuTc5`, `722178.ff` plan labels, expressive `NitroWheelIcon`
-    /// trial CTA, and conditional Back routing). Actual billing submission continues safely via
-    /// browser handoff (`start_checkout_handoff`).
+    /// trial CTA, and conditional Back routing).
     fn review_modal(&self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         let purchase = self.nitro.purchase.as_ref();
         let review = purchase.map(|p| p.review).unwrap_or_default();
         let cta_text = review.cta_label();
         let expressive = review.is_trial_eligible;
         let is_gift = review.is_gift || review.is_recurring_gift;
+        let is_submitting = purchase.is_some_and(|p| p.submitting);
         let heading_label = if review.is_past_due {
             dc_intl::t("LvcUx4")
         } else if is_gift {
@@ -4869,7 +5492,46 @@ impl Root {
             ReviewPlanKind::Boost => 499,
             ReviewPlanKind::NitroMonthly => 999,
         };
-        let subtotal_cents = review.subtotal_cents.unwrap_or(default_subtotal_cents);
+        let valid_sources: Vec<super::settings::payment_sources::PaymentSource> =
+            super::settings::payment_sources::sources_of(self.nitro.sources.as_ref())
+                .into_iter()
+                .filter(|s| !s.invalid)
+                .collect();
+        let selected_source = purchase
+            .and_then(|p| p.selected_payment_source_id.as_deref())
+            .and_then(|id| valid_sources.iter().find(|s| s.id == id))
+            .or_else(|| valid_sources.iter().find(|s| s.is_default))
+            .or_else(|| valid_sources.first())
+            .cloned();
+        let live_price = purchase.and_then(|p| {
+            premium::find_plan(&self.nitro.plans, p.sku, p.yearly).and_then(|plan| {
+                plan.price(
+                    u32::from(p.gift),
+                    selected_source.as_ref().map(|s| s.id.as_str()),
+                )
+            })
+        });
+        let currency = purchase
+            .and_then(|p| p.preview_currency.as_deref())
+            .or_else(|| live_price.as_ref().map(|pr| pr.currency.as_str()))
+            .unwrap_or("usd");
+        let currency_exp = live_price.as_ref().map_or(2, |pr| pr.exponent);
+        let format_money = |cents: i64| -> String {
+            if cents < 0 {
+                format!(
+                    "-{}",
+                    premium::format_currency(cents.abs(), currency_exp, currency)
+                )
+            } else {
+                premium::format_currency(cents, currency_exp, currency)
+            }
+        };
+
+        let subtotal_cents = purchase
+            .and_then(|p| p.preview_subtotal)
+            .or(review.subtotal_cents)
+            .or_else(|| live_price.as_ref().map(|pr| pr.amount))
+            .unwrap_or(default_subtotal_cents);
         let discount_cents = review.discount_cents.unwrap_or_else(|| {
             if let Some(pct) = review.discount_percent.filter(|p| *p > 0) {
                 (subtotal_cents * i64::from(pct)) / 100
@@ -4877,15 +5539,21 @@ impl Root {
                 0
             }
         });
-        let tax_cents = review.tax_cents.unwrap_or(0);
+        let tax_cents = purchase
+            .and_then(|p| p.preview_tax)
+            .or(review.tax_cents)
+            .unwrap_or(0);
         let total_cents = if review.is_trial_eligible {
             0
+        } else if let Some(preview_total) = purchase.and_then(|p| p.preview_total) {
+            preview_total.max(0)
         } else {
             (subtotal_cents - discount_cents + tax_cents).max(0)
         };
-        let raw_subtotal = format_usd_cents(subtotal_cents);
-        let raw_amount = format_usd_cents(total_cents);
-        let formatted_total = if review.non_usd_currency {
+        let raw_subtotal = format_money(subtotal_cents);
+        let raw_amount = format_money(total_cents);
+        let non_usd = review.non_usd_currency || !currency.eq_ignore_ascii_case("usd");
+        let formatted_total = if non_usd {
             format!("{raw_amount}*")
         } else {
             raw_amount.clone()
@@ -4908,6 +5576,21 @@ impl Root {
         } else {
             dc_intl::t("u+Cw58")
         };
+        let is_yearly = matches!(
+            review.plan_kind,
+            ReviewPlanKind::BasicYearly
+                | ReviewPlanKind::ClassicYearly
+                | ReviewPlanKind::NitroYearly
+        );
+        let renewal_date_str = self
+            .premium_subscription()
+            .and_then(|s| s.current_period_end)
+            .and_then(|iso| super::settings::billing::medium_date(&iso))
+            .unwrap_or_else(|| {
+                format_short_date(
+                    chrono::Utc::now() + chrono::Duration::days(if is_yearly { 365 } else { 30 }),
+                )
+            });
         // Module 335056: plain switch notice (`spIYou` paused resume, `+y0Tjy` deferred downgrade).
         let switch_notice: Option<gpui::StyledText> = if review.is_past_due {
             None
@@ -4918,7 +5601,7 @@ impl Root {
                 "+y0Tjy",
                 &[(
                     "renewalDate",
-                    dc_intl::Arg::Str(std::borrow::Cow::Borrowed("Dec 2, 2026")),
+                    dc_intl::Arg::Str(std::borrow::Cow::Owned(renewal_date_str.clone())),
                 )],
             );
             let mut text = String::new();
@@ -4945,15 +5628,21 @@ impl Root {
             PaymentRestriction::SelectPaymentMethod => dc_intl::t("Tdb5qb"),
             PaymentRestriction::AddNewPaymentMethod => dc_intl::t("6d44F5"),
         });
-        let payment_label = self
-            .nitro
-            .sources
+        let hide_pii = self.streamer_hides_personal();
+        let payment_label = selected_source
             .as_ref()
-            .and_then(|s| s.as_array())
-            .and_then(|arr| arr.first())
-            .and_then(|src| src["last_4"].as_str())
-            .map(|last4| format!("Visa •••• {last4}"))
-            .unwrap_or_else(|| "Visa •••• 4242".to_owned());
+            .map(|src| super::settings::payment_sources::picker_option_label(src, hide_pii))
+            .unwrap_or_else(|| "No payment method selected".to_owned());
+        let can_cycle_sources = valid_sources.len() > 1;
+        let next_source_id = selected_source.as_ref().and_then(|cur| {
+            let idx = valid_sources.iter().position(|s| s.id == cur.id)?;
+            valid_sources
+                .get((idx + 1) % valid_sources.len())
+                .map(|s| s.id.clone())
+        });
+        let preview_loading = purchase.is_some_and(|p| p.preview_loading);
+        let purchase_uncertain = purchase.is_some_and(|p| p.extra.purchase_uncertain);
+        let error_block = self.payment_error_block(cx);
 
         let body = div()
             .px(px(24.))
@@ -4962,6 +5651,22 @@ impl Root {
             .flex()
             .flex_col()
             .gap(px(12.))
+            .children(error_block)
+            .when(purchase_uncertain, |col| {
+                col.child(
+                    div()
+                        .id("purchase-uncertain-banner")
+                        .p(px(12.))
+                        .rounded(px(8.))
+                        .bg(rgba(0xf0b2321a))
+                        .border_1()
+                        .border_color(color("--status-warning"))
+                        .text_size(px(13.))
+                        .line_height(px(18.))
+                        .text_color(color("--text-default"))
+                        .child("Payment status could not be confirmed. Check Billing History before retrying to avoid duplicate charges."),
+                )
+            })
             .child(
                 div()
                     .flex()
@@ -5097,20 +5802,46 @@ impl Root {
                     )
                     .child(
                         div()
+                            .id("purchase-review-source-row")
                             .px(px(12.))
                             .py(px(10.))
                             .rounded(px(8.))
                             .bg(color("--background-mod-subtle"))
+                            .when(can_cycle_sources, |row| {
+                                let next_id = next_source_id.clone();
+                                row.cursor_pointer()
+                                    .hover(|s| s.bg(color("--background-surface-higher")))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        if let Some(p) = this.nitro.purchase.as_mut() {
+                                            p.selected_payment_source_id = next_id.clone();
+                                        }
+                                        this.nitro_fetch_checkout_preview(cx);
+                                    }))
+                            })
                             .flex()
                             .items_center()
                             .justify_between()
+                            .gap(px(8.))
                             .child(
                                 div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
                                     .text_size(px(14.))
                                     .font_weight(FontWeight(500.))
                                     .text_color(color("--text-strong"))
                                     .child(payment_label),
                             )
+                            .when(can_cycle_sources, |row| {
+                                row.child(
+                                    div()
+                                        .flex_none()
+                                        .text_size(px(11.))
+                                        .font_weight(FontWeight(600.))
+                                        .text_color(color("--text-link"))
+                                        .child("Switch"),
+                                )
+                            })
                             .when(review.is_past_due, |row| {
                                 row.child(
                                     div()
@@ -5140,7 +5871,7 @@ impl Root {
                     review.plan_kind,
                     ReviewPlanKind::BasicMonthly | ReviewPlanKind::BasicYearly
                 );
-                let discounted_str = (discount_cents > 0).then(|| format_usd_cents(total_cents));
+                let discounted_str = (discount_cents > 0).then(|| format_money(total_cents));
                 let summary_item = build_purchase_summary(
                     &review,
                     &raw_subtotal,
@@ -5326,7 +6057,7 @@ impl Root {
                                         .map(|p| format!("Discount (-{p}%)"))
                                         .unwrap_or_else(|| "Discount".to_owned()),
                                 )
-                                .child(format_usd_cents(-discount_cents)),
+                                .child(format_money(-discount_cents)),
                         )
                     })
                     .when(tax_cents > 0, |col| {
@@ -5338,7 +6069,7 @@ impl Root {
                                 .text_size(px(13.))
                                 .text_color(color("--text-muted"))
                                 .child("Tax")
-                                .child(format_usd_cents(tax_cents)),
+                                .child(format_money(tax_cents)),
                         )
                     })
                     .child(
@@ -5372,8 +6103,8 @@ impl Root {
                                         "MR4VnX",
                                         &[(
                                             "renewalDate",
-                                            dc_intl::Arg::Str(std::borrow::Cow::Borrowed(
-                                                "Dec 2, 2026",
+                                            dc_intl::Arg::Str(std::borrow::Cow::Owned(
+                                                renewal_date_str.clone(),
                                             )),
                                         )],
                                     ))
@@ -5393,8 +6124,8 @@ impl Root {
                                             "JWWD4E",
                                             &[(
                                                 "renewalDate",
-                                                dc_intl::Arg::Str(std::borrow::Cow::Borrowed(
-                                                    "Dec 2, 2026",
+                                                dc_intl::Arg::Str(std::borrow::Cow::Owned(
+                                                    renewal_date_str.clone(),
                                                 )),
                                             )],
                                         )),
@@ -5419,7 +6150,11 @@ impl Root {
                                     .text_size(px(16.))
                                     .font_weight(FontWeight(700.))
                                     .text_color(color("--text-strong"))
-                                    .child(formatted_total),
+                                    .child(if preview_loading {
+                                        "...".to_owned()
+                                    } else {
+                                        formatted_total
+                                    }),
                             ),
                     ),
             )
@@ -5456,22 +6191,42 @@ impl Root {
                     )
                     .child(
                         div()
-                            .id("purchase-review-add-card-method")
-                            .cursor_pointer()
-                            .text_size(px(13.))
-                            .font_weight(FontWeight(500.))
-                            .text_color(color("--text-link"))
-                            .hover(|s| s.underline())
-                            .child(dc_intl::t("vHqbJE"))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                if let Some(p) = this.nitro.purchase.as_mut() {
-                                    p.step = Step::AddPaymentCard;
-                                    p.extra.provider = PaymentProviderStep::CreditCard;
-                                }
-                                cx.notify();
-                            })),
+                            .flex()
+                            .items_center()
+                            .gap(px(10.))
+                            .child(
+                                div()
+                                    .id("purchase-review-refresh-sources")
+                                    .cursor_pointer()
+                                    .text_size(px(12.))
+                                    .font_weight(FontWeight(500.))
+                                    .text_color(color("--text-muted"))
+                                    .hover(|s| s.underline())
+                                    .child("Refresh")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.refresh_payment_sources();
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
+                                div()
+                                    .id("purchase-review-add-card-method")
+                                    .cursor_pointer()
+                                    .text_size(px(13.))
+                                    .font_weight(FontWeight(500.))
+                                    .text_color(color("--text-link"))
+                                    .hover(|s| s.underline())
+                                    .child("Add Payment Method")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.open_billing_browser_handoff(
+                                            "/billing/payment-sources/create",
+                                        );
+                                        cx.notify();
+                                    })),
+                            ),
                     ),
             );
+        let submit_locked = is_submitting || preview_loading || purchase_uncertain;
         let primary_btn = div()
             .id("purchase-review-submit")
             .h(px(40.))
@@ -5482,14 +6237,20 @@ impl Root {
             } else {
                 color("--control-primary-background-default")
             })
-            .hover(move |s| {
-                s.bg(if expressive {
-                    rgba(0x8847e8ff)
-                } else {
-                    color("--control-primary-background-hover")
+            .when(submit_locked, |b| b.opacity(0.6).cursor_not_allowed())
+            .when(!submit_locked, |b| {
+                b.hover(move |s| {
+                    s.bg(if expressive {
+                        rgba(0x8847e8ff)
+                    } else {
+                        color("--control-primary-background-hover")
+                    })
                 })
+                .cursor_pointer()
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.nitro_submit_purchase(cx);
+                }))
             })
-            .cursor_pointer()
             .flex()
             .items_center()
             .justify_center()
@@ -5498,11 +6259,15 @@ impl Root {
             .font_weight(FontWeight(600.))
             .text_color(color("--white"))
             .when(expressive, |b| b.child(icon("nitro_wheel", 16., "--white")))
-            .child(cta_text)
-            .on_click(cx.listener(|this, _, _, cx| {
-                this.start_checkout_handoff();
-                cx.notify();
-            }));
+            .child(if is_submitting {
+                "Processing...".to_owned()
+            } else if preview_loading {
+                "Loading...".to_owned()
+            } else if purchase_uncertain {
+                "Check Billing History".to_owned()
+            } else {
+                cta_text
+            });
         let footer = div()
             .h(px(64.))
             .px(px(24.))
@@ -5534,6 +6299,13 @@ impl Root {
     /// `Q03WWV`, `BxPxhI`, `Y3fdOp`, `Paa4v4`, `StGVvC`, `Ex7sk9`, `g8vPzy`).
     fn awaiting_email_auth_modal(&self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         let resent = self.nitro.purchase.as_ref().is_some_and(|p| p.email_resent);
+        let submitting = self.nitro.purchase.as_ref().is_some_and(|p| p.submitting);
+        let purchase_token = self
+            .nitro
+            .purchase
+            .as_ref()
+            .map(|p| p.purchase_token.clone())
+            .unwrap_or_default();
         let body = div()
             .px(px(24.))
             .py(px(24.))
@@ -5580,15 +6352,14 @@ impl Root {
                             .font_weight(FontWeight(600.))
                             .text_color(color("--text-link"))
                             .child(dc_intl::t("Ex7sk9"))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                if let Some(p) = this.nitro.purchase.as_mut() {
-                                    p.email_resent = true;
-                                }
+                            .on_click(cx.listener(move |this, _, _, cx| {
                                 let _ = this.requests.send(crate::net::Request::Rest {
                                     key: Some("store:resend-payment-verification".to_owned()),
                                     method: reqwest::Method::POST,
                                     route: "/store/email/resend-payment-verification".to_owned(),
-                                    body: Some(serde_json::json!({})),
+                                    body: Some(serde_json::json!({
+                                        "purchase_token": purchase_token,
+                                    })),
                                 });
                                 cx.notify();
                             }))
@@ -5607,7 +6378,14 @@ impl Root {
                     .h(px(38.))
                     .rounded(px(6.))
                     .bg(color("--control-primary-background-default"))
-                    .opacity(0.5)
+                    .when(submitting, |b| b.opacity(0.5).cursor_not_allowed())
+                    .when(!submitting, |b| {
+                        b.hover(|s| s.bg(color("--control-primary-background-hover")))
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.nitro_submit_purchase(cx);
+                            }))
+                    })
                     .flex()
                     .items_center()
                     .text_size(px(14.))
@@ -5630,8 +6408,17 @@ impl Root {
 
     /// Payment 3DS / redirect authentication step (module 891197 `eALkIR`, 615456 `awaitingAuthenticationStep_l5U4US`).
     fn awaiting_authentication_modal(&self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
+        let redirect_url = self
+            .nitro
+            .purchase
+            .as_ref()
+            .and_then(|p| p.auth_redirect_url.as_deref());
         let body = div().px(px(24.)).child(
-            super::shop::checkout_review::render_awaiting_authentication_body(None, None, cx),
+            super::shop::checkout_review::render_awaiting_authentication_body(
+                redirect_url,
+                None,
+                cx,
+            ),
         );
         self.purchase_shell(
             "nitro-purchase-awaiting-auth",
@@ -5682,29 +6469,7 @@ impl Root {
         arg: &str,
         cx: &mut Context<Self>,
     ) -> String {
-        let mut p = Purchase {
-            gift: false,
-            step: Step::AwaitingEmailAuth,
-            sku: sku::TIER_2,
-            yearly: true,
-            scroll: ScrollHandle::new(),
-            recipient: false,
-            recipient_user: None,
-            message: None,
-            message_subscription: None,
-            sound: None,
-            confetti: None,
-            confirm: ConfirmState::default(),
-            offer_badge: None,
-            header_step_label: None,
-            email_resent: false,
-            fractional_banner: None,
-            review: ReviewContext::default(),
-            payment_error: None,
-            show_progress_header: false,
-            is_premium_group: false,
-            extra: CheckoutExtraState::default(),
-        };
+        let mut p = Purchase::new(false, Step::AwaitingEmailAuth, sku::TIER_2, true);
         match arg.trim() {
             "close" => {
                 self.close_purchase();
@@ -5749,6 +6514,535 @@ impl Root {
     #[cfg(feature = "capture")]
     fn start_checkout_handoff(&mut self) {}
 
+    fn ensure_nitro_recipient_search(&mut self, cx: &mut Context<Self>) -> Option<Entity<Editor>> {
+        if let Some(existing) = self
+            .nitro
+            .purchase
+            .as_ref()
+            .and_then(|p| p.recipient_search.clone())
+        {
+            return Some(existing);
+        }
+        let editor = cx.new(|cx| {
+            let mut ed = Editor::new(super::editor_style(), cx);
+            ed.set_single_line(true);
+            ed.set_placeholder("Search friends".to_owned());
+            ed.set_reports_all_edits(true);
+            ed
+        });
+        let sub = cx.subscribe(&editor, |this, _, event: &EditorEvent, cx| match event {
+            EditorEvent::Edited => cx.notify(),
+            EditorEvent::Cancel => {
+                if let Some(p) = this.nitro.purchase.as_mut() {
+                    p.recipient_dropdown_open = false;
+                }
+                cx.notify();
+            }
+            EditorEvent::Submit(_) => {}
+        });
+        if let Some(p) = self.nitro.purchase.as_mut() {
+            p.recipient_search = Some(editor.clone());
+            p.recipient_search_sub = Some(sub);
+            Some(editor)
+        } else {
+            None
+        }
+    }
+
+    /// Advances Checkout / GiftSelect to in-app `Step::Review` when a valid saved payment source exists,
+    /// or `Step::Payment` (browser handoff) when none exist.
+    pub(super) fn nitro_enter_review_or_payment(&mut self, cx: &mut Context<Self>) {
+        let valid_sources: Vec<super::settings::payment_sources::PaymentSource> =
+            super::settings::payment_sources::sources_of(self.nitro.sources.as_ref())
+                .into_iter()
+                .filter(|s| !s.invalid)
+                .collect();
+        if valid_sources.is_empty() {
+            if let Some(p) = self.nitro.purchase.as_mut() {
+                p.step = Step::Payment;
+                p.payment_error = None;
+            }
+            cx.notify();
+            return;
+        }
+        let active_sub = self.premium_subscription();
+        let (sku, yearly, gift, cur_src) = match self.nitro.purchase.as_ref() {
+            Some(p) => (
+                p.sku,
+                p.yearly,
+                p.gift,
+                p.selected_payment_source_id.clone(),
+            ),
+            None => return,
+        };
+        let chosen_src_id = cur_src
+            .filter(|id| valid_sources.iter().any(|s| &s.id == id))
+            .or_else(|| {
+                valid_sources
+                    .iter()
+                    .find(|s| s.is_default)
+                    .or_else(|| valid_sources.first())
+                    .map(|s| s.id.clone())
+            });
+        let price = premium::find_plan(&self.nitro.plans, sku, yearly)
+            .and_then(|plan| plan.price(u32::from(gift), chosen_src_id.as_deref()));
+        let qty = self.gift_quantity().unwrap_or(1);
+        let (fallback_sub, discount_pct) = match (gift && qty > 1, price.as_ref()) {
+            (true, Some(pr)) => {
+                let (discounted, pct) = super::gift_quantity::total(pr.amount, qty);
+                let full = pr.amount * i64::from(qty);
+                (Some((full, full - discounted)), pct)
+            }
+            (_, Some(pr)) => (Some((pr.amount, 0)), None),
+            (_, None) => (None, None),
+        };
+        let plan_kind = match (sku, yearly) {
+            (sku::TIER_0, true) => ReviewPlanKind::BasicYearly,
+            (sku::TIER_0, false) => ReviewPlanKind::BasicMonthly,
+            (sku::TIER_1, true) => ReviewPlanKind::ClassicYearly,
+            (sku::TIER_1, false) => ReviewPlanKind::ClassicMonthly,
+            (_, true) => ReviewPlanKind::NitroYearly,
+            (_, false) => ReviewPlanKind::NitroMonthly,
+        };
+        let current_tier_rank = active_sub
+            .as_ref()
+            .and_then(|s| s.premium_type())
+            .map(|t| match t {
+                premium::PremiumType::Basic => 1,
+                premium::PremiumType::Classic => 2,
+                premium::PremiumType::Nitro => 3,
+                premium::PremiumType::None => 0,
+            })
+            .unwrap_or(0);
+        let target_rank = match sku {
+            sku::TIER_0 => 1,
+            sku::TIER_1 => 2,
+            _ => 3,
+        };
+        let is_upgrade = active_sub.is_some() && target_rank > current_tier_rank;
+        let currency = price
+            .as_ref()
+            .map(|pr| pr.currency.clone())
+            .unwrap_or_else(|| "usd".to_owned());
+
+        if let Some(p) = self.nitro.purchase.as_mut() {
+            p.selected_payment_source_id = chosen_src_id;
+            p.payment_error = None;
+            p.extra.purchase_uncertain = false;
+            p.preview_subtotal = None;
+            p.preview_tax = None;
+            p.preview_total = None;
+            p.preview_currency = Some(currency.clone());
+            p.review = ReviewContext {
+                is_gift: gift,
+                has_active_sub: active_sub.is_some() && !gift,
+                is_upgrade,
+                is_past_due: active_sub
+                    .as_ref()
+                    .is_some_and(|s| s.status == premium::status::PAST_DUE)
+                    && !gift,
+                show_back: true,
+                plan_kind,
+                subtotal_cents: fallback_sub.map(|(full, _)| full),
+                discount_cents: fallback_sub.and_then(|(_, off)| (off > 0).then_some(off)),
+                gift_savings_percent: discount_pct,
+                quantity: qty,
+                non_usd_currency: !currency.eq_ignore_ascii_case("usd"),
+                can_edit_plan: true,
+                ..ReviewContext::default()
+            };
+            p.step = Step::Review;
+        }
+        self.nitro_fetch_checkout_preview(cx);
+    }
+
+    pub(super) fn nitro_fetch_checkout_preview(&mut self, cx: &mut Context<Self>) {
+        let active_sub = self.premium_subscription();
+        let qty = self.gift_quantity().unwrap_or(1);
+        let Some(p) = self.nitro.purchase.as_mut() else {
+            return;
+        };
+        let Some(plan) = premium::find_plan(&self.nitro.plans, p.sku, p.yearly) else {
+            cx.notify();
+            return;
+        };
+        let src_id = p.selected_payment_source_id.clone();
+        let currency = p
+            .preview_currency
+            .clone()
+            .or_else(|| {
+                plan.price(u32::from(p.gift), src_id.as_deref())
+                    .map(|pr| pr.currency)
+            })
+            .unwrap_or_else(|| "usd".to_owned());
+        p.preview_loading = true;
+        let req = if p.gift {
+            gift_sku_preview_request(p.sku, plan.id, src_id.as_deref(), &currency, qty)
+        } else if let Some(sub) = active_sub {
+            subscription_preview_request(&sub.id, plan.id, src_id.as_deref(), &currency, false, true)
+        } else {
+            new_subscription_preview_request(plan.id, src_id.as_deref(), &currency)
+        };
+        let _ = self.requests.send(req);
+        cx.notify();
+    }
+
+    pub(super) fn nitro_submit_purchase(&mut self, cx: &mut Context<Self>) {
+        let valid_sources: Vec<super::settings::payment_sources::PaymentSource> =
+            super::settings::payment_sources::sources_of(self.nitro.sources.as_ref())
+                .into_iter()
+                .filter(|s| !s.invalid)
+                .collect();
+        let active_sub = self.premium_subscription();
+        let gift_qty = self.gift_quantity().unwrap_or(1);
+        let (sku, yearly, gift, direct_gift, recipient_user, gift_style, sound, confetti, msg_ed, src_id, token, load_id, preview_total, preview_cur, review_sub) =
+            match self.nitro.purchase.as_ref() {
+                Some(p) => {
+                    if p.submitting || p.preview_loading || p.extra.purchase_uncertain {
+                        return;
+                    }
+                    (
+                        p.sku,
+                        p.yearly,
+                        p.gift,
+                        p.direct_gift,
+                        p.recipient_user,
+                        p.gift_style,
+                        p.sound.clone(),
+                        p.confetti.clone(),
+                        p.message.clone(),
+                        p.selected_payment_source_id.clone(),
+                        p.purchase_token.clone(),
+                        p.load_id.clone(),
+                        p.preview_total,
+                        p.preview_currency.clone(),
+                        p.review.subtotal_cents,
+                    )
+                }
+                None => return,
+            };
+
+        let source = src_id
+            .as_deref()
+            .and_then(|id| valid_sources.iter().find(|s| s.id == id))
+            .or_else(|| valid_sources.iter().find(|s| s.is_default))
+            .or_else(|| valid_sources.first())
+            .cloned();
+        let Some(source) = source else {
+            self.start_checkout_handoff();
+            cx.notify();
+            return;
+        };
+        if !super::shop::data::supports_direct_purchase(source.kind) {
+            self.start_checkout_handoff();
+            cx.notify();
+            return;
+        }
+        let Some(plan) = premium::find_plan(&self.nitro.plans, sku, yearly) else {
+            self.start_checkout_handoff();
+            cx.notify();
+            return;
+        };
+        let fallback_price = plan.price(u32::from(gift), Some(&source.id));
+        let expected_amount = preview_total
+            .or_else(|| {
+                fallback_price.as_ref().map(|pr| {
+                    if gift && gift_qty > 1 {
+                        super::gift_quantity::total(pr.amount, gift_qty).0
+                    } else {
+                        pr.amount
+                    }
+                })
+            })
+            .or(review_sub)
+            .unwrap_or(0);
+        let expected_currency = preview_cur
+            .or_else(|| fallback_price.as_ref().map(|pr| pr.currency.clone()))
+            .unwrap_or_else(|| "usd".to_owned());
+
+        let request = if gift {
+            let gift_info_options = if direct_gift
+                && let Some(uid) = recipient_user
+            {
+                let custom_message = msg_ed
+                    .as_ref()
+                    .map(|ed| ed.read(cx).text().to_owned())
+                    .unwrap_or_default();
+                let mut opts = serde_json::json!({
+                    "recipient_id": uid.to_string(),
+                    "custom_message": custom_message,
+                    "gift_style": gift_style,
+                });
+                if let Some(s) = sound.as_ref() {
+                    opts["sound_id"] = serde_json::json!(s.id);
+                }
+                if let Some(c) = confetti.as_ref() {
+                    if let Some(eid) = c.id {
+                        opts["emoji_id"] = serde_json::json!(eid.to_string());
+                    } else if let Some(ref glyph) = c.glyph {
+                        opts["emoji_name"] = serde_json::json!(glyph);
+                    }
+                }
+                Some(opts)
+            } else {
+                None
+            };
+            let mut body = serde_json::json!({
+                "gift": true,
+                "subscription_plan_id": plan.id.to_string(),
+                "payment_source_id": source.id,
+                "expected_amount": expected_amount,
+                "expected_currency": expected_currency,
+                "purchase_token": token,
+                "load_id": load_id,
+                "gift_style": gift_style,
+                "gateway_checkout_context": null,
+            });
+            if gift_qty > 1 {
+                body["quantity"] = serde_json::json!(gift_qty);
+            }
+            if let Some(opts) = gift_info_options {
+                body["gift_info_options"] = opts;
+            }
+            if let Some(ref cc) = self.nitro.country_code {
+                body["country_code"] = serde_json::json!(cc);
+            }
+            crate::net::Request::Rest {
+                key: Some(super::nitro::PURCHASE_SUBMIT_KEY.to_owned()),
+                method: reqwest::Method::POST,
+                route: format!("/store/skus/{sku}/purchase"),
+                body: Some(body),
+            }
+        } else if let Some(sub) = active_sub {
+            crate::net::Request::Rest {
+                key: Some(super::nitro::PURCHASE_SUBMIT_KEY.to_owned()),
+                method: reqwest::Method::PATCH,
+                route: format!("/users/@me/billing/subscriptions/{}", sub.id),
+                body: Some(serde_json::json!({
+                    "items": [{ "plan_id": plan.id.to_string(), "quantity": 1 }],
+                    "payment_source_id": source.id,
+                    "currency": expected_currency,
+                    "purchase_token": token,
+                    "expected_invoice_price": { "amount": expected_amount, "currency": expected_currency },
+                    "expected_renewal_price": { "amount": expected_amount, "currency": expected_currency },
+                    "gateway_checkout_context": null,
+                })),
+            }
+        } else {
+            let expected_price = premium::Price {
+                amount: expected_amount,
+                currency: expected_currency.clone(),
+                exponent: fallback_price.as_ref().map_or(2, |pr| pr.exponent),
+            };
+            let mut body = premium::SubscribeRequest {
+                plan_id: plan.id,
+                payment_source_id: Some(&source.id),
+                currency: &expected_currency,
+                expected_invoice_price: Some(&expected_price),
+                expected_renewal_price: Some(&expected_price),
+                load_id: Some(&load_id),
+            }
+            .body();
+            body["purchase_token"] = serde_json::json!(token);
+            crate::net::Request::Rest {
+                key: Some(super::nitro::PURCHASE_SUBMIT_KEY.to_owned()),
+                method: reqwest::Method::POST,
+                route: "/users/@me/billing/subscriptions".to_owned(),
+                body: Some(body),
+            }
+        };
+
+        if let Some(p) = self.nitro.purchase.as_mut() {
+            p.submitting = true;
+            p.payment_error = None;
+        }
+        let _ = self.requests.send(request);
+        cx.notify();
+    }
+
+    pub(super) fn nitro_purchase_sources_updated(&mut self, cx: &mut Context<Self>) {
+        let on_payment_handoff = self
+            .nitro
+            .purchase
+            .as_ref()
+            .is_some_and(|p| p.step == Step::Payment);
+        if on_payment_handoff
+            && super::settings::payment_sources::sources_of(self.nitro.sources.as_ref())
+                .iter()
+                .any(|s| !s.invalid)
+        {
+            self.nitro_enter_review_or_payment(cx);
+        }
+    }
+
+    pub(super) fn handle_nitro_resend_verification(
+        &mut self,
+        report: &serde_json::Value,
+        cx: &mut Context<Self>,
+    ) {
+        let (ok, inner) = super::unwrap_rest_response(report);
+        if let Some(p) = self.nitro.purchase.as_mut() {
+            if ok {
+                p.email_resent = true;
+            } else {
+                let msg = inner["message"]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("Failed to resend verification email.");
+                p.payment_error = Some(CheckoutPaymentError {
+                    code: inner["code"].as_u64().unwrap_or(0) as u32,
+                    message: msg.to_owned(),
+                    multi_currency: false,
+                    guardian_count: 0,
+                });
+            }
+        }
+        cx.notify();
+    }
+
+    pub(super) fn nitro_purchase_fetched(
+        &mut self,
+        key: &str,
+        report: &serde_json::Value,
+        cx: &mut Context<Self>,
+    ) {
+        let ok = report["ok"] == true;
+        let status = report["status"].as_u64().unwrap_or(0) as u16;
+        let body = &report["body"];
+
+        if key == super::nitro::PURCHASE_PREVIEW_KEY {
+            if let Some(p) = self.nitro.purchase.as_mut() {
+                p.preview_loading = false;
+                if ok {
+                    if let Some(sub) = body["subtotal"].as_i64() {
+                        p.preview_subtotal = Some(sub);
+                    }
+                    if let Some(tax) = body["tax"].as_i64() {
+                        p.preview_tax = Some(tax);
+                    }
+                    if let Some(total) = body["total"].as_i64() {
+                        p.preview_total = Some(total);
+                    }
+                    if let Some(cur) = body["currency"].as_str() {
+                        p.preview_currency = Some(cur.to_owned());
+                    }
+                }
+            }
+            cx.notify();
+            return;
+        }
+
+        if key == super::nitro::PURCHASE_SUBMIT_KEY {
+            if ok {
+                let is_gift = self.nitro.purchase.as_ref().is_some_and(|p| p.gift);
+                if is_gift {
+                    let gift_qty = self.gift_quantity().unwrap_or(1);
+                    let (sku, yearly, recipient_uid, direct_gift) = self
+                        .nitro
+                        .purchase
+                        .as_ref()
+                        .map(|p| (p.sku, p.yearly, p.recipient_user, p.direct_gift))
+                        .unwrap_or((sku::TIER_2, true, None, false));
+                    let code = body["gift_code"]
+                        .as_str()
+                        .or_else(|| body["code"].as_str())
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned);
+                    let sku_name = match sku {
+                        sku::TIER_0 => "Nitro Basic",
+                        sku::TIER_1 => "Nitro Classic",
+                        _ => "Nitro",
+                    }
+                    .to_owned();
+                    let interval = if yearly {
+                        super::gift_ready::GiftInterval::Year
+                    } else {
+                        super::gift_ready::GiftInterval::Month
+                    };
+                    let recipient = recipient_uid.map(|uid| {
+                        let name = self
+                            .stores
+                            .users
+                            .get(&uid)
+                            .map(|u| u.display_name().to_owned())
+                            .unwrap_or_else(|| uid.to_string());
+                        (uid, name)
+                    });
+                    self.close_purchase();
+                    self.refresh_gift_inventory();
+                    self.refresh_payments();
+                    self.gift_ready_modal = Some(super::gift_ready::GiftReadyModal::for_gift(
+                        code.clone(),
+                        sku_name,
+                        interval,
+                        u64::from(gift_qty),
+                        recipient,
+                        direct_gift && code.is_none(),
+                    ));
+                } else {
+                    if let Some(p) = self.nitro.purchase.as_mut() {
+                        p.submitting = false;
+                        p.payment_error = None;
+                        p.extra.purchase_uncertain = false;
+                        p.step = Step::Confirm;
+                        p.confirm.pending_payment = false;
+                    }
+                    self.refresh_subscriptions();
+                    self.refresh_payments();
+                    self.refresh_boost_slots();
+                }
+                cx.notify();
+                return;
+            }
+
+            let uncertain = status == 0 || status >= 500;
+            if uncertain && let Some(p) = self.nitro.purchase.as_mut() {
+                p.extra.purchase_uncertain = true;
+            }
+
+            let mut open_url: Option<String> = None;
+            let err_code = body["code"].as_u64().unwrap_or(0) as u32;
+            match super::shop::data::parse_purchase_error(status, body) {
+                super::shop::data::PurchaseError::EmailVerificationRequired => {
+                    if let Some(p) = self.nitro.purchase.as_mut() {
+                        p.submitting = false;
+                        p.payment_error = None;
+                        p.email_resent = false;
+                        p.step = Step::AwaitingEmailAuth;
+                    }
+                }
+                super::shop::data::PurchaseError::RequiresAuthentication { redirect_url } => {
+                    open_url = redirect_url.clone();
+                    if let Some(p) = self.nitro.purchase.as_mut() {
+                        p.submitting = false;
+                        p.payment_error = None;
+                        p.auth_redirect_url = redirect_url;
+                        p.step = Step::AwaitingAuthentication;
+                    }
+                }
+                super::shop::data::PurchaseError::Message(msg) => {
+                    if let Some(p) = self.nitro.purchase.as_mut() {
+                        p.submitting = false;
+                        p.payment_error = Some(CheckoutPaymentError {
+                            code: err_code,
+                            message: msg,
+                            multi_currency: err_code == 100054,
+                            guardian_count: 0,
+                        });
+                        p.step = Step::Review;
+                    }
+                }
+            }
+            #[cfg(not(feature = "capture"))]
+            if let Some(url) = open_url {
+                cx.open_url(&url);
+            }
+            #[cfg(feature = "capture")]
+            let _ = open_url;
+            cx.notify();
+        }
+    }
+
     /// The handoff token arrived: open the checkout page of the chosen plan in the browser.
     #[cfg(not(feature = "capture"))]
     pub(super) fn checkout_handoff_ready(&mut self, cx: &mut Context<Self>) {
@@ -5769,19 +7063,16 @@ impl Root {
                 &key,
                 &token,
             ));
+            let is_gift = purchase.gift;
             if let Some(purchase) = self.nitro.purchase.as_mut() {
-                if purchase.gift {
-                    let yearly = purchase.yearly;
-                    self.nitro.purchase = None;
-                    let mut modal = super::gift_ready::GiftReadyModal::demo("ready");
-                    if yearly {
-                        modal.interval = super::gift_ready::GiftInterval::Year;
-                    }
-                    self.gift_ready_modal = Some(modal);
-                } else {
-                    purchase.step = Step::Confirm;
-                    purchase.confirm.pending_payment = true;
-                }
+                purchase.submitting = false;
+                purchase.step = Step::Confirm;
+                purchase.confirm.pending_payment = true;
+            }
+            if is_gift {
+                self.refresh_gift_inventory();
+            } else {
+                self.refresh_subscriptions();
             }
             cx.notify();
         }
@@ -5790,14 +7081,18 @@ impl Root {
 
 impl Root {
     pub(super) fn close_gift_card_eu_country_select(&mut self) -> bool {
-        if let Some(m) = self.nitro.purchase.as_mut()
-            && m.extra.gift_eu_dropdown_open
-        {
-            m.extra.gift_eu_dropdown_open = false;
-            true
-        } else {
-            false
+        let mut closed = false;
+        if let Some(m) = self.nitro.purchase.as_mut() {
+            if m.extra.gift_eu_dropdown_open {
+                m.extra.gift_eu_dropdown_open = false;
+                closed = true;
+            }
+            if m.recipient_dropdown_open {
+                m.recipient_dropdown_open = false;
+                closed = true;
+            }
         }
+        closed
     }
 }
 
@@ -6187,5 +7482,49 @@ mod tests {
             super::validate_gift_card_form("ABCD-1234", "US", "94107"),
             (None, None)
         );
+    }
+
+    #[test]
+    fn subscription_preview_and_gift_requests_use_official_methods() {
+        let crate::net::Request::Rest {
+            method, route, ..
+        } = super::subscription_preview_request("sub_1", 511651880837840896, Some("ps_1"), "usd", false, true)
+        else {
+            panic!("expected Rest request");
+        };
+        assert_eq!(method, reqwest::Method::PATCH);
+        assert_eq!(route, "/users/@me/billing/subscriptions/sub_1/preview");
+
+        let crate::net::Request::Rest {
+            method: post_method,
+            route: new_route,
+            ..
+        } = super::new_subscription_preview_request(511651880837840896, Some("ps_1"), "try")
+        else {
+            panic!("expected Rest request");
+        };
+        assert_eq!(post_method, reqwest::Method::POST);
+        assert_eq!(new_route, "/users/@me/billing/subscriptions/preview");
+
+        let crate::net::Request::Rest {
+            method: gift_method,
+            route: gift_route,
+            ..
+        } = super::gift_sku_preview_request(521847234246082599, 511651885459963904, Some("ps_1"), "usd", 1)
+        else {
+            panic!("expected Rest request");
+        };
+        assert_eq!(gift_method, reqwest::Method::GET);
+        assert!(gift_route.contains("gift=true"));
+        assert!(gift_route.contains("subscription_plan_id=511651885459963904"));
+        assert!(!gift_route.contains("quantity="));
+
+        let crate::net::Request::Rest {
+            route: bulk_route, ..
+        } = super::gift_sku_preview_request(521847234246082599, 511651885459963904, Some("ps_1"), "usd", 5)
+        else {
+            panic!("expected Rest request");
+        };
+        assert!(bulk_route.contains("quantity=5"));
     }
 }

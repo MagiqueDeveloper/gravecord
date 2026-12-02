@@ -114,7 +114,7 @@ impl Root {
     pub(in crate::ui) fn more_quick_grid_row(
         &self,
         message: Id,
-        reactions: Vec<&'static dc_tokens::emoji_data::Emoji>,
+        reactions: Vec<super::super::menu::QuickReaction>,
         grid: Grid,
         cx: &mut gpui::Context<Self>,
     ) -> gpui::AnyElement {
@@ -137,11 +137,11 @@ impl Root {
                 .justify_center()
                 .gap(px(4.))
                 .children(row.iter().enumerate().map(|(index, emoji)| {
-                    let surrogates = emoji.surrogates;
-                    let picture = self.images.get(&format!("emoji:{surrogates}")).cloned();
+                    let route = emoji.route();
+                    let picture = self.images.get(&emoji.image_key()).cloned();
                     div()
                         .id(gpui::SharedString::from(format!(
-                            "quickreact-{surrogates}-{index}"
+                            "quickreact-{route}-{index}"
                         )))
                         .size(px(size))
                         .rounded(px(if grid.compact { 6. } else { 8. }))
@@ -157,7 +157,7 @@ impl Root {
                             img(picture).size(px(if grid.compact { 18.75 } else { 20. }))
                         }))
                         .on_click(cx.listener(move |this, _, _, cx| {
-                            this.react_from_menu(message, surrogates, cx)
+                            this.react_from_menu(message, &route, cx)
                         }))
                 }))
         });

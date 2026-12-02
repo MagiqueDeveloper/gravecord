@@ -84,7 +84,7 @@ impl Root {
                 let valid = channel.filter(|cid| {
                     self.stores
                         .guild(guild)
-                        .is_some_and(|g| g.channels.iter().any(|ch| ch.id == *cid))
+                        .is_some_and(|g| self.can_select_guild_channel(g, *cid))
                 });
                 let picked = valid.or_else(|| self.last_channel_of(guild));
                 self.select(guild, picked);

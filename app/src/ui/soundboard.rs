@@ -2151,8 +2151,9 @@ impl Root {
             let viewport = f32::from(window.viewport_size().height);
             let top = (f32::from(at.y) - 8. - PICKER_HEIGHT)
                 .clamp(0., (viewport - PICKER_HEIGHT).max(0.));
-            // Layout snaps to whole pixels: the button's 224.5 is 225 in the capture.
-            let left = f32::from(at.x).round();
+            // Layout snaps to whole pixels, clamped inside the viewport so the 531px picker never clips off the right edge.
+            let max_left = (f32::from(window.viewport_size().width) - PICKER_WIDTH - 16.).max(16.);
+            let left = f32::from(at.x).round().clamp(16., max_left);
             div()
                 .id("soundboard-gift-popout")
                 .popout("soundboard-gift-popout", PopKind::Translate, PopSide::Top)

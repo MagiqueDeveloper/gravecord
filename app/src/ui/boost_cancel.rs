@@ -282,11 +282,19 @@ impl Root {
         guild_id: Option<Id>,
         cx: &mut Context<Self>,
     ) {
+        let end_date = self
+            .premium_subscription()
+            .and_then(|sub| {
+                sub.current_period_end
+                    .as_deref()
+                    .and_then(super::settings::billing::medium_date)
+            })
+            .unwrap_or_else(|| "the end of your billing period".to_owned());
         self.boost_cancel_modal = Some(BoostCancelModal::new(
             slot_id,
             guild_id,
-            "December 20, 2026".to_owned(),
-            "Dec 20, 2026".to_owned(),
+            end_date.clone(),
+            end_date,
         ));
         cx.notify();
     }
@@ -300,11 +308,17 @@ impl Root {
             return;
         };
         modal.busy = false;
-        if body["ok"] == true {
+        let (ok, inner) = super::unwrap_rest_response(body);
+        if ok {
             modal.error = None;
             modal.step = BoostCancelStep::Canceled;
+            self.refresh_boost_slots();
         } else {
-            modal.error = Some(dc_intl::t("5mlOCW").to_owned());
+            let msg = inner["message"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| dc_intl::t("5mlOCW"));
+            modal.error = Some(msg.to_owned());
         }
     }
 

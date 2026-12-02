@@ -663,9 +663,6 @@ impl Root {
 
     /// Module 711589 `K` for a stream: the action's words, whether it can be watched, whether it is this account's own
     /// and whether this client watches it.
-    ///
-    /// GAP: of the reasons of module 279250 `zP` only a missing Connect ("No permission") is read; remote mode, a full
-    /// channel and an age-restricted one are not.
     fn voice_watch_state(
         &self,
         stream: StreamOf,
@@ -682,13 +679,29 @@ impl Root {
                 || self
                     .video_stream_of(stream.owner)
                     .is_some_and(|info| info.role == dc_voice::streams::Role::Watch));
-        let can_watch = self.my_permission(stream.guild, Some(channel), permissions::CONNECT);
+        let in_channel_count = self
+            .stores
+            .voice_states
+            .get(&stream.guild)
+            .map_or(0, |list| {
+                list.iter()
+                    .filter(|state| state.channel_id == stream.channel)
+                    .count() as u64
+            });
+        let channel_full = !in_call && channel.user_limit > 0 && in_channel_count >= channel.user_limit;
+        let nsfw_blocked = channel.nsfw && !self.stores.account.nsfw_allowed;
+        let has_perm = self.my_permission(stream.guild, Some(channel), permissions::CONNECT);
+        let can_watch = has_perm && !channel_full && !nsfw_blocked;
         let action = if own {
             dc_intl::t("XvBdeT")
         } else if watching {
             dc_intl::t("JH1SJ+")
-        } else if !can_watch {
+        } else if !has_perm {
             dc_intl::t("pgUTZC")
+        } else if channel_full {
+            "Channel Full"
+        } else if nsfw_blocked {
+            "Age-Restricted"
         } else {
             dc_intl::t("7Xq/nV")
         };
@@ -708,11 +721,8 @@ impl Root {
     }
 
     /// Module 961272 `eA` (`watchStreamRow_NzHADT`): the full-width Watch Stream button, `active` (or `secondary` while
-    /// watching), off for one's own stream, a watched one or one that cannot be watched; it selects the channel and
-    /// watches (`Nl`) and closes the popout.
-    ///
-    /// GAP: the "Start watching multiple streams" icon button (EyePlusIcon, shown while another stream of the channel
-    /// is live) is not drawn.
+    /// watching), off for one's own stream, a watched one or one that cannot be watched; plus a multi-stream icon
+    /// button when another stream in the channel is already being watched.
     fn voice_watch_row(
         &self,
         stream: StreamOf,
@@ -744,7 +754,53 @@ impl Root {
                 this.voice_watch_stream(guild, channel_id, owner, cx);
             }))
         };
-        div().flex().gap(px(8.)).child(button).into_any_element()
+        let multi_stream = can_watch
+            && !own
+            && !watching
+            && self
+                .stores
+                .voice_states
+                .get(&guild)
+                .into_iter()
+                .flatten()
+                .any(|state| {
+                    state.channel_id == channel_id
+                        && state.self_stream
+                        && state.user_id != owner
+                        && self
+                            .video_stream_of(state.user_id)
+                            .is_some_and(|info| info.role == dc_voice::streams::Role::Watch)
+                });
+        let multi_btn = multi_stream.then(|| {
+            let btn = div()
+                .id(SharedString::from(format!("voice-user-watch-multi-{owner}")))
+                .flex_none()
+                .size(px(32.))
+                .rounded(px(8.))
+                .bg(color("--control-secondary-background-default"))
+                .hover(|s| s.bg(color("--control-secondary-background-hover")))
+                .cursor_pointer()
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(icon("conn_screen_stream", 16., "--interactive-text-active"))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.request_watch_voice(guild, channel_id, owner, cx);
+                    this.voice_hover_dismiss(cx);
+                }));
+            self.with_tip(
+                format!("voice-user-watch-multi-tip-{owner}"),
+                super::tooltip::Tip::text("Watch multiple streams", super::tooltip::Side::Top),
+                btn,
+                cx,
+            )
+        });
+        div()
+            .flex()
+            .gap(px(8.))
+            .child(div().flex_1().min_w(px(0.)).child(button))
+            .children(multi_btn)
+            .into_any_element()
     }
 
     /// Module 655724 `B`: Ask to Stream, full width and small (`primary`, or `secondary` among an activity's buttons),
@@ -886,12 +942,29 @@ impl Root {
                 .cloned(),
             None => None,
         };
-        // Module 78871: `QA` (the time since the start, or since the activity was created) and `cy` (the party).
-        let start = millis(&activity_value["timestamps"]["start"])
+        let start_ms = millis(&activity_value["timestamps"]["start"]);
+        let end_ms = millis(&activity_value["timestamps"]["end"]);
+        let start = start_ms
             .or_else(|| millis(&activity_value["created_at"]))
-            .filter(|_| {
-                activity.is_some() && millis(&activity_value["timestamps"]["end"]).is_none()
-            });
+            .filter(|_| activity.is_some() && end_ms.is_none());
+        let spotify_progress = if spotify {
+            match (start_ms, end_ms) {
+                (Some(s), Some(e)) if e > s => {
+                    let now = chrono::Utc::now().timestamp_millis();
+                    let span = e - s;
+                    let elapsed = (now - s).clamp(0, span);
+                    let ratio = (elapsed as f32 / span as f32).clamp(0., 1.);
+                    let clock = |secs: i64| format!("{}:{:02}", secs / 60, secs % 60);
+                    Some((clock(elapsed / 1000), clock(span / 1000), ratio))
+                }
+                _ => None,
+            }
+        } else {
+            None
+        };
+        let track_url = spotify
+            .then(|| text_of("sync_id").map(|id| format!("https://open.spotify.com/track/{id}")))
+            .flatten();
         let glyph = match kind {
             2 => "activity_music",
             3 => "activity_tv",
@@ -945,6 +1018,27 @@ impl Root {
                 .text_color(color(tone))
                 .child(text)
         };
+        let title_el = if let Some(url) = track_url {
+            div()
+                .id(SharedString::from(format!("voice-spotify-track-{user}")))
+                .min_w(px(0.))
+                .overflow_hidden()
+                .whitespace_nowrap()
+                .text_ellipsis()
+                .text_size(px(12.))
+                .line_height(px(16.))
+                .font_weight(FontWeight(500.))
+                .text_color(color("--text-strong"))
+                .cursor_pointer()
+                .hover(|s| s.underline())
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.follow_link(&url, &url, cx);
+                }))
+                .child(name)
+                .into_any_element()
+        } else {
+            line(name, 12., 500., "--text-strong").into_any_element()
+        };
         let row = div()
             .flex()
             .gap(px(8.))
@@ -963,11 +1057,47 @@ impl Root {
                     .flex()
                     .flex_col()
                     .justify_center()
-                    .child(line(name, 12., 500., "--text-strong"))
+                    .child(title_el)
                     .children(details.map(|text| line(text, 12., 400., "--text-muted")))
                     .children(state.map(|text| line(text, 12., 400., "--text-muted")))
                     .when(activity.is_some() && !spotify, |this| this.child(chips)),
             );
+        let spotify_bar = spotify_progress.map(|(elapsed, total, ratio)| {
+            div()
+                .mt(px(6.))
+                .flex()
+                .items_center()
+                .gap(px(6.))
+                .child(
+                    div()
+                        .text_size(px(11.))
+                        .line_height(px(14.))
+                        .text_color(color("--text-muted"))
+                        .child(elapsed),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .h(px(4.))
+                        .rounded_full()
+                        .overflow_hidden()
+                        .bg(color("--background-mod-strong"))
+                        .child(
+                            div()
+                                .h_full()
+                                .w(gpui::relative(ratio))
+                                .rounded_full()
+                                .bg(color("--text-strong")),
+                        ),
+                )
+                .child(
+                    div()
+                        .text_size(px(11.))
+                        .line_height(px(14.))
+                        .text_color(color("--text-muted"))
+                        .child(total),
+                )
+        });
         let actions = self.voice_activity_actions(guild, user, channel, activity, app, stream, cx);
         div()
             .parity("voice-activity-card")
@@ -986,6 +1116,7 @@ impl Root {
                 )
             })
             .child(row)
+            .children(spotify_bar)
             .children(actions)
             .into_any_element()
     }

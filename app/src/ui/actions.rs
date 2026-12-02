@@ -115,13 +115,19 @@ impl Root {
     }
 
     /// Records a reaction for the frecency list (`track` on `ef`).
-    pub(super) fn track_reaction(&mut self, surrogates: &str) {
-        let name = dc_tokens::emoji_data::EMOJIS
+    pub(super) fn track_reaction(&mut self, key: &str) {
+        let entry = dc_tokens::emoji_data::EMOJIS
             .iter()
-            .find(|emoji| emoji.surrogates == surrogates)
-            .map(|emoji| emoji.names[0].to_owned());
-        if let Some(name) = name {
-            self.reactions_used.push((name, now_ms()));
+            .find(|emoji| emoji.surrogates == key)
+            .map(|emoji| emoji.names[0].to_owned())
+            .or_else(|| key.parse::<u64>().ok().map(|_| key.to_owned()))
+            .or_else(|| {
+                super::menu::parse_reaction_route(key)
+                    .1
+                    .map(|id| id.to_string())
+            });
+        if let Some(entry) = entry {
+            self.reactions_used.push((entry, now_ms()));
         }
     }
 

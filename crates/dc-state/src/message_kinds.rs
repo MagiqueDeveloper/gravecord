@@ -158,10 +158,12 @@ pub fn presentation(message: &Message) -> Presentation {
                 Presentation::Nothing
             }
         }
-        // Handlers that need data the model does not carry (gifting prompt, guild space data, referral trial offer,
-        // lobby application) return `null` without it.
-        GIFTING_PROMPT | GUILD_SPACE_MESSAGE | PREMIUM_REFERRAL | NITRO_NOTIFICATION
-        | PREMIUM_GROUP_INVITE => Presentation::Nothing,
+        // Handlers rendered directly by the app as DM promo/gift/notification cards.
+        NITRO_NOTIFICATION | PREMIUM_REFERRAL | GIFTING_PROMPT | PREMIUM_GROUP_INVITE => {
+            Presentation::System
+        }
+        // Handlers that need data the model does not carry (guild space data, lobby application) return `null` without it.
+        GUILD_SPACE_MESSAGE => Presentation::Nothing,
         RECIPIENT_ADD
         | RECIPIENT_REMOVE
         | CALL
@@ -245,6 +247,45 @@ pub struct MessageExtra {
     /// `soundboard_sounds`: the sounds the message's soundmoji name, which a sent message draws them from (module
     /// 470020; the soundboard store is only asked for a message not yet sent).
     pub soundboard_sounds: Vec<MessageSound>,
+    /// `gift_info`: gift soundboard effect and emoji confetti attached to a custom gift message (module 383233).
+    pub gift_info: Option<MessageGiftInfo>,
+}
+
+/// Gift sound effect and emoji confetti metadata (`message.gift_info`, module 383233).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct MessageGiftInfo {
+    pub sound_id: Option<String>,
+    pub emoji_id: Option<String>,
+    pub emoji_name: Option<String>,
+}
+
+impl MessageGiftInfo {
+    pub fn from_value(value: &Value) -> Option<Self> {
+        if !value.is_object() {
+            return None;
+        }
+        let string = |v: &Value| {
+            v.as_str()
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .or_else(|| v.as_u64().map(|n| n.to_string()))
+        };
+        let sound_id = string(&value["sound_effect"]["id"])
+            .or_else(|| string(&value["sound_effect"]["sound_id"]));
+        let emoji_id = string(&value["emoji_confetti"]["id"]);
+        let emoji_name = value["emoji_confetti"]["name"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        if sound_id.is_none() && emoji_id.is_none() && emoji_name.is_none() {
+            return None;
+        }
+        Some(Self {
+            sound_id,
+            emoji_id,
+            emoji_name,
+        })
+    }
 }
 
 /// A sound a message carries for its soundmoji (`soundboard_sounds[]`, made a sound record by `N0` of module 807348:
@@ -376,6 +417,7 @@ impl MessageExtra {
                 .is_some_and(|components| !components.is_empty()),
             components: super::components::parse(&value["components"]),
             soundboard_sounds: MessageSound::list(&value["soundboard_sounds"]),
+            gift_info: MessageGiftInfo::from_value(&value["gift_info"]),
         }
     }
 }
@@ -933,6 +975,22 @@ mod tests {
     }
 
     #[test]
+    fn premium_dm_cards_present_as_system_messages() {
+        for kind in [
+            NITRO_NOTIFICATION,
+            PREMIUM_REFERRAL,
+            GIFTING_PROMPT,
+            PREMIUM_GROUP_INVITE,
+        ] {
+            assert_eq!(
+                presentation(&message(kind)),
+                Presentation::System,
+                "{kind}"
+            );
+        }
+    }
+
+    #[test]
     fn table_entries_without_a_handler_draw_nothing() {
         for kind in [22, 40, 42, 43, 55, 56, 57, 63, 66, 70, 99] {
             assert_eq!(
@@ -964,6 +1022,11 @@ mod tests {
                     USER_JOIN,
                     THREAD_CREATED,
                     FRIEND_REQUEST_ACCEPTED,
+                    // Cards drawn directly by the app rather than via system_line.
+                    NITRO_NOTIFICATION,
+                    PREMIUM_REFERRAL,
+                    GIFTING_PROMPT,
+                    PREMIUM_GROUP_INVITE,
                 ]
                 .contains(&kind)
             {
@@ -1184,5 +1247,42 @@ mod tests {
             found.is_empty(),
             "literal text in the line builder: {found:?}"
         );
+    }
+
+    #[test]
+    fn gift_info_parses_sound_and_confetti() {
+        let with_custom = serde_json::json!({
+            "gift_info": {
+                "sound_effect": { "id": 12345678901234567_u64 },
+                "emoji_confetti": { "id": "98765432109876543", "name": "party_blob" }
+            }
+        });
+        let extra = MessageExtra::from_value(&with_custom);
+        assert_eq!(
+            extra.gift_info,
+            Some(MessageGiftInfo {
+                sound_id: Some("12345678901234567".to_owned()),
+                emoji_id: Some("98765432109876543".to_owned()),
+                emoji_name: Some("party_blob".to_owned()),
+            })
+        );
+
+        let with_unicode = serde_json::json!({
+            "gift_info": {
+                "emoji_confetti": { "id": null, "name": "\u{1f389}" }
+            }
+        });
+        let extra = MessageExtra::from_value(&with_unicode);
+        assert_eq!(
+            extra.gift_info,
+            Some(MessageGiftInfo {
+                sound_id: None,
+                emoji_id: None,
+                emoji_name: Some("\u{1f389}".to_owned()),
+            })
+        );
+
+        let absent = serde_json::json!({ "gift_info": null });
+        assert_eq!(MessageExtra::from_value(&absent).gift_info, None);
     }
 }

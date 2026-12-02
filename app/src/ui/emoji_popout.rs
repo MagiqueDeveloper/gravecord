@@ -197,22 +197,80 @@ impl Root {
         }
     }
 
-    /// The picture at 48px (`size: "jumbo"`), from the images the message list already loaded.
+    /// The picture at 48px (`size: "jumbo"`), from message/reaction caches or requested on demand.
     fn emoji_picture(&self, kind: &Kind) -> AnyElement {
-        let key = match kind {
-            Kind::Standard(glyph) => format!("emoji:{glyph}"),
-            Kind::Custom { id, .. } => format!("custom:{id}"),
+        let animate = self.pref_on("animate_emojis", true) && !super::motion::reduced();
+        let (cache_key, image) = match kind {
+            Kind::Standard(glyph) => {
+                let key = format!("emoji:{glyph}");
+                let img = self.images.get(&key).cloned();
+                if img.is_none()
+                    && let Some(file) = dc_tokens::emoji_file(glyph)
+                {
+                    self.images.want(
+                        key.clone(),
+                        format!("{}/assets/{file}", dc_proto::pin::WEBAPP_ORIGIN),
+                    );
+                }
+                (key, img)
+            }
+            Kind::Custom { id, .. } => {
+                let animated_known = self
+                    .stores
+                    .guilds
+                    .iter()
+                    .flat_map(|g| g.emojis.iter())
+                    .find(|e| e.id == *id)
+                    .is_some_and(|e| e.animated);
+                let img = animate
+                    .then(|| self.images.get(&format!("custom-animated:{id}")))
+                    .flatten()
+                    .or_else(|| self.images.get(&format!("custom:{id}")))
+                    .or_else(|| self.images.get(&format!("emoji-id:{id}")))
+                    .cloned();
+                let key = if animated_known && animate {
+                    format!("custom-animated:{id}")
+                } else {
+                    format!("emoji-id:{id}")
+                };
+                if img.is_none() {
+                    self.images.want(
+                        key.clone(),
+                        super::media_image::custom_reaction_emoji_url(
+                            *id,
+                            animated_known,
+                            animate,
+                        ),
+                    );
+                }
+                (key, img)
+            }
         };
+        let scale = self.ui_scale.get().max(1.);
+        let pixels = (48. * scale).round().max(1.) as u32;
         div()
+            .relative()
             .size(px(48.))
             .mt(px(4.))
             .flex_none()
-            .children(
-                self.images
-                    .get(&key)
-                    .cloned()
-                    .map(|image| img(image).size(px(48.))),
-            )
+            .overflow_hidden()
+            .children(image.map(|image| {
+                if animate && super::gif_tiles::animated(image.bytes()) {
+                    self.media_tile_weak(
+                        &format!("emoji-popout-{cache_key}"),
+                        image,
+                        super::gif_tiles::TileLook {
+                            pixels: (pixels, pixels),
+                            radius: 0.,
+                            cover: false,
+                            post: None,
+                            wanted: true,
+                        },
+                    )
+                } else {
+                    img(image).size(px(48.)).into_any_element()
+                }
+            }))
             .into_any_element()
     }
 
@@ -624,7 +682,13 @@ impl Root {
                 section =
                     section.child(div().mt(px(4.)).flex().flex_wrap().items_center().children(
                         tiles.into_iter().map(|other| {
-                            let picture = self.images.get(&format!("custom:{}", other.id)).cloned();
+                            let picture = (self.pref_on("animate_emojis", true)
+                                && !super::motion::reduced())
+                            .then(|| self.images.get(&format!("custom-animated:{}", other.id)))
+                            .flatten()
+                            .or_else(|| self.images.get(&format!("custom:{}", other.id)))
+                            .or_else(|| self.images.get(&format!("emoji-id:{}", other.id)))
+                            .cloned();
                             let label = if other.require_colons {
                                 format!(":{}:", other.name)
                             } else {
@@ -699,13 +763,19 @@ impl Root {
                 ),
             );
         }
+        let animate_emoji = self.pref_on("animate_emojis", true);
         for other in others(&guild.emojis, id) {
-            let extension = if other.animated { "gif" } else { "webp" };
+            let key = if other.animated && animate_emoji {
+                format!("custom-animated:{}", other.id)
+            } else {
+                format!("custom:{}", other.id)
+            };
             self.request_image(
-                format!("custom:{}", other.id),
-                format!(
-                    "https://cdn.discordapp.com/emojis/{}.{extension}?size=48",
-                    other.id
+                key,
+                super::media_image::custom_reaction_emoji_url(
+                    other.id,
+                    other.animated,
+                    animate_emoji,
                 ),
             );
         }

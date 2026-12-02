@@ -65,6 +65,7 @@ pub(super) fn home_sidebar_scroll() -> gpui::ScrollHandle {
 impl Root {
     pub(super) fn select_home(&mut self, channel: Option<Id>) {
         let same_channel = channel == self.channel;
+        self.gift_menu_open = false;
         self.better_backreading_save_current();
         // `CHANNEL_SELECT` of module 578818: opening the system DM clears the urgent message flag.
         self.urgent_message_channel_selected(channel);
@@ -100,9 +101,14 @@ impl Root {
         if channel != self.channel {
             super::motion::arrival::clear();
             super::motion::reactions::clear();
+            self.picker = None;
+            self.plus_menu = false;
         }
         self.guild = None;
         self.channel = channel;
+        if channel.is_some() {
+            self.keys.pending_composer_focus = true;
+        }
         if !same_channel {
             self.pins_loading_more = false;
         }
@@ -440,8 +446,11 @@ impl Root {
                 .pt(px(1.))
                 .pl(px(9.))
                 .cursor_pointer()
-                .on_click(cx.listener(move |this, _, _, cx| {
+                .on_click(cx.listener(move |this, _, window, cx| {
                     this.select_home(Some(id));
+                    if this.composer_reachable() {
+                        this.focus_composer(window, cx);
+                    }
                     cx.notify();
                 }))
                 .children(look.pill.then(|| unread_pill(look.dimmed)))

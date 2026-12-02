@@ -149,12 +149,12 @@ contributed to the two projects:
 - [Equicord](https://github.com/Equicord/Equicord): Copyright (c) Equicord contributors (a fork of Vencord),
   GPL-3.0-or-later.
 
-**Coverage:** 329 plugins are ported. 17 more are things gravecord-macOS already does without a plugin, and 1 is
+**Coverage:** 328 plugins are ported. 17 more are things gravecord-macOS already does without a plugin, and 1 is
 planned and not listed here. [PLUGINS.md](PLUGINS.md) has the full status table, with each plugin's source and settings.
 Plugin names are the ones the Plugins page shows. Plugins marked † can reach a site outside Discord once turned on; [PRIVACY.md](PRIVACY.md) says what each one sends.
 
 <details>
-<summary><b>The 329 ported plugins</b></summary>
+<summary><b>The 328 ported plugins</b></summary>
 
 | Plugin | From | Authors | What it does |
 | - | - | - | - |
@@ -408,7 +408,6 @@ Plugin names are the ones the Plugins page shows. Plugins marked † can reach a
 | ShowAllMessageButtons | Vencord | Nuckyz | Shows every message button without holding Shift. |
 | ShowBadgesInChat | Equicord | Inbestigator, KrystalSkull | Renders Discord profile flag badges and cached Nitro badges beside message authors in chat headers. |
 | ShowConnections | Vencord | TheKodeToad | Shows people's connected accounts as icons in profiles. |
-| ShowHiddenChannels | Vencord | BigDuck, Average React Enjoyer, D3SOX, V, Nuckyz, Nickyux, rini, Oggetto | Keeps hidden server channels visible in the sidebar with lock/eye styles and a channel details view. |
 | ShowHiddenThings | Vencord | Dolfies | Shows timeout clocks, paused invites and Open in Mod View without moderator permissions. |
 | ShowMessageEmbeds | Equicord | Suffocate | Adds message context actions to unfurl missing embeds or hide embeds locally. |
 | ShowMeYourName | Equicord | Riolubruh, Kyuuhachi, Grzesiek11 | Displays customizable templates of custom, friend, server, display, and usernames across chat and lists. |

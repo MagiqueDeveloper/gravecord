@@ -37,8 +37,7 @@ pub(crate) const GIFT_BOX_KEY: &str = "gift-box:";
 /// The key of a listing's thumbnail: `gift-thumb:{sku}`.
 const THUMB_KEY: &str = "gift-thumb:";
 
-/// `STANDARD_BOX` of `o2` (module 682901) and its two files (modules 567091 and 598683, chosen by module 446263).
-const STANDARD_BOX: u64 = 4;
+/// `STANDARD_BOX_IDLE` / `STANDARD_BOX_LOOP` (modules 567091 and 598683, chosen by module 446263).
 const STANDARD_BOX_IDLE: &str = "https://cdn.discordapp.com/assets/content/c1363a4c21c7694c37c11fd80a6b2a78caa1632059dbbadb88c08e1fc5501fbc.lottiejson";
 const STANDARD_BOX_LOOP: &str = "https://cdn.discordapp.com/assets/content/13050a4f904230e1617429a7f6f42ab959e81a99c099d4542eb43af9beb612d2.lottiejson";
 /// `SOCIAL_LAYER_GAME_ITEM` of the product lines (`EZt`, module 652215): `bF` of module 871123.
@@ -427,21 +426,19 @@ impl Root {
         }
     }
 
-    /// A card's pictures: the box file of a styled gift, else the listing's thumbnail at 600 (`YE` of module 371794:
-    /// `app-assets/{application}/store/{thumbnail}.webp?size=600`).
+    /// A card's pictures: the box file of any styled gift (falling back to Standard Box assets), else the
+    /// listing's thumbnail at 600 (`YE` of module 371794: `app-assets/{application}/store/{thumbnail}.webp?size=600`).
     fn request_gift_art(&mut self, code: &str) {
         let Some(gift) = self.stores.gift_code(code).cloned() else {
             return;
         };
         if let Some(style) = gift.gift_style {
-            if style == STANDARD_BOX {
-                let (state, url) = if gift.redeemed {
-                    ("loop", STANDARD_BOX_LOOP)
-                } else {
-                    ("idle", STANDARD_BOX_IDLE)
-                };
-                self.request_image(format!("{GIFT_BOX_KEY}{style}:{state}"), url.to_owned());
-            }
+            let (state, url) = if gift.redeemed {
+                ("loop", STANDARD_BOX_LOOP)
+            } else {
+                ("idle", STANDARD_BOX_IDLE)
+            };
+            self.request_image(format!("{GIFT_BOX_KEY}{style}:{state}"), url.to_owned());
             return;
         }
         let Some(sku) = self.stores.gift_sku(&gift.sku_id).cloned() else {
@@ -643,9 +640,15 @@ impl Root {
             Card::Tile(tile) => {
                 let code_owned = code.to_owned();
                 let channel = message.channel_id;
+                let custom_message = (message.kind == dc_state::message_kinds::CUSTOM_GIFT
+                    && !message.content.trim().is_empty())
+                .then(|| message.content.trim().to_owned());
+                let gift_info = message.extra.gift_info.clone();
                 let button = tile.button.clone().map(|button| {
                     let promotion = tile.promotion;
                     let code = code_owned.clone();
+                    let custom_msg = custom_message.clone();
+                    let gift_meta = gift_info.clone();
                     self.gift_card_button(
                         format!("gift-accept-{code_owned}"),
                         button.text,
@@ -659,7 +662,13 @@ impl Root {
                                     cx,
                                 );
                             } else {
-                                this.open_gift_accept(&code, Some(channel), cx);
+                                this.open_gift_accept_with_context(
+                                    &code,
+                                    Some(channel),
+                                    custom_msg.clone(),
+                                    gift_meta.clone(),
+                                    cx,
+                                );
                             }
                         },
                         cx,
@@ -860,22 +869,30 @@ impl Root {
             .into_any_element()
     }
 
-    /// `handleAccept`: the accept dialog (module 499454 opening module 935263), with the card's channel (none from a
-    /// `/gifts/<code>` link).
+    /// `handleAccept`: the accept dialog (module 499454 opening module 935263, or module 173971 for
+    /// `SOCIAL_LAYER_GAME_ITEM`), with the card's channel and optional custom gift metadata.
     pub(super) fn open_gift_accept(
         &mut self,
         code: &str,
         channel: Option<dc_state::Id>,
         cx: &mut Context<Self>,
     ) {
-        let Some(gift) = self.stores.gift_code(code) else {
+        self.open_gift_accept_with_context(code, channel, None, None, cx);
+    }
+
+    pub(super) fn open_gift_accept_with_context(
+        &mut self,
+        code: &str,
+        channel: Option<dc_state::Id>,
+        custom_message: Option<String>,
+        gift_info: Option<dc_state::message_kinds::MessageGiftInfo>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(gift) = self.stores.gift_code(code).cloned() else {
             return;
         };
-        let sku_name = self
-            .stores
-            .gift_sku(&gift.sku_id)
-            .map(|sku| sku.name.clone())
-            .unwrap_or_default();
+        let sku = self.stores.gift_sku(&gift.sku_id).cloned();
+        let sku_name = sku.as_ref().map(|s| s.name.clone()).unwrap_or_default();
         let sender = gift
             .user_id
             .as_deref()
@@ -887,8 +904,35 @@ impl Root {
                     .or_else(|| self.stores.gift_gifter(user).map(|g| g.username.clone()))
             })
             .unwrap_or_default();
-        let gift = Gift::from_store(gift, &sku_name, &sender);
-        self.settings_extra.gift.modal = Some(Modal::new(gift, channel));
+        if sku.as_ref().and_then(|s| s.product_line) == Some(SOCIAL_LAYER_GAME_ITEM) {
+            let app_name = self
+                .stores
+                .gift_store_listing(&gift.sku_id)
+                .and_then(|l| l.tagline.clone())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "Game".to_owned());
+            let exhausted = gift.uses >= gift.max_uses || gift.redeemed;
+            self.open_game_gift_redeem(
+                code.to_owned(),
+                sku_name,
+                app_name,
+                sender,
+                channel,
+                custom_message,
+                exhausted,
+                cx,
+            );
+            return;
+        }
+        self.request_gift_art(code);
+        let gift = Gift::from_store(&gift, &sku_name, &sender);
+        self.settings_extra.gift.modal = Some(Modal::with_context(
+            gift,
+            channel,
+            custom_message,
+            gift_info,
+            None,
+        ));
         cx.notify();
     }
 }

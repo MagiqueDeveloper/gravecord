@@ -71,13 +71,22 @@ mod trinkets;
 
 pub(super) const NITRO_PREFIX: &str = "nitro:";
 const PLANS_KEY: &str = "nitro:plans:";
-const SOURCES_KEY: &str = "nitro:sources";
+pub(super) const SOURCES_KEY: &str = "nitro:sources";
 const COUNTRY_CODE_KEY: &str = "nitro:country-code";
 #[cfg(not(feature = "capture"))]
 const BILLING_HANDOFF_KEY: &str = "nitro:billing-handoff";
 const SUBSCRIPTIONS_KEY: &str = "nitro:subscriptions";
 const PAYMENTS_KEY: &str = "nitro:payments";
 const GIFT_CODES_KEY: &str = "nitro:gift-codes";
+pub(super) const GIFTABLE_ENTITLEMENTS_KEY: &str = "nitro:entitlements-gifts";
+pub(super) const OUTBOUND_PROMOTIONS_KEY: &str = "nitro:outbound-promotions";
+pub(super) const ENTITLEMENTS_KEY: &str = "nitro:entitlements";
+pub(super) const BOOST_SLOTS_KEY: &str = "nitro:boost-slots";
+pub(super) const BOOST_SUBS_KEY: &str = "nitro:boost-subs";
+pub(super) const GIFT_CODE_CREATE_KEY: &str = "nitro:gift-code:create";
+pub(super) const GIFT_CODE_REVOKE_PREFIX: &str = "nitro:gift-code:revoke:";
+pub(super) const PURCHASE_PREVIEW_KEY: &str = "nitro:purchase:preview";
+pub(super) const PURCHASE_SUBMIT_KEY: &str = "nitro:purchase:submit";
 
 /// `font-family` of the `nitro-md` text variants.
 pub(super) const NITRO_FONT: &str = "ABC Ginto Discord Nord";
@@ -179,6 +188,11 @@ pub(crate) struct NitroState {
     pub(super) billing_requested: bool,
     pub(super) payments: Option<Value>,
     pub(super) gift_codes: Option<Value>,
+    pub(super) giftable_entitlements: Option<Value>,
+    pub(super) outbound_promotions: Option<Value>,
+    pub(super) entitlements: Option<Value>,
+    pub(super) boost_slots: Option<Value>,
+    pub(super) boost_subscriptions: Option<Value>,
     pub(super) scroll: ScrollHandle,
     /// The last offset the page was drawn at, so a scroll redraws the nav bar and the floating bar.
     seen: Rc<Cell<f32>>,
@@ -228,10 +242,15 @@ impl Default for NitroState {
             billing_requested: false,
             payments: None,
             gift_codes: None,
+            giftable_entitlements: None,
+            outbound_promotions: None,
+            entitlements: None,
+            boost_slots: None,
+            boost_subscriptions: None,
             scroll: ScrollHandle::new(),
             seen: Rc::new(Cell::new(f32::NAN)),
             nitro_yearly: Some(true),
-            basic_yearly: None,
+            basic_yearly: Some(true),
             purchase: None,
             #[cfg(not(feature = "capture"))]
             handoff: None,
@@ -745,6 +764,11 @@ impl Root {
             ),
             (PAYMENTS_KEY, "/users/@me/billing/payments?limit=20"),
             (GIFT_CODES_KEY, "/users/@me/entitlements/gift-codes"),
+            (GIFTABLE_ENTITLEMENTS_KEY, "/users/@me/entitlements/gifts"),
+            (OUTBOUND_PROMOTIONS_KEY, "/outbound-promotions"),
+            (ENTITLEMENTS_KEY, "/users/@me/entitlements?exclude_ended=true"),
+            (BOOST_SLOTS_KEY, "/users/@me/guilds/premium/subscription-slots"),
+            (BOOST_SUBS_KEY, "/users/@me/guilds/premium/subscriptions"),
             ("user-offer", "/users/@me/billing/user-offer"),
             // Module 579245 (`589152.b`): Nitro friends / affinity social proof banner.
             ("nitro:affinity", "/users/@me/billing/nitro-affinity"),
@@ -756,6 +780,63 @@ impl Root {
                 body: None,
             });
         }
+    }
+
+    pub(in crate::ui) fn refresh_subscriptions(&mut self) {
+        let _ = self.requests.send(Request::Rest {
+            key: Some(SUBSCRIPTIONS_KEY.to_owned()),
+            method: reqwest::Method::GET,
+            route: "/users/@me/billing/subscriptions?sync_level=1".to_owned(),
+            body: None,
+        });
+    }
+
+    pub(in crate::ui) fn refresh_payments(&mut self) {
+        let _ = self.requests.send(Request::Rest {
+            key: Some(PAYMENTS_KEY.to_owned()),
+            method: reqwest::Method::GET,
+            route: "/users/@me/billing/payments?limit=20".to_owned(),
+            body: None,
+        });
+    }
+
+    pub(in crate::ui) fn refresh_gift_inventory(&mut self) {
+        let _ = self.requests.send(Request::Rest {
+            key: Some(GIFT_CODES_KEY.to_owned()),
+            method: reqwest::Method::GET,
+            route: "/users/@me/entitlements/gift-codes".to_owned(),
+            body: None,
+        });
+        let _ = self.requests.send(Request::Rest {
+            key: Some(GIFTABLE_ENTITLEMENTS_KEY.to_owned()),
+            method: reqwest::Method::GET,
+            route: "/users/@me/entitlements/gifts".to_owned(),
+            body: None,
+        });
+    }
+
+    pub(in crate::ui) fn refresh_entitlements(&mut self) {
+        let _ = self.requests.send(Request::Rest {
+            key: Some(ENTITLEMENTS_KEY.to_owned()),
+            method: reqwest::Method::GET,
+            route: "/users/@me/entitlements?exclude_ended=true".to_owned(),
+            body: None,
+        });
+    }
+
+    pub(in crate::ui) fn refresh_boost_slots(&mut self) {
+        let _ = self.requests.send(Request::Rest {
+            key: Some(BOOST_SLOTS_KEY.to_owned()),
+            method: reqwest::Method::GET,
+            route: "/users/@me/guilds/premium/subscription-slots".to_owned(),
+            body: None,
+        });
+        let _ = self.requests.send(Request::Rest {
+            key: Some(BOOST_SUBS_KEY.to_owned()),
+            method: reqwest::Method::GET,
+            route: "/users/@me/guilds/premium/subscriptions".to_owned(),
+            body: None,
+        });
     }
 
     /// Re-fetches saved payment sources (and country code if still unset) after a browser billing handoff.
@@ -840,11 +921,57 @@ impl Root {
                 self.nitro.sources = Some(report["body"].clone());
                 self.request_payment_source_art();
                 self.shop_checkout_sources_updated(cx);
+                self.nitro_purchase_sources_updated(cx);
             }
         } else if key == GIFT_CODES_KEY {
             if report["ok"] == true {
                 self.nitro.gift_codes = Some(report["body"].clone());
             }
+        } else if key == GIFTABLE_ENTITLEMENTS_KEY {
+            if report["ok"] == true {
+                self.nitro.giftable_entitlements = Some(report["body"].clone());
+            }
+        } else if key == OUTBOUND_PROMOTIONS_KEY {
+            if report["ok"] == true {
+                self.nitro.outbound_promotions = Some(report["body"].clone());
+            }
+        } else if key == ENTITLEMENTS_KEY {
+            if report["ok"] == true {
+                self.nitro.entitlements = Some(report["body"].clone());
+            }
+        } else if key == BOOST_SLOTS_KEY {
+            if report["ok"] == true {
+                self.nitro.boost_slots = Some(report["body"].clone());
+            }
+        } else if key == BOOST_SUBS_KEY {
+            if report["ok"] == true {
+                self.nitro.boost_subscriptions = Some(report["body"].clone());
+            }
+        } else if key == GIFT_CODE_CREATE_KEY {
+            if report["ok"] == true {
+                self.show_success_toast("Gift link generated!".to_owned(), cx);
+                self.refresh_gift_inventory();
+            } else {
+                let msg = report["body"]["message"]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("Failed to generate gift link.");
+                self.put_app_toast(msg.to_owned(), false, cx);
+            }
+        } else if key.starts_with(GIFT_CODE_REVOKE_PREFIX) {
+            if report["ok"] == true {
+                self.show_success_toast("Gift link revoked.".to_owned(), cx);
+                self.refresh_gift_inventory();
+            } else {
+                let msg = report["body"]["message"]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("Failed to revoke gift link.");
+                self.put_app_toast(msg.to_owned(), false, cx);
+            }
+        } else if key == PURCHASE_PREVIEW_KEY || key == PURCHASE_SUBMIT_KEY {
+            self.nitro_purchase_fetched(key, &report, cx);
+            return;
         } else if key == PAYMENTS_KEY {
             if report["ok"] == true {
                 self.nitro.payments = Some(report["body"].clone());

@@ -181,6 +181,62 @@ impl Root {
         message: &Message,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
+        let content_or = |fallback: String| -> String {
+            let trimmed = message.content.trim();
+            if trimmed.is_empty() {
+                fallback
+            } else {
+                message.content.clone()
+            }
+        };
+        let card = match message.kind {
+            message_kinds::NITRO_NOTIFICATION => Some(self.premium_dm_card(
+                format!("nitro-notification-{}", message.id),
+                "bell",
+                message.content.clone(),
+                "nitro_wheel",
+                dc_intl::t!("Y2WKTl"),
+                |this, _, cx| this.open_purchase(false, cx),
+                cx,
+            )),
+            message_kinds::PREMIUM_REFERRAL => Some(self.premium_dm_card(
+                format!("premium-referral-{}", message.id),
+                "gift",
+                content_or(format!(
+                    "{} invited you to try Discord Nitro",
+                    self.guild_display_name(&message.author)
+                )),
+                "gift",
+                "Redeem Trial",
+                |this, _, cx| this.open_nitro(cx),
+                cx,
+            )),
+            message_kinds::GIFTING_PROMPT => Some(self.premium_dm_card(
+                format!("gifting-prompt-{}", message.id),
+                "gift",
+                content_or("Celebrate with a Nitro gift!".to_owned()),
+                "gift",
+                dc_intl::tr("Send Gift"),
+                |this, _, cx| this.open_purchase(true, cx),
+                cx,
+            )),
+            message_kinds::PREMIUM_GROUP_INVITE => Some(self.premium_dm_card(
+                format!("premium-group-invite-{}", message.id),
+                "nitro_wheel",
+                content_or(format!(
+                    "{} invited you to a Nitro Family Plan",
+                    self.guild_display_name(&message.author)
+                )),
+                "nitro_wheel",
+                "View Plan",
+                |this, _, cx| this.open_nitro(cx),
+                cx,
+            )),
+            _ => None,
+        };
+        if let Some(card) = card {
+            return Some(card);
+        }
         let line = message_kinds::system_line(message, &self.line_context())?;
         // `.mentioned` (524434): the warning tint with a 2px warning bar, as on an ordinary message that mentions
         // this account (the poll-result line names its author).
@@ -226,6 +282,102 @@ impl Root {
                 )
                 .into_any_element(),
         )
+    }
+
+    /// NITRO_NOTIFICATION (48), PREMIUM_REFERRAL (35), GIFTING_PROMPT (50), and PREMIUM_GROUP_INVITE (64):
+    /// bell/gift/nitro icon in the gutter and a DM card (`--background-mod-normal`, 8px corners, 16px inside) with
+    /// the Nitro badge line and action button on the right.
+    #[allow(clippy::too_many_arguments)]
+    fn premium_dm_card(
+        &self,
+        id: String,
+        gutter_icon: &'static str,
+        headline: String,
+        button_icon: &'static str,
+        button_label: impl Into<SharedString>,
+        on_click: impl Fn(&mut Self, &mut gpui::Window, &mut Context<Self>) + 'static,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let pink = "--premium-nitro-pink-light";
+        let button_label: SharedString = button_label.into();
+        let button = div()
+            .id(SharedString::from(id))
+            .flex_none()
+            .h(px(32.))
+            .px(px(16.))
+            .rounded(px(8.))
+            .bg(gpui::linear_gradient(
+                90.,
+                gpui::linear_color_stop(color("--expressive-gradient-nitro-pink-start"), 0.),
+                gpui::linear_color_stop(color("--expressive-gradient-nitro-pink-end"), 1.),
+            ))
+            .cursor_pointer()
+            .flex()
+            .items_center()
+            .gap(px(4.))
+            .text_size(px(14.))
+            .line_height(px(16.))
+            .font_weight(FontWeight(500.))
+            .text_color(color("--white"))
+            .child(icon(button_icon, 16., "--white"))
+            .child(button_label)
+            .on_click(cx.listener(move |this, _, window, cx| on_click(this, window, cx)));
+        let card = div()
+            .flex_grow(1.)
+            .flex()
+            .items_center()
+            .p(px(16.))
+            .rounded(px(8.))
+            .bg(color("--background-mod-normal"))
+            .text_color(color("--text-strong"))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.))
+                    .child(
+                        div()
+                            .text_size(px(14.))
+                            .line_height(px(18.))
+                            .font_weight(FontWeight(500.))
+                            .child(headline),
+                    )
+                    .child(
+                        div()
+                            .mt(px(2.))
+                            .flex()
+                            .items_center()
+                            .child(icon("nitro_wheel", 12., pink))
+                            .child(
+                                div()
+                                    .ml(px(4.))
+                                    .text_size(px(12.))
+                                    .line_height(px(16.))
+                                    .font_weight(FontWeight(500.))
+                                    .text_color(color(pink))
+                                    .child(dc_intl::t!("BMw+7I")),
+                            ),
+                    ),
+            )
+            .child(div().ml(px(24.)).pt(px(2.)).child(button));
+        div()
+            .relative()
+            .pl(px(72.))
+            .pr(px(24.))
+            .py(px(2.))
+            .child(
+                div()
+                    .absolute()
+                    .left(px(0.))
+                    .top(px(4.))
+                    .w(px(72.))
+                    .h(px(22.))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(icon(gutter_icon, 16., pink)),
+            )
+            .child(div().pt(px(12.)).child(card))
+            .into_any_element()
     }
 
     /// The text of a line: words that wrap, names that open the profile, then the time (`T.A`'s timestamp) and the
@@ -415,16 +567,30 @@ impl Root {
         user: &dc_state::User,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let name = self.guild_display_name(user);
+        self.system_username_in(key, self.guild, user, cx)
+    }
+
+    pub(super) fn system_username_in(
+        &self,
+        key: String,
+        guild_id: Option<dc_state::Id>,
+        user: &dc_state::User,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let name = self.guild_display_name_in(guild_id, user);
         self.profile_trigger(
             key.clone(),
             user.id,
             div()
                 .id(SharedString::from(format!("system-user-{key}")))
                 .font_weight(FontWeight(500.))
-                .text_color(self.guild_author_color(user.id, "--interactive-text-active"))
+                .text_color(self.guild_author_color_for(
+                    guild_id,
+                    user.id,
+                    "--interactive-text-active",
+                ))
                 .hover(|style| style.underline())
-                .child(self.role_named(user, name)),
+                .child(self.role_named_in(guild_id, user, name)),
             cx,
         )
     }

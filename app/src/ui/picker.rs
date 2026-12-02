@@ -520,7 +520,7 @@ impl Root {
         cx.notify();
     }
 
-    fn emoji_lookup(&self, key: &str) -> Option<Item> {
+    pub(super) fn emoji_lookup(&self, key: &str) -> Option<Item> {
         if let Ok(id) = key.parse::<u64>() {
             if let Some(emoji) = self
                 .stores

@@ -2765,6 +2765,7 @@ impl Root {
                 )
                 .on_click(cx.listener(move |this, _, _, cx| {
                     cx.stop_propagation();
+                    this.full_profile = None;
                     if gift_cta {
                         this.shop_open_gift(&sku_cta, Some(user), cx);
                     } else {

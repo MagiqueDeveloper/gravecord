@@ -93,6 +93,7 @@ impl Root {
         image_uri: String,
         image: Arc<gpui::Image>,
         stem: &str,
+        avatar_id: Option<String>,
         cx: &mut Context<Self>,
     ) {
         let target = if banner {
@@ -108,6 +109,7 @@ impl Root {
                 picked: Picked {
                     image_uri,
                     description: Some(description(stem, target)),
+                    avatar_id: (!banner).then_some(avatar_id).flatten(),
                 },
                 image,
             })

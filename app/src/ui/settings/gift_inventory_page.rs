@@ -7,12 +7,15 @@
 
 use super::Root;
 use crate::net::Request;
+use crate::ui::gift_ready::{GiftInterval, GiftReadyModal};
 use crate::ui::nitro::art_key;
 use crate::ui::{color, icon};
 use gpui::{
-    AnyElement, ClipboardItem, Context, FontWeight, IntoElement, deferred, div, img,
+    AnyElement, ClipboardItem, Context, FontWeight, IntoElement, SharedString, deferred, div, img,
     linear_color_stop, linear_gradient, prelude::*, px, rgb, rgba,
 };
+use serde_json::{Value, json};
+use std::collections::BTreeMap;
 
 /// REST key prefix for claiming a recurring partner reward (module 116011).
 pub(in crate::ui) const PARTNER_REWARD_CLAIM_PREFIX: &str = "partner-reward-claim:";
@@ -154,49 +157,449 @@ impl Root {
     }
 
     fn purchased_gifts_body(&self, cx: &mut Context<Self>) -> AnyElement {
-        let none = self
+        let gift_sku_name = |sku_id: &str| -> String {
+            if let Some(prod) = self.shop_product(sku_id)
+                && !prod.name.is_empty()
+            {
+                return prod.name;
+            }
+            match sku_id {
+                "978380684370378762" => "Nitro Basic".to_owned(),
+                "521846918637420545" => "Nitro Classic".to_owned(),
+                "521847234246082599" => "Nitro".to_owned(),
+                "590663762298667008" => "Server Boost".to_owned(),
+                _ => "Discord Gift".to_owned(),
+            }
+        };
+
+        let codes: Vec<&Value> = self
             .nitro
             .gift_codes
             .as_ref()
-            .is_none_or(|body| body.as_array().is_some_and(|rows| rows.is_empty()));
-        if !none {
-            return div().h(px(152.1)).into_any_element();
+            .and_then(|v| v.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter(|row| !row["revoked"].as_bool().unwrap_or(false))
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        let mut giftable_groups: BTreeMap<(String, Option<String>), (String, usize)> =
+            BTreeMap::new();
+        for ent in self
+            .nitro
+            .giftable_entitlements
+            .as_ref()
+            .and_then(|v| v.as_array())
+            .into_iter()
+            .flatten()
+        {
+            if ent["consumed"].as_bool().unwrap_or(false) {
+                continue;
+            }
+            let sku_id = ent["sku_id"].as_str().unwrap_or_default().to_owned();
+            if sku_id.is_empty() {
+                continue;
+            }
+            let plan_id = ent["subscription_plan_id"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+            let title = ent["sku"]["name"]
+                .as_str()
+                .or_else(|| ent["subscription_plan"]["name"].as_str())
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .unwrap_or_else(|| gift_sku_name(&sku_id));
+            giftable_groups
+                .entry((sku_id, plan_id))
+                .and_modify(|(_, count)| *count += 1)
+                .or_insert((title, 1));
         }
-        div()
-            .h(px(152.1))
-            .pt(px(47.))
-            .flex()
-            .flex_col()
-            .items_center()
-            .child(text(
-                dc_intl::tr("There are no gifts."),
-                24.,
-                28.,
-                400.,
-                "--text-default",
-            ))
-            .child(
+
+        let promos: Vec<&Value> = self
+            .nitro
+            .outbound_promotions
+            .as_ref()
+            .and_then(|v| v.as_array())
+            .map(|arr| arr.iter().collect())
+            .unwrap_or_default();
+
+        let hide_links = self.streamer_hides_personal();
+
+        if codes.is_empty() && giftable_groups.is_empty() && promos.is_empty() {
+            return div()
+                .h(px(152.1))
+                .pt(px(47.))
+                .flex()
+                .flex_col()
+                .items_center()
+                .child(text(
+                    dc_intl::tr("There are no gifts."),
+                    24.,
+                    28.,
+                    400.,
+                    "--text-default",
+                ))
+                .child(
+                    div()
+                        .mt(px(9.))
+                        .flex()
+                        .text_size(px(16.))
+                        .line_height(px(20.))
+                        .text_color(color("--text-muted"))
+                        .child("Feeling generous? Give someone the gift of ")
+                        .child(
+                            div()
+                                .id("gifts-nitro-link")
+                                .cursor_pointer()
+                                .text_color(color("--text-link"))
+                                .child(dc_intl::tr("Nitro"))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.close_settings(cx);
+                                    this.open_nitro(cx);
+                                })),
+                        )
+                        .child(" and make their day!"),
+                )
+                .into_any_element();
+        }
+
+        let mut list = div().w(px(696.)).pt(px(12.)).flex().flex_col().gap(px(10.));
+
+        for (idx, ((sku_id, plan_id), (title, count))) in giftable_groups.into_iter().enumerate() {
+            let sku_req = sku_id.clone();
+            let plan_req = plan_id.clone();
+            list = list.child(
                 div()
-                    .mt(px(9.))
+                    .id(SharedString::from(format!("gift-entitlement-row-{idx}")))
+                    .p(px(14.))
+                    .rounded(px(8.))
+                    .border_1()
+                    .border_color(color("--border-subtle"))
+                    .bg(color("--background-surface-high"))
                     .flex()
-                    .text_size(px(16.))
-                    .line_height(px(20.))
-                    .text_color(color("--text-muted"))
-                    .child("Feeling generous? Give someone the gift of ")
+                    .items_center()
+                    .justify_between()
+                    .gap(px(12.))
                     .child(
                         div()
-                            .id("gifts-nitro-link")
-                            .cursor_pointer()
-                            .text_color(color("--text-link"))
-                            .child(dc_intl::tr("Nitro"))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.close_settings(cx);
-                                this.open_nitro(cx);
-                            })),
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.))
+                            .child(text(
+                                format!("{count}x Unredeemed {title}"),
+                                15.,
+                                20.,
+                                600.,
+                                "--text-strong",
+                            ))
+                            .child(text(
+                                "Ready to generate a shareable gift link",
+                                12.,
+                                16.,
+                                400.,
+                                "--text-muted",
+                            )),
                     )
-                    .child(" and make their day!"),
-            )
-            .into_any_element()
+                    .child(
+                        div()
+                            .id(SharedString::from(format!("gift-generate-link-{idx}")))
+                            .h(px(34.))
+                            .px(px(14.))
+                            .rounded(px(6.))
+                            .bg(color("--control-primary-background-default"))
+                            .hover(|s| s.bg(color("--control-primary-background-hover")))
+                            .cursor_pointer()
+                            .flex()
+                            .items_center()
+                            .text_size(px(13.))
+                            .font_weight(FontWeight(600.))
+                            .text_color(color("--white"))
+                            .child("Generate Gift Link")
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                let mut body = json!({ "sku_id": sku_req });
+                                if let Some(ref pid) = plan_req {
+                                    body["subscription_plan_id"] = json!(pid);
+                                }
+                                let _ = this.requests.send(Request::Rest {
+                                    key: Some(crate::ui::nitro::GIFT_CODE_CREATE_KEY.to_owned()),
+                                    method: reqwest::Method::POST,
+                                    route: "/users/@me/entitlements/gift-codes".to_owned(),
+                                    body: Some(body),
+                                });
+                                cx.notify();
+                            })),
+                    ),
+            );
+        }
+
+        for (idx, row) in codes.into_iter().enumerate() {
+            let code = row["code"].as_str().unwrap_or_default().to_owned();
+            if code.is_empty() {
+                continue;
+            }
+            let sku_id = row["sku_id"].as_str().unwrap_or_default();
+            let plan = &row["subscription_plan"];
+            let title = row["store_listing"]["sku"]["name"]
+                .as_str()
+                .or_else(|| plan["name"].as_str())
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .unwrap_or_else(|| gift_sku_name(sku_id));
+            let uses = row["uses"].as_u64().unwrap_or(0);
+            let max_uses = row["max_uses"].as_u64().unwrap_or(1);
+            let claimed = uses >= max_uses;
+            let plan_id = row["subscription_plan_id"].as_str().unwrap_or_default();
+            let interval = if plan["interval"].as_u64() == Some(2)
+                || plan_id == "511651885459963904"
+                || plan_id == "1024422698568122368"
+            {
+                GiftInterval::Year
+            } else {
+                GiftInterval::Month
+            };
+            let interval_count = plan["interval_count"].as_u64().unwrap_or(1).max(1);
+            let full_url = format!("https://discord.gift/{code}");
+            let display_url = if hide_links {
+                dc_intl::t("0RLn47").to_owned()
+            } else {
+                full_url.clone()
+            };
+            let code_copy = full_url;
+            let code_send = code.clone();
+            let title_send = title.clone();
+            let code_revoke = code.clone();
+
+            list = list.child(
+                div()
+                    .id(SharedString::from(format!("gift-inventory-code-{idx}")))
+                    .p(px(14.))
+                    .rounded(px(8.))
+                    .border_1()
+                    .border_color(color("--border-subtle"))
+                    .bg(color("--background-surface-high"))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(12.))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .gap(px(4.))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(8.))
+                                    .child(text(title, 15., 20., 600., "--text-strong"))
+                                    .child(text(
+                                        format!("{uses}/{max_uses} claimed"),
+                                        12.,
+                                        16.,
+                                        500.,
+                                        if claimed {
+                                            "--text-muted"
+                                        } else {
+                                            "--text-feedback-positive"
+                                        },
+                                    )),
+                            )
+                            .child(text(display_url, 12., 16., 400., "--text-muted")),
+                    )
+                    .child(
+                        div()
+                            .flex_none()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.))
+                            .child(
+                                div()
+                                    .id(SharedString::from(format!("gift-inv-copy-{idx}")))
+                                    .h(px(32.))
+                                    .px(px(12.))
+                                    .rounded(px(6.))
+                                    .bg(color("--control-secondary-background-default"))
+                                    .hover(|s| s.bg(color("--control-secondary-background-hover")))
+                                    .cursor_pointer()
+                                    .flex()
+                                    .items_center()
+                                    .text_size(px(12.))
+                                    .font_weight(FontWeight(600.))
+                                    .text_color(color("--text-strong"))
+                                    .child(dc_intl::tr("Copy"))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        cx.write_to_clipboard(ClipboardItem::new_string(
+                                            code_copy.clone(),
+                                        ));
+                                        this.show_success_toast(
+                                            "Gift link copied!".to_owned(),
+                                            cx,
+                                        );
+                                    })),
+                            )
+                            .when(!claimed, |actions| {
+                                actions
+                                    .child(
+                                        div()
+                                            .id(SharedString::from(format!("gift-inv-send-{idx}")))
+                                            .h(px(32.))
+                                            .px(px(12.))
+                                            .rounded(px(6.))
+                                            .bg(color("--control-primary-background-default"))
+                                            .hover(|s| {
+                                                s.bg(color("--control-primary-background-hover"))
+                                            })
+                                            .cursor_pointer()
+                                            .flex()
+                                            .items_center()
+                                            .text_size(px(12.))
+                                            .font_weight(FontWeight(600.))
+                                            .text_color(color("--white"))
+                                            .child(dc_intl::tr("Send"))
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.gift_ready_modal =
+                                                    Some(GiftReadyModal::for_gift(
+                                                        Some(code_send.clone()),
+                                                        title_send.clone(),
+                                                        interval,
+                                                        interval_count,
+                                                        None,
+                                                        false,
+                                                    ));
+                                                cx.notify();
+                                            })),
+                                    )
+                                    .child(
+                                        div()
+                                            .id(SharedString::from(format!(
+                                                "gift-inv-revoke-{idx}"
+                                            )))
+                                            .h(px(32.))
+                                            .px(px(12.))
+                                            .rounded(px(6.))
+                                            .border_1()
+                                            .border_color(color(
+                                                "--control-critical-secondary-border-default",
+                                            ))
+                                            .bg(color(
+                                                "--control-critical-secondary-background-default",
+                                            ))
+                                            .cursor_pointer()
+                                            .flex()
+                                            .items_center()
+                                            .text_size(px(12.))
+                                            .font_weight(FontWeight(600.))
+                                            .text_color(color(
+                                                "--control-critical-secondary-text-default",
+                                            ))
+                                            .child(dc_intl::tr("Revoke"))
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                let _ = this.requests.send(Request::Rest {
+                                                    key: Some(format!(
+                                                        "{}{}",
+                                                        crate::ui::nitro::GIFT_CODE_REVOKE_PREFIX,
+                                                        code_revoke
+                                                    )),
+                                                    method: reqwest::Method::DELETE,
+                                                    route: format!(
+                                                        "/users/@me/entitlements/gift-codes/{code_revoke}"
+                                                    ),
+                                                    body: None,
+                                                });
+                                                cx.notify();
+                                            })),
+                                    )
+                            }),
+                    ),
+            );
+        }
+
+        for (idx, promo) in promos.into_iter().enumerate() {
+            let promo_id = promo["id"].as_str().unwrap_or_default().to_owned();
+            if promo_id.is_empty() {
+                continue;
+            }
+            let promo_title = promo["outbound_title"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .unwrap_or("Partner Reward")
+                .to_owned();
+            let promo_body = promo["outbound_redemption_modal_body"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .unwrap_or("Claim your Nitro partner promotion reward.")
+                .to_owned();
+            let promo_url = promo["outbound_redemption_url_format"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .unwrap_or("https://discord.com/nitro")
+                .to_owned();
+            let title_open = promo_title.clone();
+            let body_open = promo_body.clone();
+            list = list.child(
+                div()
+                    .id(SharedString::from(format!("gift-promo-row-{idx}")))
+                    .p(px(14.))
+                    .rounded(px(8.))
+                    .border_1()
+                    .border_color(color("--border-subtle"))
+                    .bg(color("--background-surface-high"))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(12.))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.))
+                            .child(text(promo_title, 15., 20., 600., "--text-strong"))
+                            .child(text(promo_body, 12., 16., 400., "--text-muted")),
+                    )
+                    .child(
+                        div()
+                            .id(SharedString::from(format!("gift-promo-claim-{idx}")))
+                            .h(px(32.))
+                            .px(px(14.))
+                            .rounded(px(6.))
+                            .bg(color("--control-primary-background-default"))
+                            .hover(|s| s.bg(color("--control-primary-background-hover")))
+                            .cursor_pointer()
+                            .flex()
+                            .items_center()
+                            .text_size(px(12.))
+                            .font_weight(FontWeight(600.))
+                            .text_color(color("--white"))
+                            .child(dc_intl::tr("Claim"))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.partner_reward_modal = Some(PartnerRewardState {
+                                    promo_id: promo_id.clone(),
+                                    partner_name: "Partner Perk".to_owned(),
+                                    title: title_open.clone(),
+                                    body: body_open.clone(),
+                                    days_until_next: 30,
+                                    progress_pct: 1.0,
+                                    claimed_code: None,
+                                    claiming: false,
+                                    copied: false,
+                                    error: false,
+                                    redemption_url: promo_url.clone(),
+                                });
+                                cx.notify();
+                            })),
+                    ),
+            );
+        }
+
+        list.into_any_element()
     }
 
     /// Capture helper for module 116011 (`partner-reward locked|claimed|error|close`).
@@ -231,14 +634,16 @@ impl Root {
         body: &serde_json::Value,
         cx: &mut Context<Self>,
     ) {
+        let (ok, inner) = crate::ui::unwrap_rest_response(body);
         let Some(m) = self.partner_reward_modal.as_mut() else {
             return;
         };
         m.claiming = false;
-        if let Some(code) = body
-            .get("code")
-            .and_then(|v| v.as_str())
-            .filter(|s| !s.is_empty())
+        if ok
+            && let Some(code) = inner
+                .get("code")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
         {
             m.claimed_code = Some(code.to_owned());
             m.error = false;
@@ -397,7 +802,11 @@ impl Root {
                                     .text_size(px(12.))
                                     .font_weight(FontWeight(600.))
                                     .text_color(color("--text-strong"))
-                                    .child(if copied { "Copied" } else { "Copy" })
+                                    .child(if copied {
+                                        dc_intl::tr("Copied")
+                                    } else {
+                                        dc_intl::tr("Copy")
+                                    })
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         cx.write_to_clipboard(ClipboardItem::new_string(
                                             code_copy.clone(),

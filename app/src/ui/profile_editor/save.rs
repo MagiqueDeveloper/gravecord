@@ -24,6 +24,8 @@ pub struct Write {
 pub struct Picked {
     pub image_uri: String,
     pub description: Option<String>,
+    /// Recent avatar id preserved for unchanged `ARCHIVED_ASSET` selections on `/users/@me`.
+    pub avatar_id: Option<String>,
 }
 
 /// A game inside a profile game widget (`289173.js`).
@@ -435,7 +437,7 @@ impl Pending {
         if let Some(name) = &self.global_name {
             body.insert("global_name".into(), json!(name));
         }
-        insert_avatar(&mut body, &self.avatar);
+        insert_avatar(&mut body, &self.avatar, true);
         if let Some(decoration) = &self.avatar_decoration {
             body.insert("avatar_decoration_sku_id".into(), sku(decoration));
         }
@@ -458,7 +460,7 @@ impl Pending {
         if let Some(nick) = &self.nickname {
             body.insert("nick".into(), json!(nick.clone().unwrap_or_default()));
         }
-        insert_avatar(&mut body, &self.avatar);
+        insert_avatar(&mut body, &self.avatar, false);
         if let Some(decoration) = &self.avatar_decoration {
             body.insert("avatar_decoration_sku_id".into(), sku(decoration));
         }
@@ -604,14 +606,22 @@ fn sku(value: &Option<Id>) -> Value {
     }
 }
 
-fn insert_avatar(body: &mut serde_json::Map<String, Value>, avatar: &Option<Option<Picked>>) {
+fn insert_avatar(
+    body: &mut serde_json::Map<String, Value>,
+    avatar: &Option<Option<Picked>>,
+    allow_avatar_id: bool,
+) {
     match avatar {
         Some(None) => {
             body.insert("avatar".into(), Value::Null);
         }
         Some(Some(picked)) => {
-            body.insert("avatar".into(), json!(picked.image_uri));
-            body.insert("avatar_description".into(), json!(picked.description));
+            if allow_avatar_id && let Some(id) = picked.avatar_id.as_deref() {
+                body.insert("avatar_id".into(), json!(id));
+            } else {
+                body.insert("avatar".into(), json!(picked.image_uri));
+                body.insert("avatar_description".into(), json!(picked.description));
+            }
         }
         None => {}
     }
@@ -687,6 +697,7 @@ mod tests {
         p.avatar = Some(Some(Picked {
             image_uri: "data:image/png;base64,AAAA".into(),
             description: None,
+            avatar_id: None,
         }));
         assert_eq!(
             p.account_write().unwrap().body,
@@ -694,6 +705,20 @@ mod tests {
         );
         p.avatar = Some(None);
         assert_eq!(p.account_write().unwrap().body, json!({"avatar": null}));
+    }
+
+    #[test]
+    fn archived_recent_avatar_sends_avatar_id_without_reuploading() {
+        let mut p = Pending::new(None);
+        p.avatar = Some(Some(Picked {
+            image_uri: "data:image/webp;base64,AAAA".into(),
+            description: Some("alt".into()),
+            avatar_id: Some("123".into()),
+        }));
+        assert_eq!(
+            p.account_write().unwrap().body,
+            json!({"avatar_id": "123"})
+        );
     }
 
     #[test]
@@ -723,10 +748,12 @@ mod tests {
         p.avatar = Some(Some(Picked {
             image_uri: "data:image/png;base64,AQID".into(),
             description: Some("my face".into()),
+            avatar_id: Some("ignored-for-guild".into()),
         }));
         p.banner = Some(Some(Picked {
             image_uri: "data:image/gif;base64,AQID".into(),
             description: Some("Banner image".into()),
+            avatar_id: None,
         }));
         p.bio = Some("about".into());
         p.pronouns = Some("he/him".into());

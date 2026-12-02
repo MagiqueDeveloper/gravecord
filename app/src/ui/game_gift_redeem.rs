@@ -2,9 +2,14 @@
 //! Link/Claim step (`K`), Claimed Success step (`z`), and Already Owned / Exhausted Error step (`B`).
 
 use super::{Root, color, icon};
+use crate::net::Request;
 use dc_intl::Arg;
+use dc_state::Id;
 use gpui::{AnyElement, Context, FontWeight, IntoElement, deferred, div, prelude::*, px, rgba};
+use serde_json::{Value, json};
 use std::borrow::Cow;
+
+pub(in crate::ui) const GAME_GIFT_REDEEM_KEY: &str = "game-gift:redeem";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[allow(dead_code)]
@@ -16,8 +21,9 @@ pub(crate) enum GameGiftStep {
 }
 
 #[derive(Clone, Debug)]
-#[allow(dead_code)]
 pub(crate) struct GameGiftRedeemModal {
+    pub code: String,
+    pub channel_id: Option<Id>,
     pub sku_name: String,
     pub app_name: String,
     pub sender_name: String,
@@ -25,12 +31,104 @@ pub(crate) struct GameGiftRedeemModal {
     pub has_already_linked: bool,
     pub can_start_auth: bool,
     pub is_launchable: bool,
+    pub busy: bool,
+    pub error: Option<String>,
     pub step: GameGiftStep,
 }
 
 impl Root {
     pub(crate) fn close_game_gift_redeem(&mut self) -> bool {
         self.game_gift_redeem_modal.take().is_some()
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(in crate::ui) fn open_game_gift_redeem(
+        &mut self,
+        code: String,
+        sku_name: String,
+        app_name: String,
+        sender_name: String,
+        channel_id: Option<Id>,
+        custom_message: Option<String>,
+        exhausted: bool,
+        cx: &mut Context<Self>,
+    ) {
+        self.game_gift_redeem_modal = Some(GameGiftRedeemModal {
+            code,
+            channel_id,
+            sku_name,
+            app_name,
+            sender_name,
+            custom_message,
+            has_already_linked: true,
+            can_start_auth: false,
+            is_launchable: false,
+            busy: false,
+            error: None,
+            step: if exhausted {
+                GameGiftStep::ErrorExhausted
+            } else {
+                GameGiftStep::Link
+            },
+        });
+        cx.notify();
+    }
+
+    pub(in crate::ui) fn handle_game_gift_redeem_response(
+        &mut self,
+        key: &str,
+        body: &Value,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if key != GAME_GIFT_REDEEM_KEY {
+            return false;
+        }
+        let (ok, inner) = super::unwrap_rest_response(body);
+        let code = self
+            .game_gift_redeem_modal
+            .as_ref()
+            .map(|m| m.code.clone())
+            .unwrap_or_default();
+        if ok {
+            if !code.is_empty() {
+                self.stores.dispatch(
+                    "GIFT_CODE_REDEEM_SUCCESS",
+                    &json!({ "code": code, "entitlement": inner.clone() }),
+                );
+            }
+            if let Some(m) = self.game_gift_redeem_modal.as_mut() {
+                m.busy = false;
+                m.error = None;
+                m.step = GameGiftStep::Success;
+            }
+            self.refresh_gift_inventory();
+            self.refresh_entitlements();
+            self.show_success_toast("Game gift redeemed!".to_owned(), cx);
+            cx.notify();
+            return true;
+        }
+        if !code.is_empty() {
+            self.stores.dispatch(
+                "GIFT_CODE_REDEEM_FAILURE",
+                &json!({ "code": code, "error": inner.clone() }),
+            );
+        }
+        let err_code = inner["code"].as_u64();
+        let err_msg = inner["message"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .unwrap_or("Failed to redeem gift.")
+            .to_owned();
+        if let Some(m) = self.game_gift_redeem_modal.as_mut() {
+            m.busy = false;
+            match err_code {
+                Some(50051) => m.step = GameGiftStep::ErrorAlreadyOwned,
+                Some(50050) => m.step = GameGiftStep::ErrorExhausted,
+                _ => m.error = Some(err_msg),
+            }
+        }
+        cx.notify();
+        true
     }
 
     pub(in crate::ui) fn game_gift_redeem_modal_layer(
@@ -153,6 +251,19 @@ impl Root {
                             .text_color(color("--text-subtle"))
                             .child(body),
                     )
+                    .when_some(modal.error.clone(), |col, err| {
+                        col.child(
+                            div()
+                                .p(px(10.))
+                                .rounded(px(8.))
+                                .bg(rgba(0xf23f421a))
+                                .border_1()
+                                .border_color(color("--status-danger"))
+                                .text_size(px(13.))
+                                .text_color(color("--text-default"))
+                                .child(err),
+                        )
+                    })
                     .child(
                         div()
                             .id("game-gift-link-cta")
@@ -160,32 +271,69 @@ impl Root {
                             .h(px(40.))
                             .rounded(px(8.))
                             .bg(color("--control-primary-background-default"))
-                            .hover(|s| s.bg(color("--control-primary-background-hover")))
-                            .cursor_pointer()
+                            .when(modal.busy, |el| el.opacity(0.6).cursor_not_allowed())
+                            .when(!modal.busy, |el| {
+                                el.hover(|s| s.bg(color("--control-primary-background-hover")))
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        let action = {
+                                            let Some(m) = this.game_gift_redeem_modal.as_mut() else {
+                                                return;
+                                            };
+                                            if m.busy {
+                                                return;
+                                            }
+                                            if m.has_already_linked {
+                                                if !m.code.is_empty() {
+                                                    m.busy = true;
+                                                    m.error = None;
+                                                    Some((m.code.clone(), m.channel_id))
+                                                } else {
+                                                    m.step = GameGiftStep::Success;
+                                                    None
+                                                }
+                                            } else if m.can_start_auth {
+                                                m.has_already_linked = true;
+                                                None
+                                            } else {
+                                                this.close_game_gift_redeem();
+                                                cx.notify();
+                                                return;
+                                            }
+                                        };
+                                        if let Some((code, channel_id)) = action {
+                                            this.stores.dispatch(
+                                                "GIFT_CODE_REDEEM",
+                                                &json!({ "code": code.clone() }),
+                                            );
+                                            let _ = this.requests.send(Request::Rest {
+                                                key: Some(GAME_GIFT_REDEEM_KEY.to_owned()),
+                                                method: reqwest::Method::POST,
+                                                route: format!("/entitlements/gift-codes/{code}/redeem"),
+                                                body: Some(
+                                                    super::settings::gift_redeem::redeem_body(
+                                                        channel_id,
+                                                    ),
+                                                ),
+                                            });
+                                        }
+                                        cx.notify();
+                                    }))
+                            })
                             .flex()
                             .items_center()
                             .justify_center()
                             .gap(px(8.))
-                            .when_some(cta_icon, |btn, ic| btn.child(icon(ic, 16., "--white")))
+                            .when(!modal.busy, |btn| {
+                                btn.when_some(cta_icon, |btn, ic| btn.child(icon(ic, 16., "--white")))
+                            })
                             .child(
                                 div()
                                     .text_size(px(14.))
                                     .font_weight(FontWeight(600.))
                                     .text_color(color("--white"))
-                                    .child(cta_label),
-                            )
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                if let Some(m) = this.game_gift_redeem_modal.as_mut() {
-                                    if m.has_already_linked {
-                                        m.step = GameGiftStep::Success;
-                                    } else if m.can_start_auth {
-                                        m.has_already_linked = true;
-                                    } else {
-                                        this.close_game_gift_redeem();
-                                    }
-                                }
-                                cx.notify();
-                            })),
+                                    .child(if modal.busy { "Redeeming..." } else { cta_label }),
+                            ),
                     )
                     .into_any_element()
             }
@@ -432,6 +580,8 @@ impl Root {
             _ => (GameGiftStep::Success, true),
         };
         self.game_gift_redeem_modal = Some(GameGiftRedeemModal {
+            code: String::new(),
+            channel_id: None,
             sku_name: "Starlight Vanguard Bundle".to_owned(),
             app_name: "Marvel Rivals".to_owned(),
             sender_name: "lorean xavier".to_owned(),
@@ -439,6 +589,8 @@ impl Root {
             has_already_linked: linked,
             can_start_auth: true,
             is_launchable: true,
+            busy: false,
+            error: None,
             step,
         });
         cx.notify();

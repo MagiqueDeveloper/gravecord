@@ -642,6 +642,7 @@ impl Root {
         id: &'static str,
         label: String,
         enabled: bool,
+        on_click: impl Fn(&mut Self, &mut gpui::Window, &mut Context<Self>) + 'static,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let tone = if enabled {
@@ -650,9 +651,10 @@ impl Root {
             Tone::PrimaryDisabled
         };
         modal::content_button(
-            modal::button(id, label, tone, |_, _, _| {
-                // GAP: the checkout of module 638643 (no purchases here).
-                tracing::debug!("storefront purchase not started");
+            modal::button(id, label, tone, move |this, window, cx| {
+                if enabled {
+                    on_click(this, window, cx);
+                }
             }),
             cx,
         )
@@ -1310,9 +1312,12 @@ impl Root {
                 "storefront-acquired",
                 dc_intl::t("6cfuDj").to_owned(),
                 false,
+                |_, _, _| {},
                 cx,
             )
         } else {
+            let app_id = app.to_owned();
+            let sku_id = sku.id.clone();
             Self::storefront_button(
                 "storefront-buy",
                 dc_intl::format(
@@ -1320,6 +1325,12 @@ impl Root {
                     &[("price", money(amount, &currency).as_str().into())],
                 ),
                 true,
+                move |this, _, cx| {
+                    this.open_billing_browser_handoff(&format!(
+                        "/discovery/applications/{app_id}/store/{sku_id}"
+                    ));
+                    cx.notify();
+                },
                 cx,
             )
         };
@@ -1682,9 +1693,12 @@ impl Root {
                         "storefront-detail-acquired",
                         dc_intl::t("6cfuDj").to_owned(),
                         false,
+                        |_, _, _| {},
                         cx,
                     )
                 } else if let Some((amount, currency)) = &sku.price {
+                    let app_id = app.to_owned();
+                    let sku_id = sku.id.clone();
                     Self::storefront_button(
                         "storefront-detail-buy",
                         dc_intl::format(
@@ -1692,6 +1706,12 @@ impl Root {
                             &[("price", money(*amount, currency).as_str().into())],
                         ),
                         true,
+                        move |this, _, cx| {
+                            this.open_billing_browser_handoff(&format!(
+                                "/discovery/applications/{app_id}/store/{sku_id}"
+                            ));
+                            cx.notify();
+                        },
                         cx,
                     )
                 } else {
@@ -1699,6 +1719,7 @@ impl Root {
                         "storefront-detail-unavail",
                         dc_intl::t("DLAKbi").to_owned(),
                         false,
+                        |_, _, _| {},
                         cx,
                     )
                 };

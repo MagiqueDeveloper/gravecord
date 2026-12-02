@@ -1025,16 +1025,48 @@ impl Root {
                     )
                 });
                 let text = super::reaction_tip::text(label, &names, *count, burst.is_some())?;
-                let image = self.images.get(emoji).cloned();
+                let animate = self.pref_on("animate_emojis", true) && !super::motion::reduced();
+                let image = self
+                    .images
+                    .get(emoji)
+                    .or_else(|| {
+                        emoji.strip_prefix("emoji-id:").and_then(|id| {
+                            animate
+                                .then(|| self.images.get(&format!("custom-animated:{id}")))
+                                .flatten()
+                                .or_else(|| self.images.get(&format!("custom:{id}")))
+                        })
+                    })
+                    .cloned();
+                let scale = self.ui_scale.get().max(1.);
+                let pixels = (32. * scale).round().max(1.) as u32;
                 // `reactionTooltipInner_5l5ajC` (or `burstReactionTooltipMessage_5l5ajC`): the emoji and the sentence.
                 let message = div()
                     .flex()
                     .items_center()
                     .child(
                         div()
+                            .relative()
                             .size(px(32.))
                             .flex_none()
-                            .children(image.map(|image| gpui::img(image).size(px(32.)))),
+                            .overflow_hidden()
+                            .children(image.map(|image| {
+                                if animate && super::gif_tiles::animated(image.bytes()) {
+                                    self.media_tile_weak(
+                                        &format!("reaction-tip-{emoji}"),
+                                        image,
+                                        super::gif_tiles::TileLook {
+                                            pixels: (pixels, pixels),
+                                            radius: 0.,
+                                            cover: false,
+                                            post: None,
+                                            wanted: true,
+                                        },
+                                    )
+                                } else {
+                                    gpui::img(image).size(px(32.)).into_any_element()
+                                }
+                            })),
                     )
                     .child(
                         div()

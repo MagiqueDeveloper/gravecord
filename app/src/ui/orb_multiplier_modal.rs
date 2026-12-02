@@ -77,8 +77,13 @@ impl Root {
         } else {
             OrbMultiplierEligibility::Upsell
         };
+        let multiplier = if self.orb_wallet.orb_multiplier > 1.0 {
+            f64::from(self.orb_wallet.orb_multiplier)
+        } else {
+            1.5
+        };
         self.orb_multiplier_modal = Some(OrbMultiplierModal {
-            multiplier: 1.5,
+            multiplier,
             eligibility,
         });
         cx.notify();

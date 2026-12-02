@@ -123,7 +123,7 @@ impl Root {
                         can(CONNECT),
                         false,
                     ),
-                    can_view: can(VIEW_CHANNEL),
+                    can_view: !channel.is_obfuscated() && can(VIEW_CHANNEL),
                     mentionable: kind != 4,
                     dm: false,
                     forum_post: false,
@@ -136,9 +136,10 @@ impl Root {
                     .iter()
                     .find(|channel| channel.id == thread.parent_id);
                 let can_view = parent.is_none_or(|parent| {
-                    me.is_some_and(|me| {
-                        permissions::can_in_channel(guild, parent, me, VIEW_CHANNEL)
-                    })
+                    !parent.is_obfuscated()
+                        && me.is_some_and(|me| {
+                            permissions::can_in_channel(guild, parent, me, VIEW_CHANNEL)
+                        })
                 });
                 let forum_post =
                     parent.is_some_and(|parent| matches!(kind_number(&parent.kind), 15 | 16));
@@ -192,7 +193,7 @@ impl Root {
                 let can = |permission| {
                     me.is_some_and(|me| permissions::can_in_channel(guild, channel, me, permission))
                 };
-                if !can(VIEW_CHANNEL) {
+                if channel.is_obfuscated() || !can(VIEW_CHANNEL) {
                     return no_access();
                 }
                 // `isMentionable`: every type but a category.
@@ -219,9 +220,10 @@ impl Root {
                     .find(|channel| channel.id == thread.parent_id);
                 // A thread is viewed through its parent.
                 if let Some(parent) = parent
-                    && !me.is_some_and(|me| {
-                        permissions::can_in_channel(guild, parent, me, VIEW_CHANNEL)
-                    })
+                    && (parent.is_obfuscated()
+                        || !me.is_some_and(|me| {
+                            permissions::can_in_channel(guild, parent, me, VIEW_CHANNEL)
+                        }))
                 {
                     return no_access();
                 }

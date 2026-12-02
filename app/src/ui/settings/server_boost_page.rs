@@ -251,7 +251,7 @@ impl Root {
             .settings_extra
             .boost_faq
             .map_or(0., |index| 12. + 18. * answer_lines(ANSWERS[index].len()));
-        let mut page = div().relative().w_full().h(px(2095.6 + open_extra));
+        let mut page = div().relative().w_full();
         page = page
             .child(at(0., 49.).child(icon("boost_gem", 24., "--text-strong")))
             .child(at(26., 49.).child(text(dc_intl::tr("Server Boosts"), 24., 32., 500., "--text-strong")))
@@ -274,6 +274,7 @@ impl Root {
             })
             .child(
                 at(396., 9.)
+                    .id("boost-how-it-works")
                     .w(px(300.))
                     .h(px(170.))
                     .rounded(px(8.))
@@ -284,6 +285,10 @@ impl Root {
                         linear_color_stop(rgb(46, 30, 110), 0.),
                         linear_color_stop(rgb(24, 20, 60), 1.),
                     ))
+                    .cursor_pointer()
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.settings_open_url(BOOSTING_ARTICLE, cx);
+                    }))
                     .child(at(13., 12.).child(text(dc_intl::tr("How do Boosts work?"), 14., 18., 600., "--white")))
                     .child(
                         at(125., 60.)
@@ -296,7 +301,8 @@ impl Root {
                             .child(icon("boosts", 20., "--white")),
                     ),
             );
-        // The Nitro banner is for accounts without Nitro; the subscriber's version is not captured.
+        // The Nitro banner is for accounts without Nitro; for subscribers, show real boost slots.
+        let mut slots_end_y = 211. + 78.;
         if !subscriber {
             page = page.child(
                 at(0., 211.)
@@ -367,47 +373,160 @@ impl Root {
                     ),
             );
         } else {
-            page = page.child(
-                at(0., 211.)
-                    .w(px(696.))
-                    .h(px(66.))
-                    .rounded(px(8.))
-                    .border_1()
-                    .border_color(color("--border-subtle"))
-                    .bg(color("--background-surface-high"))
-                    .child(
-                        at(14., 13.)
-                            .size(px(40.))
-                            .rounded(px(8.))
-                            .bg(rgb(88, 40, 150))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .child(icon("boost_gem", 24., "--white")),
-                    )
-                    .child(at(66., 13.).child(text(
-                        dc_intl::tr("Server Boosts"),
-                        16.,
-                        20.,
-                        600.,
-                        "--text-strong",
-                    )))
-                    .child(at(66., 36.).child(text(
-                        dc_intl::t("iqhIp4"),
-                        12.,
-                        16.,
-                        400.,
-                        "--text-muted",
-                    )))
-                    .child(
-                        at(356., 17.)
-                            .id("boost-uncancel-manage")
-                            .w(px(152.))
+            struct BoostSlotRow {
+                slot_id: String,
+                guild_id: Option<Id>,
+                title: String,
+                status: String,
+                canceled: bool,
+                cooldown: bool,
+            }
+            let raw_slots: Vec<&serde_json::Value> = self
+                .nitro
+                .boost_slots
+                .as_ref()
+                .and_then(|v| {
+                    v.as_array()
+                        .or_else(|| v.get("body").and_then(|b| b.as_array()))
+                })
+                .map(|arr| arr.iter().collect())
+                .unwrap_or_default();
+
+            let parsed_slots: Vec<BoostSlotRow> = raw_slots
+                .into_iter()
+                .filter_map(|slot| {
+                    let slot_id = slot["id"].as_str()?.to_owned();
+                    let canceled = slot["canceled"].as_bool().unwrap_or(false);
+                    let cooldown_iso = slot["cooldown_ends_at"].as_str().filter(|s| !s.is_empty());
+                    let guild_sub = slot.get("premium_guild_subscription").filter(|v| !v.is_null());
+                    let guild_id = guild_sub.and_then(|gs| {
+                        gs["guild_id"]
+                            .as_u64()
+                            .or_else(|| gs["guild_id"].as_str().and_then(|s| s.parse::<u64>().ok()))
+                    });
+                    let title = match guild_id {
+                        Some(gid) => self
+                            .stores
+                            .guilds
+                            .iter()
+                            .find(|g| g.id == gid)
+                            .map(|g| g.name.clone())
+                            .unwrap_or_else(|| format!("Server {gid}")),
+                        None => "Available Boost".to_owned(),
+                    };
+                    let status = if canceled {
+                        "Pending cancellation".to_owned()
+                    } else if let Some(cd) = cooldown_iso {
+                        let date = super::billing::medium_date(cd).unwrap_or_else(|| cd.to_owned());
+                        format!("Cooldown until {date}")
+                    } else if guild_id.is_some() {
+                        "Active Boost".to_owned()
+                    } else {
+                        "Ready to apply".to_owned()
+                    };
+                    Some(BoostSlotRow {
+                        slot_id,
+                        guild_id,
+                        title,
+                        status,
+                        canceled,
+                        cooldown: cooldown_iso.is_some(),
+                    })
+                })
+                .collect();
+
+            if parsed_slots.is_empty() {
+                page = page.child(
+                    at(0., 211.)
+                        .w(px(696.))
+                        .h(px(66.))
+                        .rounded(px(8.))
+                        .border_1()
+                        .border_color(color("--border-subtle"))
+                        .bg(color("--background-surface-high"))
+                        .child(
+                            at(14., 13.)
+                                .size(px(40.))
+                                .rounded(px(8.))
+                                .bg(rgb(88, 40, 150))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .child(icon("boost_gem", 24., "--white")),
+                        )
+                        .child(at(66., 13.).child(text(
+                            dc_intl::tr("Server Boosts"),
+                            16.,
+                            20.,
+                            600.,
+                            "--text-strong",
+                        )))
+                        .child(at(66., 36.).child(text(
+                            "No Server Boost slots active on this account.",
+                            12.,
+                            16.,
+                            400.,
+                            "--text-muted",
+                        )))
+                        .child(
+                            at(556., 17.)
+                                .id("boost-buy-more")
+                                .w(px(126.))
+                                .h(px(32.))
+                                .rounded(px(8.))
+                                .border_1()
+                                .border_color(color("--border-subtle"))
+                                .bg(color("--control-primary-background-default"))
+                                .hover(|s| s.bg(color("--control-primary-background-hover")))
+                                .cursor_pointer()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .child(text(
+                                    "Buy Boosts",
+                                    13.,
+                                    18.,
+                                    600.,
+                                    "--control-primary-text-default",
+                                ))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.open_purchase(false, cx);
+                                })),
+                        ),
+                );
+            } else {
+                let mut slot_y = 211.;
+                for (idx, row) in parsed_slots.into_iter().enumerate() {
+                    let slot_id = row.slot_id;
+                    let guild_id = row.guild_id;
+                    let canceled = row.canceled;
+                    let has_guild = guild_id.is_some();
+                    let icon_image = guild_id
+                        .and_then(|gid| self.images.get(&format!("guild:{gid}")).cloned());
+                    let badge = div()
+                        .size(px(40.))
+                        .rounded(px(10.))
+                        .overflow_hidden()
+                        .bg(rgb(88, 40, 150))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .when_some(icon_image.clone(), |this, pic| {
+                            this.child(img(pic).size(px(40.)))
+                        })
+                        .when(icon_image.is_none(), |this| {
+                            this.child(icon("boost_gem", 22., "--white"))
+                        });
+                    let action_btn = if canceled {
+                        div()
+                            .id(SharedString::from(format!("boost-slot-uncancel-{idx}")))
                             .h(px(32.))
+                            .px(px(12.))
                             .rounded(px(8.))
                             .border_1()
                             .border_color(color("--border-subtle"))
                             .bg(color("--control-secondary-background-default"))
+                            .hover(|s| s.bg(color("--control-secondary-background-hover")))
                             .cursor_pointer()
                             .flex()
                             .items_center()
@@ -419,19 +538,14 @@ impl Root {
                                 500.,
                                 "--control-secondary-text-default",
                             ))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.open_boost_uncancel_modal(
-                                    "slot_primary".to_owned(),
-                                    false,
-                                    cx,
-                                );
-                            })),
-                    )
-                    .child(
-                        at(516., 17.)
-                            .id("boost-cancel-manage")
-                            .w(px(166.))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.open_boost_uncancel_modal(slot_id.clone(), false, cx);
+                            }))
+                    } else {
+                        div()
+                            .id(SharedString::from(format!("boost-slot-cancel-{idx}")))
                             .h(px(32.))
+                            .px(px(12.))
                             .rounded(px(8.))
                             .border_1()
                             .border_color(color("--control-critical-secondary-border-default"))
@@ -447,25 +561,70 @@ impl Root {
                                 500.,
                                 "--control-critical-secondary-text-default",
                             ))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                let guild_id = this.stores.guilds.first().map(|g| g.id);
-                                this.open_boost_cancel_modal(
-                                    "slot_primary".to_owned(),
-                                    guild_id,
-                                    cx,
-                                );
-                            })),
-                    ),
-            );
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.open_boost_cancel_modal(slot_id.clone(), guild_id, cx);
+                            }))
+                    };
+                    page = page.child(
+                        at(0., slot_y)
+                            .w(px(696.))
+                            .h(px(66.))
+                            .px(px(14.))
+                            .rounded(px(8.))
+                            .border_1()
+                            .border_color(color("--border-subtle"))
+                            .bg(color("--background-surface-high"))
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(12.))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(12.))
+                                    .child(badge)
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .flex()
+                                            .flex_col()
+                                            .gap(px(2.))
+                                            .child(text(row.title, 15., 20., 600., "--text-strong"))
+                                            .child(text(
+                                                row.status,
+                                                12.,
+                                                16.,
+                                                500.,
+                                                if canceled || row.cooldown {
+                                                    "--text-feedback-warning"
+                                                } else if has_guild {
+                                                    "--text-feedback-positive"
+                                                } else {
+                                                    "--text-muted"
+                                                },
+                                            )),
+                                    ),
+                            )
+                            .child(action_btn),
+                    );
+                    slot_y += 74.;
+                }
+                slots_end_y = slot_y;
+            }
         }
-        page = page.child(at(0., 308.).child(text(
+        let servers_y = slots_end_y + 24.;
+        page = page.child(at(0., servers_y).child(text(
             dc_intl::tr("These servers could use a Boost"),
             16.,
             20.,
             600.,
             "--text-strong",
         )));
-        let mut top = 345.;
+        let mut top = servers_y + 37.;
         for guild in &self.stores.guilds {
             page = page.child(self.boost_server_row(
                 guild.id,
@@ -658,7 +817,8 @@ impl Root {
             );
         }
         page = page.child(list);
-        page.into_any_element()
+        let total_height = faq_head + 48. + (FAQ.len() as f32) * 56. + open_extra + 64.;
+        page.h(px(total_height)).into_any_element()
     }
 }
 

@@ -350,20 +350,18 @@ impl Root {
         self.channel_history
             .iter()
             .copied()
-            .find(|channel| self.guild_of(*channel) == Some(guild))
-            // From an earlier run: only a channel the server still has.
-            .or_else(|| {
-                crate::ui::last_channel::channel_of(guild)
-                    .filter(|channel| self.guild_of(*channel) == Some(guild))
+            .find(|channel| {
+                self.guild_of(*channel) == Some(guild)
+                    && self.can_select_guild_channel(known, *channel)
             })
+            // From an earlier run: only a viewable channel the server still has.
             .or_else(|| {
-                known
-                    .sidebar_rows()
-                    .iter()
-                    .filter(|row| self.view_as_role_shows(known, row))
-                    .find(|row| row.kind == ChannelKind::Text)
-                    .map(|row| row.id)
+                crate::ui::last_channel::channel_of(guild).filter(|channel| {
+                    self.guild_of(*channel) == Some(guild)
+                        && self.can_select_guild_channel(known, *channel)
+                })
             })
+            .or_else(|| self.default_guild_channel(known))
     }
 
     pub(in crate::ui) fn go_guild(&mut self, guild: Id, cx: &mut Context<Self>) {
@@ -458,6 +456,7 @@ impl Root {
             .sidebar_rows()
             .into_iter()
             .filter(|row| row.kind != ChannelKind::Category)
+            .filter(|row| self.sidebar_can_view(known, row))
             .filter(|row| self.view_as_role_shows(known, row))
             .filter(|row| self.followed_sidebar_row(known, row))
             .filter(|row| {
@@ -611,6 +610,7 @@ impl Root {
         known
             .sidebar_rows()
             .into_iter()
+            .filter(|row| self.sidebar_can_view(known, row))
             .filter(|row| self.view_as_role_shows(known, row))
             .filter(|row| {
                 shown.contains(&row.id)

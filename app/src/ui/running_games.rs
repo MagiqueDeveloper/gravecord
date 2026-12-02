@@ -437,6 +437,7 @@ impl Root {
             }
         };
         if changed {
+            self.sync_quest_heartbeats(cx);
             self.refresh_own_presence();
             cx.notify();
         }

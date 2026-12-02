@@ -20,6 +20,15 @@ pub(super) const RESULTS_KEY: &str = "search-results";
 /// `rgba(253, 184, 51, 0.3)` behind matched words in the capture.
 const HIGHLIGHT: u32 = 0xfdb8334d;
 
+fn first_http_url(content: &str) -> Option<String> {
+    content.split_whitespace().find_map(|token| {
+        let trimmed = token.trim_start_matches(['(', '[', '<', '"', '\'']);
+        let stripped = trimmed.trim_end_matches(['.', ',', ')', '!', '?', ']', '>', '"', '\'']);
+        (stripped.starts_with("http://") || stripped.starts_with("https://"))
+            .then(|| stripped.to_owned())
+    })
+}
+
 /// Module 252715 / `BBH`: search result sort modes (`sort-by-option-*`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) enum SortMode {
@@ -342,11 +351,14 @@ impl Root {
             field.set_token_ranges(inline::token_ranges);
             field
         });
-        let events = cx.subscribe(&field, |this, editor, event: &EditorEvent, cx| {
+        let events = cx.subscribe_in(&field, window, |this, editor, event: &EditorEvent, window, cx| {
             match event {
                 EditorEvent::Submit(text) => {
                     editor.update(cx, |editor, _| editor.set_text(text));
                     this.run_search(text.clone(), cx);
+                    if this.search.as_ref().is_some_and(|search| !search.focused) {
+                        window.focus(&this.focus, cx);
+                    }
                 }
                 EditorEvent::Cancel => this.clear_search(cx),
                 EditorEvent::Edited => {
@@ -841,6 +853,17 @@ impl Root {
                 gpui::MouseButton::Right,
                 cx.listener(move |this, event: &gpui::MouseDownEvent, _, cx| {
                     cx.stop_propagation();
+                    if this.menu_hit.is_none()
+                        && let Some(url) = first_http_url(&menu_target.content)
+                    {
+                        this.menu_hit = Some((
+                            event.position,
+                            super::menu::Hit::Link {
+                                label: url.clone(),
+                                url,
+                            },
+                        ));
+                    }
                     this.open_search_result_menu(event.position, menu_target.clone(), cx);
                 }),
             )
@@ -898,6 +921,79 @@ impl Root {
                             ),
                     )
                     .child(self.highlighted(&message.content, words, 16., 400.))
+                    .children(
+                        (!message.is_voice_message())
+                            .then(|| {
+                                let images: Vec<_> = message
+                                    .attachments
+                                    .iter()
+                                    .filter(|attachment| attachment.is_image())
+                                    .take(4)
+                                    .collect();
+                                (!images.is_empty()).then(|| {
+                                    div()
+                                        .mt(px(8.))
+                                        .flex()
+                                        .flex_wrap()
+                                        .gap(px(8.))
+                                        .children(images.into_iter().map(|attachment| {
+                                            let key = format!("attachment:{}", attachment.id);
+                                            let preview_url =
+                                                super::media_image::attachment_preview_url(
+                                                    attachment,
+                                                )
+                                                .unwrap_or_else(|| attachment.url.clone());
+                                            let picture = self.images.get(&key).cloned();
+                                            if picture.is_none() {
+                                                self.want_image(key.clone(), preview_url, cx);
+                                            }
+                                            let full_url = attachment.url.clone();
+                                            let media_key = key.clone();
+                                            let open_key = key;
+                                            let clicked = message.clone();
+                                            div()
+                                                .id(SharedString::from(format!(
+                                                    "search-att-{}-{}",
+                                                    message.id, attachment.id
+                                                )))
+                                                .w(px(120.))
+                                                .h(px(84.))
+                                                .rounded(px(6.))
+                                                .overflow_hidden()
+                                                .bg(color("--background-mod-normal"))
+                                                .cursor_pointer()
+                                                .children(picture.map(|picture| {
+                                                    img(picture)
+                                                        .size_full()
+                                                        .object_fit(gpui::ObjectFit::Cover)
+                                                }))
+                                                .on_mouse_down(
+                                                    gpui::MouseButton::Right,
+                                                    cx.listener(
+                                                        move |this,
+                                                              event: &gpui::MouseDownEvent,
+                                                              _,
+                                                              _| {
+                                                            this.menu_hit = Some((
+                                                                event.position,
+                                                                super::menu::Hit::Media {
+                                                                    url: full_url.clone(),
+                                                                    key: media_key.clone(),
+                                                                },
+                                                            ));
+                                                        },
+                                                    ),
+                                                )
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    cx.stop_propagation();
+                                                    this.preload_lightbox_item(&clicked, &open_key);
+                                                    this.open_lightbox(&clicked, &open_key, cx);
+                                                }))
+                                        }))
+                                })
+                            })
+                            .flatten(),
+                    )
                     // A voice message result shows its player under the header, as the message row does.
                     .children(message.is_voice_message().then(|| {
                         div().mt(px(8.)).flex().children(

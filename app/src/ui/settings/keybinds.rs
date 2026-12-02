@@ -805,6 +805,7 @@ impl Root {
             Some(id.to_owned())
         };
         self.kb_sync_hooks();
+        self.sync_mouse_record_tap();
         cx.notify();
     }
 
@@ -812,6 +813,7 @@ impl Root {
         self.settings_extra.kb.recording = None;
         self.settings_extra.kb.held.clear();
         self.kb_sync_hooks();
+        self.sync_mouse_record_tap();
     }
 
     /// The desktop recorder takes one combo: it ends when the last of its keys is let go.
@@ -1247,6 +1249,7 @@ impl Root {
                     Some(id.clone())
                 };
                 this.kb_sync_hooks();
+                this.sync_mouse_record_tap();
                 cx.notify();
             }))
             .child(

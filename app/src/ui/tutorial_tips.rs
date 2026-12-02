@@ -554,7 +554,11 @@ impl Root {
         let wanted = CHANNEL_LIST_TIPS.iter().any(|id| tips.should_show(id));
         let firsts = match self.current_guild() {
             Some(guild) if wanted => {
-                let rows = guild.sidebar_rows();
+                let rows: Vec<_> = guild
+                    .sidebar_rows()
+                    .into_iter()
+                    .filter(|row| self.sidebar_can_view(guild, row))
+                    .collect();
                 let first =
                     |kind: ChannelKind| rows.iter().find(|row| row.kind == kind).map(|row| row.id);
                 (first(ChannelKind::Category), first(ChannelKind::Voice))

@@ -3,9 +3,12 @@
 //! preview removal banner.
 
 use super::{Root, color, icon};
+use dc_state::Id;
 use gpui::{
     AnyElement, Context, FontWeight, IntoElement, SharedString, deferred, div, prelude::*, px, rgba,
 };
+
+pub(super) const KEY_PREFIX: &str = "server-shop:";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ServerShopTab {
@@ -144,6 +147,7 @@ pub(crate) fn sorted_server_shop_indices(
 #[derive(Clone, Debug)]
 #[allow(dead_code)]
 pub(crate) struct ServerShopModal {
+    pub guild_id: Id,
     pub guild_name: String,
     pub tab: ServerShopTab,
     pub products: Vec<ServerShopProduct>,
@@ -1968,6 +1972,7 @@ impl Root {
             _ => None,
         };
         self.server_shop_modal = Some(ServerShopModal {
+            guild_id: 0,
             guild_name: "gravecord fixture".to_owned(),
             tab: if arg == "subs" {
                 ServerShopTab::Subscriptions
@@ -2525,10 +2530,252 @@ impl Root {
             )
             .into_any_element()
     }
+
+    pub(crate) fn open_server_shop(&mut self, guild_id: Id, cx: &mut Context<Self>) {
+        let listings_key = format!("{KEY_PREFIX}listings:{guild_id}");
+        let settings_key = format!("{KEY_PREFIX}settings:{guild_id}");
+        if !self.fetched.contains_key(&listings_key) {
+            let _ = self.requests.send(crate::net::Request::Fetch {
+                key: listings_key.clone(),
+                route: format!("/guilds/{guild_id}/product-listings?published_only=true"),
+            });
+        }
+        if !self.fetched.contains_key(&settings_key) {
+            let _ = self.requests.send(crate::net::Request::Fetch {
+                key: settings_key.clone(),
+                route: format!("/guilds/{guild_id}/role-subscriptions/settings"),
+            });
+        }
+        let guild = self.stores.guild(guild_id);
+        let guild_name = guild
+            .map(|g| g.name.clone())
+            .unwrap_or_else(|| "Server Shop".to_owned());
+        let products = self
+            .fetched
+            .get(&listings_key)
+            .map(|body| {
+                parse_server_shop_products(body, |role_id| {
+                    let g = guild?;
+                    let name = g.roles.get(&role_id)?.clone();
+                    let color = g.role_info.get(&role_id).map(|r| r.color).unwrap_or(0);
+                    Some((name, color))
+                })
+            })
+            .unwrap_or_default();
+        let description = self
+            .fetched
+            .get(&settings_key)
+            .and_then(|body| body["description"].as_str())
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        self.server_shop_modal = Some(ServerShopModal {
+            guild_id,
+            guild_name,
+            tab: ServerShopTab::Products,
+            products,
+            is_creator_preview: false,
+            is_tab_layout: true,
+            promo_dismissed: false,
+            detail: None,
+            report: None,
+            unavailable_alert: false,
+            description,
+            description_modal_open: false,
+            sort_option: ServerShopSort::NewestArrivals,
+            default_sort_option: ServerShopSort::NewestArrivals,
+            sort_menu_open: false,
+        });
+        cx.notify();
+    }
+
+    pub(in crate::ui) fn server_shop_fetched(
+        &mut self,
+        key: &str,
+        body: &serde_json::Value,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(rest) = key.strip_prefix(KEY_PREFIX) else {
+            return false;
+        };
+        if body["fetch_failed"] == true {
+            return true;
+        }
+        self.fetched.insert(key.to_owned(), body.clone());
+        if let Some(guild_str) = rest.strip_prefix("listings:")
+            && let Ok(guild_id) = guild_str.parse::<Id>()
+        {
+            let guild = self.stores.guild(guild_id);
+            let parsed = parse_server_shop_products(body, |role_id| {
+                let g = guild?;
+                let name = g.roles.get(&role_id)?.clone();
+                let color = g.role_info.get(&role_id).map(|r| r.color).unwrap_or(0);
+                Some((name, color))
+            });
+            if let Some(modal) = self
+                .server_shop_modal
+                .as_mut()
+                .filter(|m| m.guild_id == guild_id)
+            {
+                modal.products = parsed;
+            }
+            cx.notify();
+            return true;
+        }
+        if let Some(guild_str) = rest.strip_prefix("settings:")
+            && let Ok(guild_id) = guild_str.parse::<Id>()
+        {
+            let desc = body["description"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+            if let Some(modal) = self
+                .server_shop_modal
+                .as_mut()
+                .filter(|m| m.guild_id == guild_id)
+            {
+                modal.description = desc;
+            }
+            cx.notify();
+            return true;
+        }
+        true
+    }
+}
+
+pub(crate) fn parse_server_shop_products(
+    body: &serde_json::Value,
+    mut role_lookup: impl FnMut(Id) -> Option<(String, u32)>,
+) -> Vec<ServerShopProduct> {
+    let Some(items) = body
+        .as_array()
+        .or_else(|| body["listings"].as_array())
+        .or_else(|| body["product_listings"].as_array())
+    else {
+        return Vec::new();
+    };
+    items
+        .iter()
+        .filter_map(|item| {
+            let id = item["id"]
+                .as_str()
+                .map(str::to_owned)
+                .or_else(|| item["id"].as_u64().map(|v| v.to_string()))?;
+            let name = item["name"].as_str().unwrap_or_default().to_owned();
+            let description = item["description"].as_str().unwrap_or_default().to_owned();
+            let published = item["published"].as_bool().unwrap_or(true);
+            let has_entitlement = item["has_entitlement"].as_bool().unwrap_or(false);
+            let price = if let Some(amount) = item["price"]["amount"].as_i64() {
+                let currency = item["price"]["currency"].as_str().unwrap_or("usd");
+                dc_state::premium::format_minor(amount, currency)
+            } else if let Some(tier) = item["price_tier"].as_i64() {
+                dc_state::premium::format_minor(tier, "usd")
+            } else {
+                String::new()
+            };
+            let attachments: Vec<(String, String, u64)> = item["attachments"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|att| {
+                    let aid = att["id"]
+                        .as_str()
+                        .map(str::to_owned)
+                        .or_else(|| att["id"].as_u64().map(|v| v.to_string()))?;
+                    let fname = att["filename"]
+                        .as_str()
+                        .or_else(|| att["name"].as_str())
+                        .unwrap_or("attachment")
+                        .to_owned();
+                    let size = att["size"]
+                        .as_u64()
+                        .or_else(|| att["size_bytes"].as_u64())
+                        .unwrap_or(0);
+                    Some((aid, fname, size))
+                })
+                .collect();
+            let role = item["role_id"]
+                .as_str()
+                .and_then(|s| s.parse::<Id>().ok())
+                .or_else(|| item["role_id"].as_u64())
+                .and_then(&mut role_lookup)
+                .or_else(|| {
+                    item["role"]["name"].as_str().map(|rname| {
+                        (
+                            rname.to_owned(),
+                            item["role"]["color"].as_u64().unwrap_or(0) as u32,
+                        )
+                    })
+                });
+            let is_bundle = item["sku_type"].as_u64() == Some(3)
+                || (!attachments.is_empty() && role.is_some());
+            let image_url = item["image_url"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .or_else(|| {
+                    let asset_id = item["image_asset"]["id"]
+                        .as_str()
+                        .or_else(|| item["thumbnail"]["id"].as_str())?;
+                    let app_id = item["image_asset"]["application_id"]
+                        .as_str()
+                        .or_else(|| item["application_id"].as_str())?;
+                    Some(format!(
+                        "https://cdn.discordapp.com/app-assets/{app_id}/{asset_id}.png?size=512"
+                    ))
+                });
+            Some(ServerShopProduct {
+                id,
+                name,
+                price,
+                is_bundle,
+                description,
+                attachments,
+                role,
+                has_entitlement,
+                image_url,
+                is_draft: !published,
+                show_unlock_badge: !has_entitlement,
+                published,
+            })
+        })
+        .collect()
 }
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn listings_parse_products_prices_attachments_and_roles() {
+        use super::*;
+        let payload = serde_json::json!([
+            {
+                "id": "901",
+                "name": "Sound Pack",
+                "description": "WAV kit",
+                "published": true,
+                "has_entitlement": false,
+                "price": { "amount": 499, "currency": "usd" },
+                "attachments": [{ "id": "a1", "filename": "kit.zip", "size": 2048 }],
+                "role_id": "55"
+            },
+            {
+                "id": "902",
+                "name": "Draft Badge",
+                "published": false,
+                "price_tier": 299
+            }
+        ]);
+        let products = parse_server_shop_products(&payload, |id| {
+            (id == 55).then(|| ("VIP".to_owned(), 0xff00aa))
+        });
+        assert_eq!(products.len(), 2);
+        assert_eq!(products[0].price, "$4.99");
+        assert!(products[0].is_bundle);
+        assert_eq!(products[0].role, Some(("VIP".to_owned(), 0xff00aa)));
+        assert_eq!(products[0].attachments.len(), 1);
+        assert_eq!(products[1].price, "$2.99");
+        assert!(products[1].is_draft);
+        assert!(!products[1].published);
+    }
     #[test]
     fn all_18_keys_of_server_shop_38137_resolve() {
         for key in [

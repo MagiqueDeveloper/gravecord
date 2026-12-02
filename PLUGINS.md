@@ -13,7 +13,7 @@ The list is every plugin of the Equicord checkout of 2026-11-14 (410): first the
 my Equicord backup of 2026-09-21, then the other 254, whose verdicts are in
 `tools/plugin-verdicts.tsv` (`src/plugins` is Vencord's, `src/equicordplugins` Equicord's).
 
-Totals: 329 ported, 17 native, 1 planned, 63 not applicable.
+Totals: 328 ported, 17 native, 1 planned, 63 not applicable.
 
 Status: **ported** works and has its proof; **native** is what gravecord-macOS already does without a plugin;
 **planned** is not built yet (an import keeps its settings for when it is); **not applicable** has nothing to
@@ -368,7 +368,6 @@ port in a native client, or was removed upstream.
 | ShikiCodeblocks | ported | plugins/shikiCodeblocks.desktop/index.tsx | Vap0r1ze | Brings vscode-style codeblocks into Discord, powered by Shiki | plugins/shiki_codeblocks.rs + plugin_hooks/shiki_codeblocks.rs + net.rs + ui/code_copy.rs + ui.rs: styles fenced code blocks with bundled VS Code themes or downloaded `customTheme` JSON files, language headers (`tryHljs`), Copy button, optional devicon badges (`useDevIcon`), and `ignoredLanguages` opt-out. | `plugins::shiki_codeblocks::tests` (2), `plugin_hooks::shiki_codeblocks::tests` (1) |
 | ShowAllMessageButtons | ported | plugins/showAllMessageButtons/index.ts | Nuckyz | Always show all message buttons no matter if you are holding the shift key or not. | plugin_hooks/show_all_message_buttons.rs, hover_bar.rs: the hover bar is the expanded one without Shift (`isExpanded` keeps its other conditions: no keyboard mode, no picker or menu of the bar open); `noShiftDelete` and `noShiftPin` make its Delete and Pin act at once, and `noQuickReacts` off keeps the quick reactions in it. | `the_bar_is_expanded_and_its_buttons_ask_nothing`; frames sam-off/sam-on |
 | ShowBadgesInChat | ported | equicordplugins/showBadgesInChat/index.tsx | Inbestigator, krystalskullofficial | Shows the message author's badges beside their name in chat. | plugin_hooks/show_badges_in_chat.rs + message_header.rs + ui.rs: renders Discord profile flag badges (`showDiscordProfile`) and cached Nitro badges (`showDiscordNitro`) ordered by position beside author names in chat headers, with visibility controls in the plugin card. | `off_state_and_flag_decoding_follow_show_badges_in_chat` |
-| ShowHiddenChannels | ported | plugins/showHiddenChannels/index.tsx | BigDuck, Average React Enjoyer, D3SOX, V, Nuckyz, Nickyux, rini, Oggetto | Shows hidden channels. Discord heavily limited this functionality. More info in the plugin settings. | plugin_hooks/show_hidden_channels.rs + ui/channel_browser.rs + ui.rs: keeps unviewable guild channels listed with lock/eye styles (`channelStyle`, `showMode`) and opens a hidden-channel details screen. | `plugin_hooks::show_hidden_channels::tests` (1) |
 | ShowMessageEmbeds | ported | equicordplugins/showMessageEmbeds/index.tsx | Suffocate | Adds a context menu option to show embeds for links that don't have one | plugins/show_message_embeds.rs + plugin_hooks/show_message_embeds.rs + menu.rs: adds Show Embed / Remove Embed context actions normalizing YouTube/X/TikTok URLs and unfurling embeds via Discord. | `plugins::show_message_embeds::tests` (1), `plugin_hooks::show_message_embeds::tests` (1) |
 | ShowMeYourName | ported | plugins/showMeYourName/index.tsx | Etorix, rini, TheKodeToad, sadan, prism, penguinwokrs | Display any permutation of custom nicknames, friend nicknames, server nicknames, display names, and usernames in chat. | plugins/show_me_your_name.rs + plugin_hooks/show_me_your_name.rs + ui.rs + home.rs + autocomplete.rs + voice.rs + reaction_tip.rs + full_profile.rs: template-based formatting (`includedNames`) and brightness/hex styling across messages, replies, mentions, member list, DMs, typing, autocomplete, profiles, voice, and reactions with custom nickname storage. | `template_fallbacks_and_deduplication_match_upstream`, `role_color_brightness_adjusts_cleanly`, hooks `off_state_disables_all_places_and_formatting` |
 | ShowResourceChannels | native | equicordplugins/showResourceChannels/index.ts | VillainsRule | shows the channels hidden behind the server resources in the channel list | gravecord's channel list and `dc-state` never hide resource channels or check channel flag `1 << 7` (`IS_GUILD_RESOURCE_CHANNEL`), so resource channels always appear directly. |  |
@@ -1543,8 +1542,6 @@ Every setting of each original (`definePluginSettings`), its type and default th
 | ShowBadgesInChat | `showDiscordNitro` | BOOLEAN | `true` | ported |
 | ShowBadgesInChat | `DiscordNitroPosition` | NUMBER | `7` | ported |
 | ShowBadgesInChat | `badgeSettings` | COMPONENT | `` | ported as the plugin card's own section (`show_badges_in_chat_settings`), not a setting. |
-| ShowHiddenChannels | `channelStyle` | SELECT | `ChannelStyle.Classic` | ported |
-| ShowHiddenChannels | `showMode` | SELECT | `ShowMode.LockIcon` | ported |
 | ShowMeYourName | `messages` | BOOLEAN | `true` | ported |
 | ShowMeYourName | `replies` | BOOLEAN | `true` | ported |
 | ShowMeYourName | `mentions` | BOOLEAN | `true` | ported |

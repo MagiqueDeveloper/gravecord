@@ -255,6 +255,82 @@ impl Root {
     fn subscriptions_body(&self, cx: &mut gpui::Context<Self>) -> AnyElement {
         let none = empty(self.nitro.subscriptions.as_ref());
         let row = self.premium_subscription();
+        let credit_rows: Vec<(String, usize)> = {
+            let mut counts = std::collections::BTreeMap::<String, usize>::new();
+            if let Some(arr) = self.nitro.entitlements.as_ref().and_then(|v| {
+                v.as_array()
+                    .or_else(|| v.get("body").and_then(|b| b.as_array()))
+            }) {
+                for ent in arr {
+                    let consumed = ent["consumed"].as_bool().unwrap_or(false);
+                    if consumed {
+                        continue;
+                    }
+                    let plan_name = ent["subscription_plan"]["name"]
+                        .as_str()
+                        .map(ToOwned::to_owned)
+                        .or_else(|| {
+                            let pid = ent["subscription_plan_id"]
+                                .as_str()
+                                .and_then(|s| s.parse::<u64>().ok())
+                                .or_else(|| ent["subscription_plan_id"].as_u64())?;
+                            self.nitro
+                                .plans
+                                .iter()
+                                .find(|p| p.id == pid)
+                                .map(|p| p.name.clone())
+                        });
+                    if let Some(name) = plan_name
+                        && !name.is_empty()
+                    {
+                        *counts.entry(name).or_insert(0) += 1;
+                    }
+                }
+            }
+            counts.into_iter().collect()
+        };
+        let credits_section = if credit_rows.is_empty() {
+            div().mt(px(32.)).child(empty_row(
+                "subscriptions-no-credit",
+                dc_intl::tr("You have no unused credits"),
+            ))
+        } else {
+            div()
+                .mt(px(16.))
+                .rounded(px(8.))
+                .border_1()
+                .border_color(color("--border-subtle"))
+                .bg(color("--background-surface-high"))
+                .px(px(16.))
+                .py(px(12.))
+                .flex()
+                .flex_col()
+                .gap(px(8.))
+                .children(credit_rows.into_iter().map(|(plan_name, count)| {
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .child(
+                            div()
+                                .text_size(px(14.))
+                                .font_weight(FontWeight(600.))
+                                .text_color(color("--text-strong"))
+                                .child(plan_name),
+                        )
+                        .child(
+                            div()
+                                .px(px(8.))
+                                .py(px(2.))
+                                .rounded(px(10.))
+                                .bg(color("--background-mod-subtle"))
+                                .text_size(px(12.))
+                                .font_weight(FontWeight(600.))
+                                .text_color(color("--text-feedback-positive"))
+                                .child(format!("{count}x")),
+                        )
+                }))
+        };
         div()
             .w_full()
             .pt(px(9.))
@@ -306,10 +382,7 @@ impl Root {
                         dc_intl::tr("When you accept a gift while you have a running subscription, redeem a promotion, or accept a gift that differs from your current subscription, it will appear here as credit."),
                     ),
             )
-            .child(div().mt(px(32.)).child(empty_row(
-                "subscriptions-no-credit",
-                dc_intl::tr("You have no unused credits"),
-            )))
+            .child(credits_section)
             .child(div().mt(px(40.)).h(px(1.)).bg(color("--border-subtle")))
             .into_any_element()
     }
@@ -393,6 +466,26 @@ impl Root {
                     .font_weight(FontWeight(if bold { 700. } else { 400. }))
                     .child(text)
             }));
+        let (modal_price, interval_word) = self
+            .nitro
+            .plans
+            .iter()
+            .find(|plan| plan.id == sub.plan_id)
+            .and_then(|plan| {
+                let sku = premium::plan_sku(sub.plan_id)?;
+                let p = self.plan_price(sku, plan.is_yearly())?.display();
+                let iv = if plan.is_yearly() { "year" } else { "month" };
+                Some((p, iv.to_owned()))
+            })
+            .unwrap_or_else(|| {
+                let fallback_cur = sub.currency.as_deref().unwrap_or("usd");
+                (
+                    premium::format_currency(999, 2, fallback_cur),
+                    "month".to_owned(),
+                )
+            });
+        let can_pause = !canceled && sub.status == status::ACTIVE && sub.payment_gateway.is_none();
+        let sub_for_pause = sub.clone();
         let tools = div()
             .absolute()
             .top(px(16.))
@@ -400,6 +493,19 @@ impl Root {
             .flex()
             .items_center()
             .gap(px(16.))
+            .children(can_pause.then(|| {
+                let sub_pause = sub_for_pause.clone();
+                div()
+                    .id("subscription-pause")
+                    .cursor_pointer()
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.open_subscription_pause_modal(&sub_pause, cx);
+                    }))
+                    .text_size(px(14.))
+                    .line_height(px(16.))
+                    .font_weight(FontWeight(500.))
+                    .child("Pause")
+            }))
             .children((!canceled).then(|| {
                 // `el`: Cancel opens the cancellation flow for an active, past due or pause-pending subscription.
                 let cancellable =
@@ -434,9 +540,9 @@ impl Root {
                             if canceled {
                                 this.open_nitro_resubscribe_modal(
                                     sub_id.clone(),
-                                    "$9.99".to_owned(),
+                                    modal_price.clone(),
                                     renewal.clone(),
-                                    "month".to_owned(),
+                                    interval_word.clone(),
                                     cx,
                                 );
                             } else {
@@ -537,7 +643,7 @@ impl Root {
     }
 
     /// Cancel: the cancellation flow opens on What You Lose (`F = WHAT_YOU_LOSE` for every Nitro tier).
-    fn open_cancel_nitro(&mut self) {
+    pub(in crate::ui) fn open_cancel_nitro(&mut self) {
         for url in [
             LOSE_EMOJI_ART,
             LOSE_BOOST_ART,
@@ -605,23 +711,93 @@ impl Root {
                             .gap(px(8.))
                             .when_some(
                                 self.fetched.get("user-offer").and_then(|v| {
-                                    v["user_discount_offer"]["discount"]["amount"]
+                                    let offer = v
+                                        .get("user_discount_offer")
+                                        .or_else(|| v.get("body").and_then(|b| b.get("user_discount_offer")))?;
+                                    let pct = offer["discount"]["amount"].as_u64()? as u32;
+                                    let offer_id = offer["id"]
+                                        .as_str()
+                                        .unwrap_or("user_offer")
+                                        .to_owned();
+                                    let months = offer["discount"]["duration"]
                                         .as_u64()
-                                        .or_else(|| {
-                                            v["body"]["user_discount_offer"]["discount"]["amount"]
-                                                .as_u64()
-                                        })
+                                        .or_else(|| offer["discount"]["user_usage_limit"].as_u64())
+                                        .unwrap_or(1) as u32;
+                                    Some((pct.max(1), offer_id, months.max(1)))
                                 }),
-                                |col, pct| {
+                                |col, (pct, offer_id, months)| {
+                                    let (regular, discounted, period) = self
+                                        .premium_subscription()
+                                        .and_then(|sub| {
+                                            let plan = self
+                                                .nitro
+                                                .plans
+                                                .iter()
+                                                .find(|p| p.id == sub.plan_id)?;
+                                            let sku = premium::plan_sku(sub.plan_id)?;
+                                            let p = self.plan_price(sku, plan.is_yearly())?;
+                                            let reg = p.display();
+                                            let disc_amt = (p.amount * (100 - i64::from(pct))) / 100;
+                                            let disc = premium::format_currency(
+                                                disc_amt,
+                                                p.exponent,
+                                                &p.currency,
+                                            );
+                                            let iv = if plan.is_yearly() { "year" } else { "month" };
+                                            Some((reg, disc, iv))
+                                        })
+                                        .unwrap_or_else(|| {
+                                            (
+                                                "$9.99".to_owned(),
+                                                premium::format_currency(
+                                                    (999 * (100 - i64::from(pct))) / 100,
+                                                    2,
+                                                    "USD",
+                                                ),
+                                                "month",
+                                            )
+                                        });
                                     col.child(super::nitro_mgmt::render_discount_offer_card(
-                                        (pct as u32).max(1),
-                                        1,
-                                        "$6.99",
-                                        "$9.99",
-                                        "month",
+                                        pct,
+                                        months,
+                                        &discounted,
+                                        &regular,
+                                        period,
                                         false,
                                         super::nitro_mgmt::DiscountOfferState::None,
                                     ))
+                                    .child(
+                                        div()
+                                            .id("cancel-nitro-claim-discount")
+                                            .h(px(34.))
+                                            .px(px(14.))
+                                            .rounded(px(8.))
+                                            .bg(color("--control-primary-background-default"))
+                                            .hover(|s| {
+                                                s.bg(color("--control-primary-background-hover"))
+                                            })
+                                            .cursor_pointer()
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .text_size(px(13.))
+                                            .font_weight(FontWeight(600.))
+                                            .text_color(color("--control-primary-text-default"))
+                                            .child("Claim Discount")
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.settings_extra.dialog = None;
+                                                this.nitro_mgmt_overlay = Some(
+                                                    super::nitro_mgmt::NitroMgmtOverlay::ClaimDiscount {
+                                                        percent: pct,
+                                                        offer_id: offer_id.clone(),
+                                                        applied: false,
+                                                        busy: false,
+                                                        error: None,
+                                                    },
+                                                );
+                                                cx.notify();
+                                            })),
+                                    )
                                 },
                             )
                             .children(items),
@@ -952,11 +1128,28 @@ impl Root {
             let subscribed = self
                 .premium_subscription()
                 .and_then(|sub| sub.payment_source_id);
+            let raw_sources: Vec<serde_json::Value> = self
+                .nitro
+                .sources
+                .as_ref()
+                .and_then(|v| {
+                    v.as_array()
+                        .or_else(|| v.get("body").and_then(|b| b.as_array()))
+                })
+                .cloned()
+                .unwrap_or_default();
             let rows = super::payment_sources::sources_of(self.nitro.sources.as_ref())
                 .into_iter()
                 .enumerate()
                 .map(|(index, source)| {
                     let for_subscription = subscribed.as_deref() == Some(source.id.as_str());
+                    let raw_entry = raw_sources
+                        .iter()
+                        .find(|r| r["id"].as_str() == Some(source.id.as_str()))
+                        .cloned();
+                    let source_for_edit = source.clone();
+                    let raw_for_edit = raw_entry.clone();
+                    let source_for_del = source.clone();
                     div()
                         .flex()
                         .flex_col()
@@ -969,24 +1162,86 @@ impl Root {
                                 .flex()
                                 .items_center()
                                 .justify_between()
+                                .gap(px(12.))
                                 .child(self.payment_source_view(&source, for_subscription))
                                 .child(
-                                    crate::ui::dm::small_button(
-                                        "billing-source-edit",
-                                        dc_intl::t("bt75uw"),
-                                        crate::ui::dm::Tone::Secondary,
-                                        true,
-                                    )
-                                    .on_click(cx.listener(
-                                        |this, _, _, cx| {
-                                            this.billing_address_modal = Some(
-                                            crate::ui::billing_address::BillingAddressModal::demo(
-                                                "US", false,
-                                            ),
-                                        );
-                                            cx.notify();
-                                        },
-                                    )),
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(8.))
+                                        .child(
+                                            div()
+                                                .id(SharedString::from(format!(
+                                                    "billing-source-edit-{index}"
+                                                )))
+                                                .h(px(32.))
+                                                .px(px(11.))
+                                                .rounded(px(8.))
+                                                .border_1()
+                                                .border_color(color(
+                                                    "--control-secondary-border-default",
+                                                ))
+                                                .bg(color("--control-secondary-background-default"))
+                                                .hover(|s| {
+                                                    s.bg(color(
+                                                        "--control-secondary-background-hover",
+                                                    ))
+                                                })
+                                                .cursor_pointer()
+                                                .flex()
+                                                .items_center()
+                                                .text_size(px(14.))
+                                                .font_weight(FontWeight(500.))
+                                                .text_color(color("--control-secondary-text-default"))
+                                                .child(dc_intl::t("bt75uw"))
+                                                .on_click(cx.listener(
+                                                    move |this, _, _, cx| {
+                                                        this.billing_address_modal = Some(
+                                                            crate::ui::billing_address::BillingAddressModal::edit_payment_source(
+                                                                &source_for_edit,
+                                                                raw_for_edit.as_ref(),
+                                                            ),
+                                                        );
+                                                        cx.notify();
+                                                    },
+                                                )),
+                                        )
+                                        .child(
+                                            div()
+                                                .id(SharedString::from(format!(
+                                                    "billing-source-delete-{index}"
+                                                )))
+                                                .h(px(32.))
+                                                .px(px(11.))
+                                                .rounded(px(8.))
+                                                .border_1()
+                                                .border_color(color(
+                                                    "--control-critical-secondary-border-default",
+                                                ))
+                                                .bg(color(
+                                                    "--control-critical-secondary-background-default",
+                                                ))
+                                                .cursor_pointer()
+                                                .flex()
+                                                .items_center()
+                                                .text_size(px(14.))
+                                                .font_weight(FontWeight(500.))
+                                                .text_color(color(
+                                                    "--control-critical-secondary-text-default",
+                                                ))
+                                                .child("Delete")
+                                                .on_click(cx.listener(
+                                                    move |this, _, _, cx| {
+                                                        let mut modal = crate::ui::billing_address::BillingAddressModal::edit_payment_source(
+                                                            &source_for_del,
+                                                            raw_entry.as_ref(),
+                                                        );
+                                                        modal.confirm_delete = true;
+                                                        this.billing_address_modal = Some(modal);
+                                                        cx.notify();
+                                                    },
+                                                )),
+                                        ),
                                 ),
                         )
                 })
@@ -1097,7 +1352,15 @@ impl Root {
                         .to_owned();
                     let amount = payment["amount"].as_i64().unwrap_or(0);
                     let currency = payment["currency"].as_str().unwrap_or("usd");
-                    let price = format!("${:.2} {}", amount as f64 / 100., currency.to_uppercase());
+                    let price = dc_state::premium::format_currency(amount, 2, currency);
+                    let status_badge = match payment["status"].as_u64() {
+                        Some(1) => Some(("Completed", "--text-feedback-positive")),
+                        Some(2) => Some(("Failed", "--text-feedback-critical")),
+                        Some(3) => Some(("Refunded", "--text-muted")),
+                        Some(4) => Some(("Pending", "--text-feedback-warning")),
+                        Some(5) => Some(("Partially Refunded", "--text-muted")),
+                        _ => None,
+                    };
                     let country = payment["payment_source"]["billing_address"]["country"]
                         .as_str()
                         .unwrap_or("US")
@@ -1122,10 +1385,29 @@ impl Root {
                                         .gap(px(2.))
                                         .child(
                                             div()
-                                                .text_size(px(14.))
-                                                .font_weight(FontWeight(600.))
-                                                .text_color(color("--text-strong"))
-                                                .child(desc),
+                                                .flex()
+                                                .items_center()
+                                                .gap(px(8.))
+                                                .child(
+                                                    div()
+                                                        .text_size(px(14.))
+                                                        .font_weight(FontWeight(600.))
+                                                        .text_color(color("--text-strong"))
+                                                        .child(desc),
+                                                )
+                                                .when_some(status_badge, |row, (label, tint)| {
+                                                    row.child(
+                                                        div()
+                                                            .px(px(6.))
+                                                            .py(px(2.))
+                                                            .rounded(px(4.))
+                                                            .bg(color("--background-mod-subtle"))
+                                                            .text_size(px(11.))
+                                                            .font_weight(FontWeight(600.))
+                                                            .text_color(color(tint))
+                                                            .child(label),
+                                                    )
+                                                }),
                                         )
                                         .child(
                                             div()
@@ -1178,7 +1460,7 @@ impl Root {
 }
 
 /// `medium` date of the ICU message format (en-US): "Nov 12, 2026", read from an ISO 8601 timestamp.
-fn medium_date(iso: &str) -> Option<String> {
+pub(in crate::ui) fn medium_date(iso: &str) -> Option<String> {
     const MONTHS: [&str; 12] = [
         "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
     ];

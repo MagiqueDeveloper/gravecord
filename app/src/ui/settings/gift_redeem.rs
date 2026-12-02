@@ -21,7 +21,8 @@ use crate::editor::{Editor, EditorEvent};
 use crate::net::Request;
 use crate::ui::{color, editor_style, icon, modal};
 use gpui::{
-    AnyElement, Context, Entity, FontWeight, IntoElement, Subscription, Window, div, prelude::*, px,
+    AnyElement, Context, Entity, FontWeight, IntoElement, Subscription, Window, div, img,
+    prelude::*, px,
 };
 use serde_json::{Value, json};
 
@@ -107,11 +108,23 @@ pub(super) fn redeem_route(code: &str) -> String {
     format!("{GIFT_CODES}{code}/redeem")
 }
 
-/// The body `redeemGiftCode` (module 75255) sends without a payment source: `channel_id` is the channel the gift was
-/// opened from (the embed's `channelContext`, `null` from Gift Inventory), `payment_source_id` is `undefined` (left
-/// out of the JSON) and `gateway_checkout_context` is `null` (`ob`, module 739508).
-pub(super) fn redeem_body(channel: Option<dc_state::Id>) -> Value {
-    json!({"channel_id": channel.map(|id| id.to_string()), "gateway_checkout_context": null})
+/// The body `redeemGiftCode` (module 75255) sends: `channel_id` is the channel the gift was
+/// opened from (the embed's `channelContext`, `null` from Gift Inventory), optional `payment_source_id`,
+/// and `gateway_checkout_context` (`null`, `ob` of module 739508).
+pub(in crate::ui) fn redeem_body(channel: Option<dc_state::Id>) -> Value {
+    redeem_body_with_source(channel, None)
+}
+
+pub(in crate::ui) fn redeem_body_with_source(
+    channel: Option<dc_state::Id>,
+    payment_source_id: Option<&str>,
+) -> Value {
+    let mut body =
+        json!({"channel_id": channel.map(|id| id.to_string()), "gateway_checkout_context": null});
+    if let Some(ps) = payment_source_id.filter(|s| !s.is_empty()) {
+        body["payment_source_id"] = json!(ps);
+    }
+    body
 }
 
 fn resolve_request(code: &str) -> Request {
@@ -123,12 +136,21 @@ fn resolve_request(code: &str) -> Request {
     }
 }
 
+#[cfg(test)]
 fn redeem_request(code: &str, channel: Option<dc_state::Id>) -> Request {
+    redeem_request_with_source(code, channel, None)
+}
+
+fn redeem_request_with_source(
+    code: &str,
+    channel: Option<dc_state::Id>,
+    payment_source_id: Option<&str>,
+) -> Request {
     Request::Rest {
         key: Some(REDEEM_KEY.to_owned()),
         method: reqwest::Method::POST,
         route: redeem_route(code),
-        body: Some(redeem_body(channel)),
+        body: Some(redeem_body_with_source(channel, payment_source_id)),
     }
 }
 
@@ -335,10 +357,23 @@ pub(in crate::ui) struct Modal {
     custom: bool,
     /// The channel the gift was opened from (`channelContext`), sent with the redeem.
     pub channel: Option<dc_state::Id>,
+    pub custom_message: Option<String>,
+    pub gift_info: Option<dc_state::message_kinds::MessageGiftInfo>,
+    pub payment_source_id: Option<String>,
 }
 
 impl Modal {
     pub(in crate::ui) fn new(gift: Gift, channel: Option<dc_state::Id>) -> Self {
+        Self::with_context(gift, channel, None, None, None)
+    }
+
+    pub(in crate::ui) fn with_context(
+        gift: Gift,
+        channel: Option<dc_state::Id>,
+        custom_message: Option<String>,
+        gift_info: Option<dc_state::message_kinds::MessageGiftInfo>,
+        payment_source_id: Option<String>,
+    ) -> Self {
         let custom = gift.gift_style.is_some();
         Self {
             gift,
@@ -348,12 +383,14 @@ impl Modal {
             opened: false,
             custom,
             channel,
+            custom_message,
+            gift_info,
+            payment_source_id,
         }
     }
 
-    /// `v3`: with no error, a wrapped gift that is not opened, accepted or being accepted is the Open step; an accepted
-    /// subscription is Success; the rest is Confirm. The library application is never known here (the gift's game is
-    /// not modelled), so it is `null`, which keeps an error-free dialog out of the Error step.
+    /// `v3`: with no error, a wrapped gift that is not opened, accepted or being accepted is the Open step;
+    /// an accepted gift (subscription, Shop collectible, or item) transitions to Success; the rest is Confirm.
     pub(in crate::ui) fn step(&self) -> Step {
         if self.error.is_some() {
             return Step::Error;
@@ -361,7 +398,7 @@ impl Modal {
         if self.custom && !self.opened && !self.accepted && !self.accepting {
             return Step::Open;
         }
-        if self.accepted && self.gift.is_subscription() {
+        if self.accepted {
             Step::Success
         } else {
             Step::Confirm
@@ -634,13 +671,15 @@ impl Root {
                 }
             }
             REDEEM_KEY => {
-                if let Some(code) = self
+                let mut redeemed_sub = true;
+                if let Some((code, is_sub)) = self
                     .settings_extra
                     .gift
                     .modal
                     .as_ref()
-                    .map(|modal| modal.gift.code.clone())
+                    .map(|modal| (modal.gift.code.clone(), modal.gift.is_subscription()))
                 {
+                    redeemed_sub = is_sub;
                     if ok {
                         self.stores.dispatch(
                             "GIFT_CODE_REDEEM_SUCCESS",
@@ -661,6 +700,14 @@ impl Root {
                         modal.accepted = true;
                     } else {
                         modal.error = Some(body["body"]["code"].as_i64());
+                    }
+                }
+                if ok {
+                    self.refresh_subscriptions();
+                    self.refresh_gift_inventory();
+                    self.refresh_entitlements();
+                    if !redeemed_sub {
+                        self.shop_refresh_purchases();
                     }
                 }
             }
@@ -685,16 +732,19 @@ impl Root {
                 modal.accepting = true;
                 let code = modal.gift.code.clone();
                 let channel = modal.channel;
+                let ps_id = modal.payment_source_id.clone();
                 // `redeemGiftCode` (module 75255): `GIFT_CODE_REDEEM`, then the POST.
                 self.stores
                     .dispatch("GIFT_CODE_REDEEM", &json!({"code": code.clone()}));
-                let _ = self.requests.send(redeem_request(&code, channel));
+                let _ = self
+                    .requests
+                    .send(redeem_request_with_source(&code, channel, ps_id.as_deref()));
             }
         }
         cx.notify();
     }
 
-    /// The accept dialog (`tR`): one button under a header and a text.
+    /// The accept dialog (`tR`): box art, custom message, sound/confetti badges, and accept/use actions.
     pub(in crate::ui) fn gift_dialog(&self, _cx: &mut Context<Self>) -> Option<modal::Spec> {
         let modal = self.settings_extra.gift.modal.as_ref()?;
         let step = modal.step();
@@ -715,20 +765,145 @@ impl Root {
             modal::Tone::Primary
         };
         let second = second_header_text(modal);
-        let body = body_text(modal, step, nitro);
+        let subtitle_text = body_text(modal, step, nitro);
+
+        let art_pic = modal.gift.gift_style.and_then(|style| {
+            let state = if step == Step::Success || modal.opened {
+                "loop"
+            } else {
+                "idle"
+            };
+            self.images
+                .get(&format!(
+                    "{}{style}:{state}",
+                    crate::ui::gift_embed::GIFT_BOX_KEY
+                ))
+                .cloned()
+        });
+        let custom_msg = modal
+            .custom_message
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let gift_info = modal.gift_info.as_ref();
+
+        let body_el = (art_pic.is_some() || custom_msg.is_some() || gift_info.is_some()).then(|| {
+            let mut col = div().w_full().flex().flex_col().items_center().gap(px(10.));
+            if let Some(pic) = art_pic {
+                col = col.child(img(pic).w(px(150.)).h(px(116.)));
+            }
+            if let Some(msg) = custom_msg {
+                col = col.child(
+                    div()
+                        .w_full()
+                        .p(px(10.))
+                        .rounded(px(8.))
+                        .bg(color("--background-base-lower"))
+                        .border_1()
+                        .border_color(color("--border-subtle"))
+                        .text_size(px(13.))
+                        .line_height(px(18.))
+                        .text_color(color("--text-default"))
+                        .text_center()
+                        .child(format!("\"{msg}\"")),
+                );
+            }
+            if let Some(info) = gift_info {
+                let mut pills = div()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .flex_wrap()
+                    .gap(px(6.));
+                let mut any_pill = false;
+                if info.sound_id.is_some() {
+                    any_pill = true;
+                    pills = pills.child(
+                        div()
+                            .px(px(8.))
+                            .py(px(3.))
+                            .rounded_full()
+                            .bg(color("--background-mod-subtle"))
+                            .text_size(px(11.))
+                            .font_weight(FontWeight(600.))
+                            .text_color(color("--text-subtle"))
+                            .flex()
+                            .items_center()
+                            .gap(px(4.))
+                            .child(icon("gift_sound_effect", 12., "--text-brand"))
+                            .child("Includes Sound Effect"),
+                    );
+                }
+                if info.emoji_id.is_some() || info.emoji_name.is_some() {
+                    any_pill = true;
+                    let emoji_txt = info
+                        .emoji_name
+                        .as_deref()
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or("Emoji");
+                    pills = pills.child(
+                        div()
+                            .px(px(8.))
+                            .py(px(3.))
+                            .rounded_full()
+                            .bg(color("--background-mod-subtle"))
+                            .text_size(px(11.))
+                            .font_weight(FontWeight(600.))
+                            .text_color(color("--text-subtle"))
+                            .flex()
+                            .items_center()
+                            .gap(px(4.))
+                            .child(icon("msg_react", 12., "--text-brand"))
+                            .child(format!("{emoji_txt} Confetti")),
+                    );
+                }
+                if any_pill {
+                    col = col.child(pills);
+                }
+            }
+            col.into_any_element()
+        });
+
+        let mut buttons = vec![modal::button(
+            "settings-gift-primary",
+            button_text(step, &modal.gift, modal.custom),
+            tone,
+            |this, _, cx| this.redeem_gift_pressed(cx),
+        )];
+        if step == Step::Success && !modal.gift.is_subscription() {
+            let sku_id = modal.gift.sku_id.clone();
+            let in_shop = !sku_id.is_empty() && self.shop_product(&sku_id).is_some();
+            let secondary_label = if in_shop {
+                dc_intl::t("1/c+BN")
+            } else {
+                dc_intl::tr("View in Shop")
+            };
+            buttons.insert(
+                0,
+                modal::button(
+                    "settings-gift-use-now",
+                    secondary_label,
+                    modal::Tone::Secondary,
+                    move |this, _, cx| {
+                        this.settings_extra.gift.close();
+                        this.close_settings(cx);
+                        this.open_shop(cx);
+                        if in_shop {
+                            this.shop_open_product(&sku_id, cx);
+                        }
+                    },
+                ),
+            );
+        }
+
         Some(modal::Spec {
             id: "settings-gift-modal",
             title: header_text(modal, step, &me).into(),
-            subtitle: body
+            subtitle: subtitle_text
                 .map(|text| div().child(text).into_any_element())
                 .or(second.map(|text| div().child(text).into_any_element())),
-            body: None,
-            buttons: vec![modal::button(
-                "settings-gift-primary",
-                button_text(step, &modal.gift, modal.custom),
-                tone,
-                |this, _, cx| this.redeem_gift_pressed(cx),
-            )],
+            body: body_el,
+            buttons,
             close: Box::new(|this, _, _| this.settings_extra.gift.close()),
         })
     }
@@ -842,7 +1017,13 @@ impl Root {
             );
         }
         if gift.promo {
-            let code = self.gift_text(cx);
+            let asked = gift.asked.clone();
+            let raw_input = self.gift_text(cx);
+            let normalized_code = if !asked.is_empty() {
+                asked
+            } else {
+                normalize(&raw_input).unwrap_or_else(|| raw_input.trim().to_owned())
+            };
             row = row.child(
                 div()
                     .absolute()
@@ -863,7 +1044,9 @@ impl Root {
                             .child("Click here")
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.settings_open_url(
-                                    &format!("https://discord.com/billing/promotions/{code}"),
+                                    &format!(
+                                        "https://discord.com/billing/promotions/{normalized_code}"
+                                    ),
                                     cx,
                                 );
                             })),
@@ -1131,5 +1314,22 @@ mod tests {
         let body = json!({"code": "x", "promotion": {"id": "1"}});
         assert!(Gift::from_json(&body).unwrap().promotion);
         assert!(!nitro_gift().promotion);
+    }
+
+    #[test]
+    fn a_collectibles_gift_walks_confirm_success() {
+        let shop_gift = Gift::from_json(&json!({
+            "code": "shopgiftcode1234",
+            "sku_id": "1144058522808614923",
+            "uses": 0,
+            "max_uses": 1,
+            "user": {"id": "1", "username": "wumpus", "global_name": "Wumpus"},
+            "store_listing": {"sku": {"name": "Cat Ears Noir"}},
+        }))
+        .unwrap();
+        let mut modal = Modal::new(shop_gift, None);
+        assert_eq!(modal.step(), Step::Confirm);
+        modal.accepted = true;
+        assert_eq!(modal.step(), Step::Success);
     }
 }

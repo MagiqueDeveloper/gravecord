@@ -18,12 +18,13 @@ pub(crate) use math::UploadType;
 
 use super::modal::{self, Tone};
 use super::tooltip::{Side, Tip};
-use super::{Root, color, icon};
+use super::{Root, color, editor_style, icon};
+use crate::editor::{Editor, EditorEvent};
 use crate::net::Request;
 use gpui::{
-    AnyElement, Bounds, Context, FontWeight, InteractiveElement, IntoElement, MouseButton,
-    MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement, Pixels, SharedString, Styled,
-    Window, canvas, div, img, prelude::*, px,
+    AnyElement, Bounds, Context, Entity, Focusable, FontWeight, InteractiveElement, IntoElement,
+    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement, Pixels,
+    ScrollHandle, SharedString, Styled, Window, canvas, div, img, prelude::*, px,
 };
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
@@ -37,6 +38,8 @@ const DELETE_PREFIX: &str = "recent-avatar-delete:";
 const THUMB_PREFIX: &str = "recent-avatar:";
 /// A recent avatar fetched at 1024 to be cropped (`onSelectRecentAvatar`): `recent-avatar-full:{id}`.
 pub(super) const FULL_PREFIX: &str = "recent-avatar-full:";
+/// Trending/search Tenor GIF lists fetched inside the select modal (`crop-gif:trending` / `crop-gif:search:...`).
+const GIF_FETCH_PREFIX: &str = "crop-gif:";
 /// `recentAvatarsLimit` (module 685663).
 const RECENT_LIMIT: usize = 6;
 /// `shouldFetch`: the list is fetched again after five minutes.
@@ -54,6 +57,29 @@ const GIF_GRID: [(&str, &str); 4] = [
     ("963f22200d58a4d8.gif", "4637e85fff87537c.png"),
     ("918ac9ba948b5e6b.gif", "ca693e3ef16951f4.png"),
 ];
+
+fn percent_encode_gif_query(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for byte in raw.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
+            out.push(byte as char);
+        } else if byte == b' ' {
+            out.push_str("%20");
+        } else {
+            out.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    out
+}
+
+struct CropGifPicker {
+    editor: Entity<Editor>,
+    _sub: gpui::Subscription,
+    scroll: ScrollHandle,
+    query: String,
+    results: Vec<super::gifs::Gif>,
+    loading: bool,
+}
 /// `.overlay_tvT5v-{box-shadow:0 0 0 9999px rgba(47,49,54,.6)}`.
 const DIM: [u8; 4] = [47, 49, 54, 153];
 /// The arrow-key step of the slider (`keyboardStep: .025`).
@@ -156,6 +182,7 @@ impl Recent {
 pub(super) struct Select {
     pub purpose: Purpose,
     gif_hovered: bool,
+    gif_picker: Option<CropGifPicker>,
     /// `setFetchError`: the selected recent avatar could not be fetched.
     error: Option<String>,
     /// `x`: a recent avatar is being fetched.
@@ -318,6 +345,7 @@ impl Root {
         self.image_crop.select = Some(Select {
             purpose,
             gif_hovered: false,
+            gif_picker: None,
             error: None,
             busy: false,
             hovered: None,
@@ -445,6 +473,7 @@ impl Root {
                     uri,
                     image,
                     &stem,
+                    None,
                     cx,
                 );
             }
@@ -607,7 +636,11 @@ impl Root {
             },
         };
         // `assetOrigin` (module 469054): a recent avatar kept as it was is the archived asset, an edited one its
-        // edit, any other picture a new asset. GAP: the save sends every origin as a new picture.
+        // edit, any other picture a new asset.
+        let archived_id = match (&crop.original, editor.has_edits) {
+            (Some(avatar), false) => Some(avatar.id.clone()),
+            _ => None,
+        };
         let origin = match (&crop.original, editor.has_edits) {
             (Some(_), false) => "ARCHIVED_ASSET",
             (Some(_), true) => "EDITED_ARCHIVED_ASSET",
@@ -668,7 +701,13 @@ impl Root {
                         );
                         // `onCrop` closes the select modal (`O`: `r()` before `onComplete`).
                         this.image_crop.select = None;
-                        this.image_crop_done(crop.purpose, &crop.file_name, cropped, cx);
+                        this.image_crop_done(
+                            crop.purpose,
+                            &crop.file_name,
+                            cropped,
+                            archived_id,
+                            cx,
+                        );
                     }
                     Err(error) => {
                         tracing::warn!("image-crop: cropping failed: {error}");
@@ -691,6 +730,7 @@ impl Root {
         purpose: Purpose,
         file_name: &str,
         cropped: output::Cropped,
+        archived_id: Option<String>,
         cx: &mut Context<Self>,
     ) {
         let uri = cropped.data_uri();
@@ -709,6 +749,7 @@ impl Root {
                     uri,
                     cropped.gpui_image(),
                     &stem,
+                    archived_id,
                     cx,
                 );
             }
@@ -935,7 +976,84 @@ impl Root {
             cx.notify();
             return true;
         }
+        if let Some(rest) = key.strip_prefix(GIF_FETCH_PREFIX) {
+            let expected = self
+                .image_crop
+                .select
+                .as_ref()
+                .and_then(|s| s.gif_picker.as_ref())
+                .map(|p| {
+                    if p.query.trim().is_empty() {
+                        "trending".to_owned()
+                    } else {
+                        format!("search:{}", p.query.trim())
+                    }
+                });
+            if expected.as_deref() != Some(rest) {
+                return true;
+            }
+            let ok = body["ok"].as_bool().unwrap_or(false);
+            let items = if ok {
+                super::gifs::gifs_of(&body["body"])
+            } else {
+                Vec::new()
+            };
+            for gif in &items {
+                self.request_image(
+                    gif.picture.clone(),
+                    super::gifs::preview_gif_url(&gif.picture),
+                );
+            }
+            if let Some(select) = self.image_crop.select.as_mut() {
+                if !ok {
+                    select.error = body["body"]["message"].as_str().map(str::to_owned);
+                } else {
+                    select.error = None;
+                }
+                if let Some(picker) = select.gif_picker.as_mut() {
+                    picker.loading = false;
+                    picker.results = items;
+                }
+            }
+            cx.notify();
+            return true;
+        }
         false
+    }
+
+    fn request_crop_gif_list(&mut self, query: &str, cx: &mut Context<Self>) {
+        let trimmed = query.trim();
+        let (key, route) = if trimmed.is_empty() {
+            (
+                format!("{GIF_FETCH_PREFIX}trending"),
+                "/gifs/trending-gifs?media_format=gif&locale=en-US&limit=24".to_owned(),
+            )
+        } else {
+            let encoded = percent_encode_gif_query(trimmed);
+            (
+                format!("{GIF_FETCH_PREFIX}search:{trimmed}"),
+                format!("/gifs/search?q={encoded}&media_format=gif&locale=en-US&limit=24"),
+            )
+        };
+        if let Some(picker) = self
+            .image_crop
+            .select
+            .as_mut()
+            .and_then(|s| s.gif_picker.as_mut())
+        {
+            if picker.query == trimmed && (!picker.results.is_empty() || picker.loading) {
+                return;
+            }
+            picker.query = trimmed.to_owned();
+            picker.loading = true;
+        }
+        let _ = self.requests.send(Request::Rest {
+            key: Some(key),
+            method: reqwest::Method::GET,
+            route,
+            body: None,
+        });
+        cx.notify();
     }
 
     /// A recent avatar fetched at 1024 opens the cropper (`onSelectRecentAvatar`); the file is named by `yM`.
@@ -953,6 +1071,11 @@ impl Root {
         };
         select.busy = false;
         let purpose = select.purpose;
+        if let Some(gif_id) = id.strip_prefix("gif:") {
+            select.gif_picker = None;
+            self.open_crop(purpose, bytes, format!("{gif_id}.gif"), None, cx);
+            return;
+        }
         let Some(avatar) = self
             .image_crop
             .recent
@@ -1159,39 +1282,205 @@ impl Root {
                 }
                 cx.notify();
             }))
+            .on_click(cx.listener(|this, _, window, cx| {
+                let editor = cx.new(|cx| {
+                    let mut editor = Editor::new(editor_style(), cx);
+                    editor.set_reports_all_edits(true);
+                    editor.set_placeholder(
+                        super::plugin_hooks::gif_provider_placeholder()
+                            .unwrap_or_else(|| "Search GIFs".to_owned()),
+                    );
+                    editor
+                });
+                let sub = cx.subscribe(&editor, |this, editor, event: &EditorEvent, cx| {
+                    if matches!(event, EditorEvent::Edited) {
+                        let query = editor.read(cx).text().trim().to_owned();
+                        this.request_crop_gif_list(&query, cx);
+                    }
+                });
+                let handle = editor.read(cx).focus_handle(cx);
+                if let Some(select) = this.image_crop.select.as_mut() {
+                    select.error = None;
+                    select.gif_picker = Some(CropGifPicker {
+                        editor,
+                        _sub: sub,
+                        scroll: ScrollHandle::new(),
+                        query: String::new(),
+                        results: Vec::new(),
+                        loading: false,
+                    });
+                }
+                window.focus(&handle, cx);
+                this.request_crop_gif_list("", cx);
+            }))
             .child(grid)
             .child(div().relative().child(label(
                 dc_intl::t("xsC+/y").to_owned(),
                 premium_kind,
                 "crop_gif",
-            )))
-            // GAP: the Choose GIF picker (module 491981, Tenor search) is not built; the tile opens nothing yet.
-            ;
-        let mut body = div().flex().flex_col().gap(px(24.)).child(
-            div()
+            )));
+        let body = if let Some(picker) = select.gif_picker.as_ref() {
+            let mut panel = div()
+                .w(px(430.))
+                .max_w_full()
                 .flex()
                 .flex_col()
-                .gap(px(8.))
-                .child(div().flex().gap(px(8.)).child(upload).child(gif))
-                // `imageSpecifications` (the profile banner's `IhzZlo`).
-                .when(purpose == Purpose::ProfileBanner, |this| {
-                    this.child(
-                        div()
-                            .px(px(4.))
-                            .text_size(px(14.))
-                            .line_height(px(18.))
-                            .text_color(color("--text-muted"))
-                            .child(dc_intl::t("IhzZlo")),
-                    )
-                }),
-        );
-        if purpose.recent_avatars() {
-            body = body.child(self.recent_avatars_section(select, window, cx));
-        }
-        body = body.children(self.better_image_editor_select_shelf(purpose, cx));
+                .gap(px(12.))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(8.))
+                        .child(
+                            div()
+                                .id("image-select-gif-back")
+                                .h(px(32.))
+                                .px(px(12.))
+                                .rounded(px(6.))
+                                .bg(color("--background-mod-normal"))
+                                .hover(|s| s.bg(color("--interactive-background-selected")))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .cursor_pointer()
+                                .text_size(px(13.))
+                                .font_weight(FontWeight(600.))
+                                .text_color(color("--text-strong"))
+                                .child("Back")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    if let Some(select) = this.image_crop.select.as_mut() {
+                                        select.gif_picker = None;
+                                        select.error = None;
+                                    }
+                                    cx.notify();
+                                })),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .h(px(32.))
+                                .px(px(10.))
+                                .rounded(px(6.))
+                                .bg(color("--input-background-default"))
+                                .border_1()
+                                .border_color(color("--border-subtle"))
+                                .flex()
+                                .items_center()
+                                .child(picker.editor.clone()),
+                        ),
+                );
+            if let Some(err) = select.error.as_ref() {
+                panel = panel.child(
+                    div()
+                        .text_size(px(13.))
+                        .text_color(color("--text-feedback-critical"))
+                        .child(err.clone()),
+                );
+            }
+            if picker.loading && picker.results.is_empty() {
+                panel = panel.child(
+                    div()
+                        .h(px(320.))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .text_size(px(14.))
+                        .text_color(color("--text-muted"))
+                        .child("Loading GIFs..."),
+                );
+            } else if picker.results.is_empty() {
+                panel = panel.child(
+                    div()
+                        .h(px(320.))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .text_size(px(14.))
+                        .text_color(color("--text-muted"))
+                        .child("No GIFs found"),
+                );
+            } else {
+                let busy = select.busy;
+                panel = panel.child(
+                    div()
+                        .id("crop-gif-grid")
+                        .h(px(340.))
+                        .w(px(430.))
+                        .max_w_full()
+                        .overflow_y_scroll()
+                        .track_scroll(&picker.scroll)
+                        .child(
+                            div()
+                                .flex()
+                                .flex_wrap()
+                                .gap(px(8.))
+                                .children(picker.results.iter().enumerate().map(|(index, item)| {
+                                    let gif_id = item.id.clone();
+                                    let gif_url = item.picture.clone();
+                                    let picture = self.images.get(&gif_url).cloned();
+                                    div()
+                                        .id(("crop-gif-item", index))
+                                        .w(px(134.))
+                                        .h(px(96.))
+                                        .rounded(px(6.))
+                                        .overflow_hidden()
+                                        .bg(color("--background-mod-normal"))
+                                        .when(!busy, |d| d.cursor_pointer())
+                                        .children(picture.map(|picture| {
+                                            img(picture)
+                                                .size_full()
+                                                .object_fit(gpui::ObjectFit::Cover)
+                                        }))
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            let Some(select) = this.image_crop.select.as_mut() else {
+                                                return;
+                                            };
+                                            if select.busy {
+                                                return;
+                                            }
+                                            select.busy = true;
+                                            select.error = None;
+                                            let key = format!("{FULL_PREFIX}gif:{gif_id}");
+                                            this.requested.remove(&key);
+                                            this.request_image(key, gif_url.clone());
+                                            cx.notify();
+                                        }))
+                                })),
+                        ),
+                );
+            }
+            panel
+        } else {
+            let mut body = div().flex().flex_col().gap(px(24.)).child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.))
+                    .child(div().flex().gap(px(8.)).child(upload).child(gif))
+                    // `imageSpecifications` (the profile banner's `IhzZlo`).
+                    .when(purpose == Purpose::ProfileBanner, |this| {
+                        this.child(
+                            div()
+                                .px(px(4.))
+                                .text_size(px(14.))
+                                .line_height(px(18.))
+                                .text_color(color("--text-muted"))
+                                .child(dc_intl::t("IhzZlo")),
+                        )
+                    }),
+            );
+            if purpose.recent_avatars() {
+                body = body.child(self.recent_avatars_section(select, window, cx));
+            }
+            body.children(self.better_image_editor_select_shelf(purpose, cx))
+        };
         let spec = modal::Spec {
             id: "image-select",
-            title: purpose.title().into(),
+            title: if select.gif_picker.is_some() {
+                dc_intl::t("xsC+/y").into()
+            } else {
+                purpose.title().into()
+            },
             subtitle: None,
             body: Some(body.into_any_element()),
             buttons: Vec::new(),

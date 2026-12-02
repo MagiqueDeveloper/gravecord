@@ -18,8 +18,6 @@ pub(crate) enum Outcome {
     Opened(&'static str),
     /// The link names something this account does not have (an unknown server or channel) or must not open by a link.
     Missing(&'static str),
-    /// A place of the web router the app has no screen for yet.
-    NotBuilt(&'static str),
 }
 
 impl Outcome {
@@ -27,7 +25,6 @@ impl Outcome {
         match self {
             Outcome::Opened(place) => format!("opened {place}"),
             Outcome::Missing(why) => format!("missing: {why}"),
-            Outcome::NotBuilt(place) => format!("not built: {place}"),
         }
     }
 }
@@ -160,15 +157,7 @@ impl Root {
     /// The channel a server opens on when a link names only the server: the one last open there, else the first text
     /// channel of its list.
     fn default_channel_of(&self, guild: Id) -> Option<Id> {
-        super::last_channel::channel_of(guild).or_else(|| {
-            self.stores.guild(guild).and_then(|known| {
-                known
-                    .sidebar_rows()
-                    .iter()
-                    .find(|channel| channel.kind == ChannelKind::Text)
-                    .map(|channel| channel.id)
-            })
-        })
+        self.last_channel_of(guild)
     }
 
     /// Runs `open` with the window once the current update is over (some openers build text fields, which need it).
@@ -325,6 +314,13 @@ impl Root {
                     return Outcome::Missing("direct message");
                 };
                 if let Some(g) = resolved_guild {
+                    if !self
+                        .stores
+                        .guild(g)
+                        .is_some_and(|known| self.can_select_guild_channel(known, channel))
+                    {
+                        return Outcome::Missing("channel");
+                    }
                     // A link never joins a voice channel: that is a click on the channel's own row.
                     if self.channel_kind(channel) == Some(ChannelKind::Voice) {
                         self.select(g, self.default_channel_of(g));
@@ -350,7 +346,12 @@ impl Root {
                 thread,
                 message,
             } => {
-                if self.guild_holding(thread) != Some(guild) {
+                if self.guild_holding(thread) != Some(guild)
+                    || !self
+                        .stores
+                        .guild(guild)
+                        .is_some_and(|known| self.can_select_guild_channel(known, thread))
+                {
                     return Outcome::Missing("thread");
                 }
                 match message {
@@ -379,7 +380,10 @@ impl Root {
                         self.open_boost_page(cx);
                         Outcome::Opened("server boosts")
                     }
-                    "shop" | "game-shop" => Outcome::NotBuilt("server page of the list"),
+                    "shop" | "game-shop" => {
+                        self.open_server_shop(guild, cx);
+                        Outcome::Opened("server shop")
+                    }
                     _ => Outcome::Opened("server"),
                 }
             }

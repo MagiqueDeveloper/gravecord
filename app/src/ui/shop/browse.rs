@@ -680,6 +680,7 @@ impl Root {
                 this.shop_filters_changed(cx);
             }))
             .child(text(14., 18., 500., "--text-strong").child(dc_intl::tr("Reset")));
+        let filter_scroll = self.shop.filter_scroll.clone();
         div()
             .id("shop-filter-panel")
             .parity("shop-filters")
@@ -693,42 +694,50 @@ impl Root {
             .border(px(1.))
             .border_color(color("--border-subtle"))
             .bg(color("--background-base-low"))
-            .overflow_y_scroll()
-            .p(px(16.))
-            .flex()
-            .flex_col()
-            .gap(px(24.))
+            .overflow_hidden()
             .child(
                 div()
+                    .id("shop-filter-panel-scroll")
+                    .size_full()
+                    .overflow_y_scroll()
+                    .track_scroll(&filter_scroll)
+                    .p(px(16.))
                     .flex()
                     .flex_col()
-                    .child(heading("Item Type"))
-                    .child(types),
+                    .gap(px(24.))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .child(heading("Item Type"))
+                            .child(types),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .child(heading("Show Only"))
+                            .child(only),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(12.))
+                            .child(heading("Color"))
+                            .child(swatches),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(12.))
+                            .child(heading("Theme"))
+                            .child(themes),
+                    )
+                    .child(reset),
             )
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .child(heading("Show Only"))
-                    .child(only),
-            )
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(12.))
-                    .child(heading("Color"))
-                    .child(swatches),
-            )
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(12.))
-                    .child(heading("Theme"))
-                    .child(themes),
-            )
-            .child(reset)
+            .child(crate::ui::settings::auto_scrollbar(filter_scroll))
             .into_any_element()
     }
 

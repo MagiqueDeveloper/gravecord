@@ -34,6 +34,49 @@ pub(super) const EVENT_KEY: &str = "coded-event:";
 pub(super) const GIFT_ROUTE_KEY: &str = "gift-route-resolve:";
 /// The key of an event cover picture.
 const EVENT_COVER_KEY: &str = "coded-event-cover:";
+/// The key of an application public summary (`GET /applications/{app}/public?with_guild=false`).
+pub(super) const APP_KEY: &str = "coded-app:";
+/// The key of a user profile fetch (`GET /users/{uid}/profile`).
+pub(super) const USER_KEY: &str = "coded-user:";
+/// The key of a resolved application icon image.
+const APP_ICON_KEY: &str = "coded-app-icon:";
+/// The key of a resolved user avatar image.
+const USER_AVATAR_KEY: &str = "coded-user-avatar:";
+
+struct CodedActionSpec {
+    id: String,
+    header_label: &'static str,
+    glyph: &'static str,
+    image_key: Option<String>,
+    title: String,
+    detail: Option<String>,
+    button_label: &'static str,
+}
+
+fn parse_guild_product_code(code: &str) -> Option<(Id, Option<Id>)> {
+    if let Some((guild, sku)) = code.split_once('-') {
+        Some((guild.parse().ok()?, sku.parse().ok()))
+    } else {
+        Some((code.parse().ok()?, None))
+    }
+}
+
+fn parse_app_storefront_code(code: &str) -> Option<(Id, Option<Id>)> {
+    if let Some((app, sku)) = code.split_once(':') {
+        Some((app.parse().ok()?, sku.parse().ok()))
+    } else {
+        Some((code.parse().ok()?, None))
+    }
+}
+
+fn parse_social_layer_code(code: &str) -> Option<(&str, Id)> {
+    let (skus, id) = code.rsplit_once('-')?;
+    Some((skus, id.parse().ok()?))
+}
+
+fn parse_user_wishlist_code(code: &str) -> Option<Id> {
+    code.strip_prefix("wishlist-").unwrap_or(code).parse().ok()
+}
 /// `cT` of module 679636: official servers whose invites a DM shows no card for.
 const DM_HIDDEN_INVITES: [&str; 4] = [
     "discord-developers",
@@ -533,6 +576,46 @@ impl Root {
                         self.event_fetch_counts(guild, event);
                     }
                 }
+                Kind::AppDirectoryProfile
+                | Kind::AppDirectoryStorefront
+                | Kind::AppDirectoryStorefrontSku
+                | Kind::AppOauth2Link
+                | Kind::ActivityBookmark
+                | Kind::EmbeddedActivityInvite
+                | Kind::SocialLayerStorefrontApp
+                | Kind::GameProfile => {
+                    let app_id = match link.kind {
+                        Kind::AppDirectoryStorefrontSku => {
+                            parse_app_storefront_code(&link.code).map(|(app, _)| app)
+                        }
+                        Kind::SocialLayerStorefrontApp => {
+                            parse_social_layer_code(&link.code).map(|(_, app)| app)
+                        }
+                        _ => link.code.parse::<Id>().ok(),
+                    };
+                    if let Some(app_id) = app_id {
+                        let key = format!("{APP_KEY}{app_id}");
+                        if self.coded_links.asked.insert(key.clone()) {
+                            let _ = self.requests.send(Request::Fetch {
+                                key,
+                                route: format!("/applications/{app_id}/public?with_guild=false"),
+                            });
+                        }
+                    }
+                }
+                Kind::UserProfile | Kind::UserWishlist => {
+                    if let Some(uid) = parse_user_wishlist_code(&link.code)
+                        && !self.stores.users.contains_key(&uid)
+                    {
+                        let key = format!("{USER_KEY}{uid}");
+                        if self.coded_links.asked.insert(key.clone()) {
+                            let _ = self.requests.send(Request::Fetch {
+                                key,
+                                route: format!("/users/{uid}/profile"),
+                            });
+                        }
+                    }
+                }
                 _ => {}
             }
         }
@@ -625,6 +708,38 @@ impl Root {
                     self.show_inaccessible_link(false);
                 } else {
                     self.open_event_link(*guild, *event, cx);
+                }
+            }
+            cx.notify();
+            return true;
+        }
+        if let Some(app_id) = key.strip_prefix(APP_KEY) {
+            self.fetched.insert(key.to_owned(), body.clone());
+            if body["fetch_failed"] != true
+                && let Some(hash) = body["icon"].as_str().filter(|s| !s.is_empty())
+            {
+                let icon_key = format!("{APP_ICON_KEY}{app_id}");
+                if self.coded_links.asked.insert(icon_key.clone()) {
+                    self.request_image(
+                        icon_key,
+                        format!("https://cdn.discordapp.com/app-icons/{app_id}/{hash}.png?size=128"),
+                    );
+                }
+            }
+            cx.notify();
+            return true;
+        }
+        if let Some(uid) = key.strip_prefix(USER_KEY) {
+            self.fetched.insert(key.to_owned(), body.clone());
+            if body["fetch_failed"] != true
+                && let Some(hash) = body["user"]["avatar"].as_str().filter(|s| !s.is_empty())
+            {
+                let avatar_key = format!("{USER_AVATAR_KEY}{uid}");
+                if self.coded_links.asked.insert(avatar_key.clone()) {
+                    self.request_image(
+                        avatar_key,
+                        format!("https://cdn.discordapp.com/avatars/{uid}/{hash}.png?size=128"),
+                    );
                 }
             }
             cx.notify();
@@ -1255,16 +1370,345 @@ impl Root {
         )
     }
 
-    /// The types without a card of their own here. The official cards need data this client does not load yet
-    /// (application directory listings, SKUs and store listings, game profiles, guild products, collectibles); the
-    /// link itself stays in the text and opens where `follow_link` takes it.
+    fn coded_action_card(
+        &self,
+        spec: CodedActionSpec,
+        on_click: impl Fn(&mut Self, &mut gpui::Window, &mut Context<Self>) + 'static,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let CodedActionSpec {
+            id,
+            header_label,
+            glyph,
+            image_key,
+            title,
+            detail,
+            button_label,
+        } = spec;
+        let picture = image_key.and_then(|key| self.images.get(&key).cloned());
+        let tile = div()
+            .size(px(48.))
+            .flex_none()
+            .rounded(px(12.))
+            .overflow_hidden()
+            .bg(color("--background-mod-subtle"))
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(match picture {
+                Some(pic) => img(pic)
+                    .size(px(48.))
+                    .rounded(px(12.))
+                    .object_fit(ObjectFit::Cover)
+                    .into_any_element(),
+                None => icon(glyph, 24., "--interactive-icon-default").into_any_element(),
+            });
+        let button = ds_button(id, button_label, ButtonLook::Secondary, false, None)
+            .w_auto()
+            .on_click(cx.listener(move |this, _, window, cx| {
+                on_click(this, window, cx);
+            }));
+        frame()
+            .parity_with_border("coded-action", 1.)
+            .child(header(header_label))
+            .child(
+                body()
+                    .child(
+                        header_line()
+                            .child(tile)
+                            .child(info(
+                                title_text(title, false).into_any_element(),
+                                detail.map(|text| div().child(text).into_any_element()),
+                            )),
+                    )
+                    .child(button),
+            )
+            .into_any_element()
+    }
+
     fn other_card(
         &self,
-        _link: &CodedLink,
+        link: &CodedLink,
         _message: &Message,
-        _cx: &mut Context<Self>,
+        cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
-        None
+        let app_summary = |app_id: Id| -> (String, Option<String>, Option<String>) {
+            let fetched = self.fetched.get(&format!("{APP_KEY}{app_id}"));
+            let name = fetched
+                .and_then(|v| v["name"].as_str())
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+            let summary = fetched
+                .and_then(|v| v["summary"].as_str().or_else(|| v["description"].as_str()))
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|s| s.chars().take(90).collect());
+            let icon_key = fetched
+                .filter(|v| v["icon"].as_str().is_some_and(|s| !s.is_empty()))
+                .map(|_| format!("{APP_ICON_KEY}{app_id}"));
+            (name.unwrap_or_else(|| "Discord App".to_owned()), summary, icon_key)
+        };
+        let url = link.url.clone();
+        let code = link.code.clone();
+        match link.kind {
+            Kind::ServerShop => {
+                let guild_id: Id = code.parse().ok()?;
+                let name = self
+                    .stores
+                    .guild(guild_id)
+                    .map(|g| g.name.clone())
+                    .unwrap_or_else(|| "Server Shop".to_owned());
+                Some(self.coded_action_card(
+                    CodedActionSpec {
+                        id: format!("coded-server-shop-{guild_id}"),
+                        header_label: "Server Shop",
+                        glyph: "storefront_badge",
+                        image_key: self
+                            .stores
+                            .guild(guild_id)
+                            .and_then(|g| g.icon.as_ref().map(|_| format!("guild:{guild_id}"))),
+                        title: name,
+                        detail: Some("Browse server products and perks".to_owned()),
+                        button_label: "View Shop",
+                    },
+                    move |this, _, cx| {
+                        this.open_server_shop(guild_id, cx);
+                    },
+                    cx,
+                ))
+            }
+            Kind::GuildProduct => {
+                let (guild_id, sku_id) = parse_guild_product_code(&code)?;
+                let title = self
+                    .stores
+                    .guild(guild_id)
+                    .map(|g| format!("{} Shop", g.name))
+                    .unwrap_or_else(|| "Server Product".to_owned());
+                let detail = sku_id.map(|sku| format!("Product #{sku}"));
+                Some(self.coded_action_card(
+                    CodedActionSpec {
+                        id: format!("coded-guild-product-{guild_id}"),
+                        header_label: "Server Shop Product",
+                        glyph: "storefront_badge",
+                        image_key: None,
+                        title,
+                        detail,
+                        button_label: "View Product",
+                    },
+                    move |this, _, cx| {
+                        this.open_server_shop(guild_id, cx);
+                    },
+                    cx,
+                ))
+            }
+            Kind::AppDirectoryProfile
+            | Kind::AppDirectoryStorefront
+            | Kind::AppDirectoryStorefrontSku => {
+                let (app_id, sku_id) = parse_app_storefront_code(&code)?;
+                let (name, summary, icon_key) = app_summary(app_id);
+                let is_store = matches!(
+                    link.kind,
+                    Kind::AppDirectoryStorefront | Kind::AppDirectoryStorefrontSku
+                );
+                let header_label = if is_store {
+                    "App Storefront"
+                } else {
+                    "App Directory"
+                };
+                let btn_label = if is_store { "View Shop" } else { "View App" };
+                let detail = summary.or_else(|| sku_id.map(|sku| format!("Item #{sku}")));
+                Some(self.coded_action_card(
+                    CodedActionSpec {
+                        id: format!("coded-app-{app_id}"),
+                        header_label,
+                        glyph: "storefront_badge",
+                        image_key: icon_key,
+                        title: name,
+                        detail,
+                        button_label: btn_label,
+                    },
+                    move |this, _, cx| {
+                        if is_store {
+                            this.open_app_storefront(app_id.to_string(), None, cx);
+                        } else {
+                            this.open_discover(super::discover::Place::App(app_id), cx);
+                        }
+                    },
+                    cx,
+                ))
+            }
+            Kind::AppOauth2Link => {
+                let app_id: Id = code.parse().ok()?;
+                let (name, summary, icon_key) = app_summary(app_id);
+                Some(self.coded_action_card(
+                    CodedActionSpec {
+                        id: format!("coded-oauth2-{app_id}"),
+                        header_label: "Authorize App",
+                        glyph: "link_external_small",
+                        image_key: icon_key,
+                        title: name,
+                        detail: summary
+                            .or_else(|| Some("Add app to server or account".to_owned())),
+                        button_label: "Authorize",
+                    },
+                    move |this, _, cx| {
+                        this.follow_link(&url, &url, cx);
+                    },
+                    cx,
+                ))
+            }
+            Kind::ActivityBookmark | Kind::EmbeddedActivityInvite => {
+                let (name, summary, icon_key) = code
+                    .parse::<Id>()
+                    .ok()
+                    .map(app_summary)
+                    .unwrap_or_else(|| ("Discord Activity".to_owned(), None, None));
+                Some(self.coded_action_card(
+                    CodedActionSpec {
+                        id: format!("coded-activity-{code}"),
+                        header_label: "Activity",
+                        glyph: "system_game_controller",
+                        image_key: icon_key,
+                        title: name,
+                        detail: summary,
+                        button_label: "Launch Activity",
+                    },
+                    move |this, _, cx| {
+                        this.follow_link(&url, &url, cx);
+                    },
+                    cx,
+                ))
+            }
+            Kind::GameProfile => {
+                let (name, summary, icon_key) = code
+                    .parse::<Id>()
+                    .ok()
+                    .map(app_summary)
+                    .unwrap_or_else(|| ("Game Profile".to_owned(), None, None));
+                Some(self.coded_action_card(
+                    CodedActionSpec {
+                        id: format!("coded-game-{code}"),
+                        header_label: "Game Profile",
+                        glyph: "system_game_controller",
+                        image_key: icon_key,
+                        title: name,
+                        detail: summary,
+                        button_label: "View Game",
+                    },
+                    move |this, _, cx| {
+                        this.open_game_profile(code.clone(), cx);
+                    },
+                    cx,
+                ))
+            }
+            Kind::SocialLayerStorefront => {
+                let (_, guild_or_tenant) = parse_social_layer_code(&code)?;
+                Some(self.coded_action_card(
+                    CodedActionSpec {
+                        id: format!("coded-social-shop-{guild_or_tenant}"),
+                        header_label: "Game Shop",
+                        glyph: "shop",
+                        image_key: None,
+                        title: "In-Game Storefront".to_owned(),
+                        detail: None,
+                        button_label: "View Shop",
+                    },
+                    move |this, _, cx| {
+                        this.follow_link(&url, &url, cx);
+                    },
+                    cx,
+                ))
+            }
+            Kind::SocialLayerStorefrontApp => {
+                let (_, app_id) = parse_social_layer_code(&code)?;
+                let (name, summary, icon_key) = app_summary(app_id);
+                Some(self.coded_action_card(
+                    CodedActionSpec {
+                        id: format!("coded-social-app-{app_id}"),
+                        header_label: "Game Shop",
+                        glyph: "shop",
+                        image_key: icon_key,
+                        title: name,
+                        detail: summary,
+                        button_label: "View Shop",
+                    },
+                    move |this, _, cx| {
+                        this.open_game_profile(app_id.to_string(), cx);
+                    },
+                    cx,
+                ))
+            }
+            Kind::CollectiblesShop => Some(self.coded_action_card(
+                CodedActionSpec {
+                    id: "coded-collectibles-shop".to_owned(),
+                    header_label: "Discord Shop",
+                    glyph: "shop",
+                    image_key: None,
+                    title: "Collectibles Shop".to_owned(),
+                    detail: Some("Avatar decorations, profile effects, and bundles".to_owned()),
+                    button_label: "Open Shop",
+                },
+                |this, _, cx| {
+                    this.open_shop(cx);
+                },
+                cx,
+            )),
+            Kind::UserProfile | Kind::UserWishlist => {
+                let uid = parse_user_wishlist_code(&code)?;
+                let wishlist = link.kind == Kind::UserWishlist;
+                let known = self.stores.users.get(&uid);
+                let fetched = self.fetched.get(&format!("{USER_KEY}{uid}"));
+                let display = known
+                    .map(|u| u.display_name().to_owned())
+                    .or_else(|| {
+                        fetched.and_then(|v| {
+                            v["user"]["global_name"]
+                                .as_str()
+                                .or_else(|| v["user"]["username"].as_str())
+                                .filter(|s| !s.is_empty())
+                                .map(str::to_owned)
+                        })
+                    })
+                    .unwrap_or_else(|| format!("User {uid}"));
+                let handle = known
+                    .map(|u| format!("@{}", u.username))
+                    .or_else(|| {
+                        fetched
+                            .and_then(|v| v["user"]["username"].as_str())
+                            .filter(|s| !s.is_empty())
+                            .map(|u| format!("@{u}"))
+                    });
+                let avatar_key = known
+                    .filter(|u| u.avatar.is_some())
+                    .map(|u| super::avatar_source(u).0)
+                    .or_else(|| {
+                        fetched
+                            .filter(|v| v["user"]["avatar"].as_str().is_some_and(|s| !s.is_empty()))
+                            .map(|_| format!("{USER_AVATAR_KEY}{uid}"))
+                    });
+                let (header_label, title, btn_label) = if wishlist {
+                    ("User Wishlist", format!("{display}'s Wishlist"), "View Wishlist")
+                } else {
+                    ("User Profile", display, "View Profile")
+                };
+                Some(self.coded_action_card(
+                    CodedActionSpec {
+                        id: format!("coded-user-{uid}"),
+                        header_label,
+                        glyph: if wishlist { "gift" } else { "friends" },
+                        image_key: avatar_key,
+                        title,
+                        detail: handle,
+                        button_label: btn_label,
+                    },
+                    move |this, _, cx| {
+                        this.open_full_profile_modal(uid, cx);
+                    },
+                    cx,
+                ))
+            }
+            _ => None,
+        }
     }
 }
 
@@ -1272,6 +1716,18 @@ impl Root {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn other_coded_link_codes_parse() {
+        assert_eq!(parse_guild_product_code("10-20"), Some((10, Some(20))));
+        assert_eq!(parse_guild_product_code("10"), Some((10, None)));
+        assert_eq!(parse_app_storefront_code("99:55"), Some((99, Some(55))));
+        assert_eq!(parse_app_storefront_code("99"), Some((99, None)));
+        assert_eq!(parse_social_layer_code("1,2-32"), Some(("1,2", 32)));
+        assert_eq!(parse_social_layer_code("8-9"), Some(("8", 9)));
+        assert_eq!(parse_user_wishlist_code("wishlist-43"), Some(43));
+        assert_eq!(parse_user_wishlist_code("42"), Some(42));
+    }
 
     #[test]
     fn an_invite_click_waits_for_its_resolve() {

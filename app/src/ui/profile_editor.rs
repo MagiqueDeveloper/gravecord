@@ -471,6 +471,7 @@ impl Root {
                 open.pending.avatar = Some(Some(save::Picked {
                     image_uri: uri.clone(),
                     description: None,
+                    avatar_id: None,
                 }));
                 open.avatar_image = super::unread_dms::decode_data_image(uri);
             }
@@ -478,6 +479,7 @@ impl Root {
                 open.pending.banner = Some(Some(save::Picked {
                     image_uri: uri.clone(),
                     description: None,
+                    avatar_id: None,
                 }));
                 open.banner_image = super::unread_dms::decode_data_image(uri);
             }

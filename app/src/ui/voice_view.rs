@@ -10,7 +10,7 @@ use super::video_tiles::{self, Candidate, TileKind};
 use super::{Root, color, icon};
 use crate::parity::Parity;
 use crate::storage;
-use dc_state::{Id, User};
+use dc_state::{Channel, Id, User};
 use dc_tokens::Theme;
 use gpui::{
     AnyElement, Bounds, Context, FontWeight, Hsla, IntoElement, MouseMoveEvent, PathBuilder,
@@ -4883,6 +4883,36 @@ impl Root {
     }
 
     // ---- not in the call ----
+
+    pub(in crate::ui) fn locked_voice_channel_notice(&self, channel: &Channel) -> AnyElement {
+        div()
+            .id("locked-voice-channel-notice")
+            .absolute()
+            .inset_0()
+            .flex()
+            .flex_col()
+            .items_center()
+            .justify_center()
+            .gap(px(12.))
+            .child(icon("access_lock", 72., "--text-brand"))
+            .child(
+                div()
+                    .text_size(px(24.))
+                    .font_weight(FontWeight(700.))
+                    .text_color(color("--white"))
+                    .child("This is a locked voice channel"),
+            )
+            .child(
+                div()
+                    .text_size(px(14.))
+                    .text_color(color("--white"))
+                    .child(format!(
+                        "You do not have permission to join {}.",
+                        channel.name
+                    )),
+            )
+            .into_any_element()
+    }
 
     /// `484191.js`: the channel's name and who is in it, over the blue gradient, with Join Voice.
     fn disconnected_view(

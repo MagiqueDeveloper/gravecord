@@ -564,6 +564,8 @@ mod guard {
         "link_destination",
         "message_items",
         "message_items_saved",
+        "push_saved_image_rows",
+        "saved_link_rows",
         "search_result_items",
     ];
 

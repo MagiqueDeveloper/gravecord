@@ -2,11 +2,33 @@
 //! `PremiumSubscriptionPauseModalSelect` duration/cancel picker and `cN` pause confirmation step.
 
 use super::{Root, color, icon};
+use crate::net::Request;
+use chrono::{Datelike, Duration, Utc};
 use dc_intl::Arg;
 use gpui::{
     AnyElement, Context, FontWeight, IntoElement, SharedString, deferred, div, prelude::*, px, rgba,
 };
+use serde_json::{Value, json};
 use std::borrow::Cow;
+
+pub(in crate::ui) const PAUSE_SUB_KEY: &str = "billing:pause-subscription";
+
+fn format_short_month_day_year(dt: chrono::DateTime<Utc>) -> String {
+    format!("{} {}, {}", dt.format("%b"), dt.day(), dt.year())
+}
+
+fn compute_pause_dates(base_iso: Option<&str>, days: u32) -> (String, String, String) {
+    let base_dt = base_iso
+        .and_then(|iso| chrono::DateTime::parse_from_rfc3339(iso).ok())
+        .map(|dt| dt.with_timezone(&Utc))
+        .unwrap_or_else(Utc::now);
+    let resume_dt = base_dt + Duration::days(i64::from(days.max(1)));
+    (
+        format_short_month_day_year(base_dt),
+        format_short_month_day_year(resume_dt),
+        resume_dt.to_rfc3339(),
+    )
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[allow(dead_code)]
@@ -26,6 +48,8 @@ pub(crate) enum PauseSubStep {
 #[derive(Clone, Debug)]
 #[allow(dead_code)]
 pub(crate) struct SubscriptionPauseModal {
+    pub subscription_id: String,
+    pub pause_base_iso: Option<String>,
     pub status: PauseSubStatus,
     pub step: PauseSubStep,
     pub durations_days: Vec<u32>,
@@ -33,10 +57,65 @@ pub(crate) struct SubscriptionPauseModal {
     pub selected_days: u32,
     pub pause_date_label: String,
     pub resume_date_label: String,
+    pub busy: bool,
     pub has_error: bool,
+    pub error: Option<String>,
 }
 
 impl Root {
+    pub(in crate::ui) fn open_subscription_pause_modal(
+        &mut self,
+        sub: &dc_state::premium::Subscription,
+        cx: &mut Context<Self>,
+    ) {
+        let status = match sub.status {
+            8 => PauseSubStatus::Paused,
+            2 | 6 | 7 => PauseSubStatus::PastDue,
+            _ => PauseSubStatus::Active,
+        };
+        let base_iso = sub.current_period_end.clone();
+        let (pause_date_label, resume_date_label, _) =
+            compute_pause_dates(base_iso.as_deref(), 30);
+        self.subscription_pause_modal = Some(SubscriptionPauseModal {
+            subscription_id: sub.id.clone(),
+            pause_base_iso: base_iso,
+            status,
+            step: PauseSubStep::Select,
+            durations_days: vec![30, 60, 90],
+            selected_days: 30,
+            pause_date_label,
+            resume_date_label,
+            busy: false,
+            has_error: false,
+            error: None,
+        });
+        cx.notify();
+    }
+
+    pub(super) fn handle_subscription_pause_response(
+        &mut self,
+        body: &Value,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(modal) = self.subscription_pause_modal.as_mut() else {
+            return;
+        };
+        modal.busy = false;
+        let (ok, inner) = super::unwrap_rest_response(body);
+        if ok {
+            self.subscription_pause_modal = None;
+            self.refresh_subscriptions();
+            self.show_success_toast("Subscription paused.".to_owned(), cx);
+        } else {
+            modal.has_error = true;
+            modal.error = inner["message"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned);
+        }
+        cx.notify();
+    }
+
     pub(crate) fn close_subscription_pause(&mut self) -> bool {
         self.subscription_pause_modal.take().is_some()
     }
@@ -206,6 +285,15 @@ impl Root {
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         if let Some(m) = this.subscription_pause_modal.as_mut() {
                                             m.selected_days = val;
+                                            if val > 0 {
+                                                let (pause_lbl, resume_lbl, _) =
+                                                    compute_pause_dates(
+                                                        m.pause_base_iso.as_deref(),
+                                                        val,
+                                                    );
+                                                m.pause_date_label = pause_lbl;
+                                                m.resume_date_label = resume_lbl;
+                                            }
                                         }
                                         cx.notify();
                                     }))
@@ -259,12 +347,19 @@ impl Root {
                                     .text_color(color("--white"))
                                     .child(dc_intl::t("3PatSz"))
                                     .on_click(cx.listener(move |this, _, _, cx| {
-                                        if let Some(m) = this.subscription_pause_modal.as_mut() {
-                                            if m.selected_days == 0 {
-                                                this.close_subscription_pause();
-                                            } else {
-                                                m.step = PauseSubStep::Confirm;
-                                            }
+                                        let cancel_selected = this
+                                            .subscription_pause_modal
+                                            .as_ref()
+                                            .is_some_and(|m| m.selected_days == 0);
+                                        if cancel_selected {
+                                            this.close_subscription_pause();
+                                            this.open_cancel_nitro();
+                                        } else if let Some(m) =
+                                            this.subscription_pause_modal.as_mut()
+                                        {
+                                            m.step = PauseSubStep::Confirm;
+                                            m.has_error = false;
+                                            m.error = None;
                                         }
                                         cx.notify();
                                     })),
@@ -333,7 +428,11 @@ impl Root {
                             .flex()
                             .flex_col()
                             .gap(px(14.))
-                            .when(modal.has_error, |col| {
+                            .when(modal.has_error || modal.error.is_some(), |col| {
+                                let err_msg = modal
+                                    .error
+                                    .clone()
+                                    .unwrap_or_else(|| dc_intl::t("5mlOCW").to_owned());
                                 col.child(
                                     div()
                                         .p(px(12.))
@@ -343,7 +442,7 @@ impl Root {
                                         .border_color(color("--text-feedback-critical"))
                                         .text_size(px(13.))
                                         .text_color(color("--text-feedback-critical"))
-                                        .child(dc_intl::t("5mlOCW")),
+                                        .child(err_msg),
                                 )
                             })
                             .child(
@@ -394,28 +493,79 @@ impl Root {
                                         cx.notify();
                                     })),
                             )
-                            .child(
+                            .child({
+                                let busy = modal.busy;
                                 div()
                                     .id("sub-pause-confirm-ok")
                                     .h(px(38.))
                                     .px(px(16.))
                                     .rounded(px(8.))
                                     .bg(color("--control-critical-primary-background-default"))
-                                    .hover(|s| {
-                                        s.bg(color("--control-critical-primary-background-hover"))
+                                    .when(!busy, |d| {
+                                        d.hover(|s| {
+                                            s.bg(color("--control-critical-primary-background-hover"))
+                                        })
+                                        .cursor_pointer()
                                     })
-                                    .cursor_pointer()
+                                    .when(busy, |d| d.opacity(0.6))
                                     .flex()
                                     .items_center()
                                     .text_size(px(14.))
                                     .font_weight(FontWeight(600.))
                                     .text_color(color("--white"))
-                                    .child(dc_intl::t("cY+Oob"))
+                                    .child(if busy {
+                                        "Pausing..."
+                                    } else {
+                                        dc_intl::t("cY+Oob")
+                                    })
                                     .on_click(cx.listener(|this, _, _, cx| {
-                                        this.close_subscription_pause();
+                                        let action = {
+                                            let Some(m) = this.subscription_pause_modal.as_mut()
+                                            else {
+                                                return;
+                                            };
+                                            if m.busy {
+                                                return;
+                                            }
+                                            if m.selected_days == 0 {
+                                                None
+                                            } else if !m.subscription_id.is_empty() {
+                                                let (_, _, pause_ends_at) = compute_pause_dates(
+                                                    m.pause_base_iso.as_deref(),
+                                                    m.selected_days,
+                                                );
+                                                m.busy = true;
+                                                m.has_error = false;
+                                                m.error = None;
+                                                Some((m.subscription_id.clone(), pause_ends_at))
+                                            } else {
+                                                this.close_subscription_pause();
+                                                cx.notify();
+                                                return;
+                                            }
+                                        };
+                                        match action {
+                                            None => {
+                                                this.close_subscription_pause();
+                                                this.open_cancel_nitro();
+                                            }
+                                            Some((sub_id, pause_ends_at)) => {
+                                                let _ = this.requests.send(Request::Rest {
+                                                    key: Some(PAUSE_SUB_KEY.to_owned()),
+                                                    method: reqwest::Method::PATCH,
+                                                    route: format!(
+                                                        "/users/@me/billing/subscriptions/{sub_id}"
+                                                    ),
+                                                    body: Some(json!({
+                                                        "status": 6,
+                                                        "pause_ends_at": pause_ends_at,
+                                                    })),
+                                                });
+                                            }
+                                        }
                                         cx.notify();
-                                    })),
-                            ),
+                                    }))
+                            }),
                     )
                     .into_any_element()
             }
@@ -473,13 +623,17 @@ impl Root {
             _ => (PauseSubStatus::Active, PauseSubStep::Select, false),
         };
         self.subscription_pause_modal = Some(SubscriptionPauseModal {
+            subscription_id: String::new(),
+            pause_base_iso: None,
             status,
             step,
             durations_days: vec![30, 60, 90],
             selected_days: 30,
             pause_date_label: "Dec 1, 2026".to_owned(),
             resume_date_label: "Dec 31, 2026".to_owned(),
+            busy: false,
             has_error: err,
+            error: None,
         });
         cx.notify();
         format!("subscription-pause: {arg}")

@@ -127,12 +127,11 @@ pub(super) fn media_key(message: Id, component: &str, index: usize) -> String {
 }
 
 fn media_url(media: &Media, width: f64, height: f64) -> String {
-    let base = media.source();
-    let joiner = if base.contains('?') { '&' } else { '?' };
-    format!(
-        "{base}{joiner}format=webp&width={}&height={}",
-        width.round() as u32,
-        height.round() as u32
+    super::media_image::image_url(
+        media.source(),
+        false,
+        width.round().max(1.) as u32,
+        height.round().max(1.) as u32,
     )
 }
 
@@ -775,8 +774,25 @@ impl Root {
             .overflow_hidden()
             .when(interactive, |this| {
                 let probe = self.anchor_probe(super::lightbox::source_key(&key));
+                let (hover_msg, hover_key, press_msg, press_key) = (
+                    clicked.clone(),
+                    open_key.clone(),
+                    clicked.clone(),
+                    open_key.clone(),
+                );
                 this.cursor_pointer()
                     .child(probe)
+                    .on_hover(cx.listener(move |this, inside: &bool, _, _| {
+                        if *inside {
+                            this.preload_lightbox_item(&hover_msg, &hover_key);
+                        }
+                    }))
+                    .on_mouse_down(
+                        gpui::MouseButton::Left,
+                        cx.listener(move |this, _, _, _| {
+                            this.preload_lightbox_item(&press_msg, &press_key);
+                        }),
+                    )
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.open_lightbox(&clicked, &open_key, cx);
                         cx.stop_propagation();

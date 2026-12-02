@@ -119,7 +119,7 @@ pub(super) fn wanted(
         if let Some(id) = &sound.emoji_id {
             media.push((
                 format!("custom:{id}"),
-                format!("https://cdn.discordapp.com/emojis/{id}.webp?size=96"),
+                format!("https://cdn.discordapp.com/emojis/{id}.webp?size=96&quality=lossless"),
             ));
         } else if let Some(name) = &sound.emoji_name
             && let Some(file) = dc_tokens::emoji_file(name)

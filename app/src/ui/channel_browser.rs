@@ -124,6 +124,128 @@ fn search_matches(channel: &Channel, query: &str) -> bool {
             .contains(query)
 }
 
+/// Whether the channel list includes `channel` (module 808728 + 791513): non-category channels require `VIEW_CHANNEL`
+/// and must not be server-obfuscated unless holding the active voice call (`selectedVoiceChannelId`); categories
+/// show when a child shows, or when empty with `VIEW_CHANNEL | MANAGE_CHANNELS`.
+pub(super) fn sidebar_channel_visible(
+    guild: &Guild,
+    channel: &Channel,
+    me: Option<permissions::Me>,
+    connected_voice_channel: Option<Id>,
+) -> bool {
+    if channel.kind == ChannelKind::Category {
+        let mut any = false;
+        let visible = guild
+            .channels
+            .iter()
+            .filter(|child| {
+                child.kind != ChannelKind::Category && child.parent_id == Some(channel.id)
+            })
+            .any(|child| {
+                any = true;
+                sidebar_channel_visible(guild, child, me, connected_voice_channel)
+            });
+        return visible
+            || (!any
+                && !channel.is_obfuscated()
+                && me.is_none_or(|me| {
+                    permissions::can_in_channel(
+                        guild,
+                        channel,
+                        me,
+                        permissions::VIEW_CHANNEL | permissions::MANAGE_CHANNELS,
+                    )
+                }));
+    }
+    if connected_voice_channel == Some(channel.id) {
+        return true;
+    }
+    if channel.is_obfuscated() {
+        return false;
+    }
+    me.is_none_or(|me| permissions::can_in_channel(guild, channel, me, permissions::VIEW_CHANNEL))
+}
+
+/// Whether `channel_id` is an accessible non-category guild channel or thread that may be selected or opened.
+pub(super) fn guild_channel_selectable(
+    guild: &Guild,
+    channel_id: Id,
+    me: Option<permissions::Me>,
+) -> bool {
+    if let Some(channel) = guild.channels.iter().find(|ch| ch.id == channel_id) {
+        return channel.kind != ChannelKind::Category
+            && !channel.is_obfuscated()
+            && me.is_none_or(|me| {
+                permissions::can_in_channel(guild, channel, me, permissions::VIEW_CHANNEL)
+            });
+    }
+    if let Some(thread) = guild.threads.iter().find(|thread| thread.id == channel_id) {
+        return guild
+            .channels
+            .iter()
+            .find(|parent| parent.id == thread.parent_id)
+            .is_some_and(|parent| {
+                !parent.is_obfuscated()
+                    && me.is_none_or(|me| {
+                        permissions::can_in_channel(guild, parent, me, permissions::VIEW_CHANNEL)
+                    })
+            });
+    }
+    false
+}
+
+/// Default landing channel (`getDefaultChannel`, module 808728): first viewable non-obfuscated text or announcement
+/// channel in sidebar order (preferring followed channels when opt-in browsing is on), else first viewable forum.
+pub(super) fn pick_default_guild_channel(
+    guild: &Guild,
+    me: Option<permissions::Me>,
+    settings: Option<&dc_state::guild_settings::GuildSettings>,
+    has_guide: bool,
+) -> Option<Id> {
+    let rows = guild.sidebar_rows();
+    let viewable = |row: &&Channel| {
+        !row.is_obfuscated()
+            && me.is_none_or(|me| {
+                permissions::can_in_channel(guild, row, me, permissions::VIEW_CHANNEL)
+            })
+    };
+    let opt_in = settings.is_some_and(|s| s.flags & OPT_IN_GUILD != 0)
+        && guild.features.iter().any(|feature| feature == "COMMUNITY");
+    let followed = |row: &&Channel| {
+        settings.is_some_and(|s| follows_channel(s, row)) && !(has_guide && row.flags & 128 != 0)
+    };
+    let is_text_like = |row: &&Channel| matches!(row.kind, ChannelKind::Text | ChannelKind::Other(5));
+    let is_forum_like = |row: &&Channel| row.is_forum();
+
+    opt_in
+        .then(|| {
+            rows.iter()
+                .copied()
+                .find(|row| is_text_like(row) && viewable(row) && followed(row))
+        })
+        .flatten()
+        .or_else(|| {
+            rows.iter()
+                .copied()
+                .find(|row| is_text_like(row) && viewable(row))
+        })
+        .or_else(|| {
+            opt_in
+                .then(|| {
+                    rows.iter()
+                        .copied()
+                        .find(|row| is_forum_like(row) && viewable(row) && followed(row))
+                })
+                .flatten()
+        })
+        .or_else(|| {
+            rows.iter()
+                .copied()
+                .find(|row| is_forum_like(row) && viewable(row))
+        })
+        .map(|row| row.id)
+}
+
 impl Root {
     /// Synthetic opt-in state on the fixture; account and guild writes stay disabled.
     #[cfg(feature = "capture")]
@@ -215,29 +337,27 @@ impl Root {
             })
     }
 
-    /// Whether the sidebar lists the channel at all (module 808728): every non-category channel type (`JT` of
-    /// module 95701, voice included) is left out without View Channel, unless it is the selected one. A category
-    /// with channels shows only while one of them does; an empty one stays.
+    /// Whether the sidebar lists the channel at all (modules 808728 and 791513).
     pub(super) fn sidebar_can_view(&self, guild: &Guild, channel: &Channel) -> bool {
-        if super::plugin_hooks::show_hidden_channels::on() {
-            return true;
-        }
-        if channel.kind == ChannelKind::Category {
-            let mut children = guild.channels.iter().filter(|child| {
-                child.kind != ChannelKind::Category && child.parent_id == Some(channel.id)
-            });
-            let mut any = false;
-            let visible = children.any(|child| {
-                any = true;
-                self.sidebar_can_view(guild, child)
-            });
-            return visible || !any;
-        }
-        let Some(me) = self.stores.me() else {
-            return true;
-        };
-        self.channel == Some(channel.id)
-            || permissions::can_in_channel(guild, channel, me, permissions::VIEW_CHANNEL)
+        sidebar_channel_visible(
+            guild,
+            channel,
+            self.stores.me(),
+            self.call.as_ref().map(|call| call.channel),
+        )
+    }
+
+    pub(in crate::ui) fn can_select_guild_channel(&self, guild: &Guild, channel_id: Id) -> bool {
+        guild_channel_selectable(guild, channel_id, self.stores.me())
+    }
+
+    pub(in crate::ui) fn default_guild_channel(&self, guild: &Guild) -> Option<Id> {
+        pick_default_guild_channel(
+            guild,
+            self.stores.me(),
+            self.stores.guild_settings.guilds.get(&guild.id),
+            self.guild_has_guide(guild),
+        )
     }
 
     pub(super) fn followed_sidebar_row(&self, guild: &Guild, channel: &Channel) -> bool {
@@ -258,15 +378,16 @@ impl Root {
                 })
                 .collect();
             return if children.is_empty() {
-                follows_channel(settings, channel)
+                !channel.is_obfuscated()
+                    && follows_channel(settings, channel)
                     && self.can_in_channel(
                         channel,
                         permissions::MANAGE_CHANNELS | permissions::VIEW_CHANNEL,
                     )
             } else {
-                children
-                    .iter()
-                    .any(|child| self.followed_sidebar_row(guild, child))
+                children.iter().any(|child| {
+                    self.sidebar_can_view(guild, child) && self.followed_sidebar_row(guild, child)
+                })
             };
         }
         if self.has_guild_guide() && channel.flags & 128 != 0 {
@@ -985,7 +1106,8 @@ impl Root {
             if channel.flags & 128 != 0 && self.has_guild_guide() {
                 continue;
             }
-            if !search_matches(channel, &browser.query)
+            if channel.is_obfuscated()
+                || !search_matches(channel, &browser.query)
                 || !self.can_in_channel(channel, permissions::VIEW_CHANNEL)
             {
                 continue;
@@ -1004,10 +1126,16 @@ impl Root {
         let mut first_heading = true;
         let mut first_row = true;
         for (category, rows) in groups {
-            if rows.is_empty() && !browser.query.is_empty() {
-                continue;
-            }
-            if rows.is_empty() && category.is_none() {
+            if rows.is_empty()
+                && (!browser.query.is_empty()
+                    || category.is_none_or(|cat| {
+                        !self.sidebar_can_view(guild, cat)
+                            || guild.channels.iter().any(|child| {
+                                child.kind != ChannelKind::Category
+                                    && child.parent_id == Some(cat.id)
+                            })
+                    }))
+            {
                 continue;
             }
             let mut heading = div()
@@ -1334,5 +1462,125 @@ mod tests {
         assert!(search_matches(channel, "render"));
         assert!(!search_matches(channel, "rndr"));
         assert!(!search_matches(channel, "notespatch"));
+    }
+
+    #[test]
+    fn sidebar_hides_unviewable_and_obfuscated_channels_and_categories_unless_in_voice_call() {
+        let mut stores = dc_state::Stores::default();
+        let view = permissions::VIEW_CHANNEL.to_string();
+        let view_manage = (permissions::VIEW_CHANNEL | permissions::MANAGE_CHANNELS).to_string();
+        stores.dispatch(
+            "READY",
+            &json!({
+                "user": {"id": "5", "username": "member", "mfa_enabled": false},
+                "guilds": [{
+                    "id": "100",
+                    "properties": {"name": "WinBoat", "owner_id": "1"},
+                    "roles": [{"id": "100", "name": "@everyone", "permissions": view}],
+                    "channels": [
+                        {"id": "10", "type": 4, "name": "___hidden___", "position": 0, "flags": 131072,
+                         "permission_overwrites": [{"id": "100", "type": 0, "allow": "0", "deny": view}]},
+                        {"id": "11", "type": 0, "name": "___hidden___", "parent_id": "10", "position": 1, "flags": 131072,
+                         "permission_overwrites": [{"id": "100", "type": 0, "allow": "0", "deny": view}]},
+                        {"id": "12", "type": 2, "name": "___hidden___", "parent_id": "10", "position": 2, "flags": 131072,
+                         "permission_overwrites": [{"id": "100", "type": 0, "allow": "0", "deny": view}]},
+                        {"id": "20", "type": 4, "name": "___hidden___", "position": 3,
+                         "permission_overwrites": [{"id": "100", "type": 0, "allow": "0", "deny": view}]},
+                        {"id": "25", "type": 4, "name": "empty-manageable", "position": 4,
+                         "permission_overwrites": [{"id": "100", "type": 0, "allow": view_manage, "deny": "0"}]},
+                        {"id": "30", "type": 4, "name": "General", "position": 5},
+                        {"id": "31", "type": 0, "name": "general", "parent_id": "30", "position": 6},
+                        {"id": "40", "type": 0, "name": "___hidden___", "parent_id": "30", "position": 7, "flags": 131072,
+                         "permission_overwrites": []}
+                    ]
+                }]
+            }),
+        );
+        let guild = &stores.guilds[0];
+        let me = stores.me();
+        let by_id = |id: Id| guild.channels.iter().find(|ch| ch.id == id).unwrap();
+
+        assert!(!sidebar_channel_visible(guild, by_id(10), me, None));
+        assert!(!sidebar_channel_visible(guild, by_id(11), me, None));
+        assert!(!sidebar_channel_visible(guild, by_id(12), me, None));
+        assert!(!sidebar_channel_visible(guild, by_id(20), me, None));
+        assert!(sidebar_channel_visible(guild, by_id(25), me, None));
+        assert!(sidebar_channel_visible(guild, by_id(30), me, None));
+        assert!(sidebar_channel_visible(guild, by_id(31), me, None));
+        assert!(!sidebar_channel_visible(guild, by_id(40), me, None));
+
+        // Connected voice channel (and its category) remains visible while in that call.
+        assert!(sidebar_channel_visible(guild, by_id(12), me, Some(12)));
+        assert!(sidebar_channel_visible(guild, by_id(10), me, Some(12)));
+        assert!(!sidebar_channel_visible(guild, by_id(11), me, Some(12)));
+    }
+
+    #[test]
+    fn default_and_selectable_guild_channel_skips_hidden_obfuscated_and_prefers_followed_in_opt_in_guilds() {
+        let mut stores = dc_state::Stores::default();
+        let view = permissions::VIEW_CHANNEL.to_string();
+        stores.dispatch(
+            "READY",
+            &json!({
+                "user": {"id": "5", "username": "member", "mfa_enabled": false},
+                "guilds": [{
+                    "id": "100",
+                    "properties": {"name": "WinBoat", "owner_id": "1", "features": ["COMMUNITY"]},
+                    "roles": [{"id": "100", "name": "@everyone", "permissions": view}],
+                    "channels": [
+                        {"id": "10", "type": 4, "name": "___hidden___", "position": 0, "flags": 131072,
+                         "permission_overwrites": [{"id": "100", "type": 0, "allow": "0", "deny": view}]},
+                        {"id": "11", "type": 0, "name": "___hidden___", "parent_id": "10", "position": 1, "flags": 131072,
+                         "permission_overwrites": [{"id": "100", "type": 0, "allow": "0", "deny": view}]},
+                        {"id": "40", "type": 0, "name": "___hidden___", "position": 2, "flags": 131072},
+                        {"id": "31", "type": 0, "name": "unfollowed", "position": 3},
+                        {"id": "32", "type": 0, "name": "chat", "position": 4},
+                        {"id": "33", "type": 15, "name": "forum", "position": 5}
+                    ],
+                    "threads": [
+                        {"id": "51", "type": 11, "parent_id": "11", "name": "hidden-thread"},
+                        {"id": "52", "type": 11, "parent_id": "31", "name": "public-thread"}
+                    ]
+                }]
+            }),
+        );
+        let guild = &stores.guilds[0];
+        let me = stores.me();
+
+        assert!(!guild_channel_selectable(guild, 10, me));
+        assert!(!guild_channel_selectable(guild, 11, me));
+        assert!(!guild_channel_selectable(guild, 40, me));
+        assert!(!guild_channel_selectable(guild, 51, me));
+        assert!(guild_channel_selectable(guild, 31, me));
+        assert!(guild_channel_selectable(guild, 33, me));
+        assert!(guild_channel_selectable(guild, 52, me));
+
+        assert_eq!(pick_default_guild_channel(guild, me, None, false), Some(31));
+
+        let mut settings = dc_state::guild_settings::GuildSettings {
+            flags: OPT_IN_GUILD,
+            ..Default::default()
+        };
+        settings.channels.insert(
+            32,
+            dc_state::guild_settings::Override {
+                flags: OPT_IN,
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            pick_default_guild_channel(guild, me, Some(&settings), false),
+            Some(32)
+        );
+
+        // When no viewable text/forum channels remain, returns None rather than selecting hidden channels.
+        let mut hidden_only = guild.clone();
+        hidden_only
+            .channels
+            .retain(|ch| matches!(ch.id, 10 | 11 | 40));
+        assert_eq!(
+            pick_default_guild_channel(&hidden_only, me, None, false),
+            None
+        );
     }
 }

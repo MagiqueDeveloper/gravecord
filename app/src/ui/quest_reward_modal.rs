@@ -1587,7 +1587,7 @@ impl Root {
                                 this.member_quest_popout = None;
                                 match status {
                                     MemberQuestStatus::Completed => {
-                                        this.open_quest_reward_modal(&quest_id, cx);
+                                        this.trigger_quest_claim(&quest_id, cx);
                                     }
                                     _ => {
                                         this.open_quests(cx);

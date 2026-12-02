@@ -1695,14 +1695,20 @@ impl Root {
         if items.is_empty() {
             return None;
         }
+        let me = self.stores.current_user.as_ref().map(|u| u.id);
+        let can_gift = Some(user) != me;
         let more = items.len() > BREADCRUMB_ITEMS;
         let mut cards = Vec::new();
         for sku in items.into_iter().take(BREADCRUMB_ITEMS) {
             let preview = self.editor_wishlist_preview(&sku, WISHLIST_CARD, window, cx);
             let tile = palette.token("--user-profile-overlay-background");
+            let gift_sku = sku.clone();
+            let group_id = SharedString::from(format!("{place}-wishlist-grp-{sku}"));
             cards.push(
                 div()
                     .id(SharedString::from(format!("{place}-wishlist-{sku}")))
+                    .group(group_id.clone())
+                    .relative()
                     .size(px(WISHLIST_CARD))
                     .flex_none()
                     .rounded(px(8.))
@@ -1710,6 +1716,31 @@ impl Root {
                     .bg(tile)
                     .cursor_pointer()
                     .children(preview)
+                    .when(can_gift, |card| {
+                        card.child(
+                            div()
+                                .id(SharedString::from(format!("{place}-wishlist-gift-{sku}")))
+                                .aria_label(dc_intl::t("JCFN/y"))
+                                .absolute()
+                                .right(px(4.))
+                                .bottom(px(4.))
+                                .size(px(24.))
+                                .rounded(px(6.))
+                                .bg(color("--background-brand"))
+                                .hover(|s| s.bg(color("--brand-560")))
+                                .opacity(0.)
+                                .group_hover(group_id, |s| s.opacity(1.))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .cursor_pointer()
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.shop_open_gift(&gift_sku, Some(user), cx);
+                                }))
+                                .child(icon("shop_gift", 14., "--white")),
+                        )
+                    })
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.shop_open_product(&sku, cx);
                     }))

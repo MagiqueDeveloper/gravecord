@@ -15,12 +15,13 @@ mod windows;
 
 #[cfg(target_os = "macos")]
 pub use macos::{
-    Hook, MouseTap, refresh_keyboard_layout, start, supports_global_shortcut, watch_mouse,
+    Hook, MouseTap, raw_mouse_active, refresh_keyboard_layout, start, supports_global_shortcut,
+    watch_mouse,
 };
 pub use matcher::{
     GAMEPAD_BUTTON, KEYBOARD_KEY, KEYBOARD_MODIFIER_KEY, MOUSE_BUTTON, Matcher, Part,
 };
 #[cfg(not(any(windows, target_os = "macos")))]
-pub use unsupported::{Hook, MouseTap, start, watch_mouse};
+pub use unsupported::{Hook, MouseTap, raw_mouse_active, start, watch_mouse};
 #[cfg(windows)]
-pub use windows::{Hook, MouseTap, start, watch_mouse};
+pub use windows::{Hook, MouseTap, raw_mouse_active, start, watch_mouse};

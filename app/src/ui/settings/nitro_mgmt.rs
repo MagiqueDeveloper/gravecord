@@ -29,6 +29,7 @@ use serde_json::{Value, json};
 use std::borrow::Cow;
 
 pub(in crate::ui) const CANCEL_PREVIEW_KEY: &str = "settings-nitro-cancel-preview";
+pub(in crate::ui) const CANCEL_PREVIEW_CONFIRM_KEY: &str = "settings-nitro-cancel-preview-confirm";
 pub(in crate::ui) const REDEEM_OFFER_KEY: &str = "settings-nitro-redeem-offer";
 const PAUSED: u64 = 8;
 const BILLING_RETRY: u64 = 7;
@@ -238,6 +239,7 @@ pub(in crate::ui) enum NitroMgmtOverlay {
         boost_count: u64,
         boost_price: String,
         yearly: bool,
+        kept_items: Vec<Value>,
         details_expanded: bool,
         busy: bool,
         failed: bool,
@@ -254,6 +256,8 @@ pub(in crate::ui) enum NitroMgmtOverlay {
         percent: u32,
         offer_id: String,
         applied: bool,
+        busy: bool,
+        error: Option<String>,
     },
     /// `621031` Change Subscription Payment Method selector + currency picker (with `PATCH /preview` & `{id}`).
     ChangePaymentMethod {
@@ -390,7 +394,7 @@ pub(in crate::ui) enum ShowcaseMode {
     DiscountBanner,
 }
 
-/// Builds `POST /users/@me/billing/subscriptions/{id}/preview` for kept items (`347378.js`).
+/// Builds `PATCH /users/@me/billing/subscriptions/{id}/preview` for kept items (`347378.js`).
 pub fn cancel_preview_request(sub: &Subscription) -> Request {
     let kept: Vec<Value> = sub
         .renewal_mutations
@@ -402,7 +406,7 @@ pub fn cancel_preview_request(sub: &Subscription) -> Request {
         .collect();
     Request::Rest {
         key: Some(CANCEL_PREVIEW_KEY.to_owned()),
-        method: reqwest::Method::POST,
+        method: reqwest::Method::PATCH,
         route: format!("/users/@me/billing/subscriptions/{}/preview", sub.id),
         body: Some(json!({
             "items": kept,
@@ -1190,6 +1194,8 @@ pub(super) fn render_discount_banner(
                                                 percent: pct,
                                                 offer_id: oid,
                                                 applied: false,
+                                                busy: false,
+                                                error: None,
                                             });
                                         cx.notify();
                                     }
@@ -1380,8 +1386,27 @@ impl Root {
         let renewal_date = sub
             .current_period_end
             .as_deref()
-            .unwrap_or("December 20, 2026")
-            .to_owned();
+            .and_then(super::billing::medium_date)
+            .or_else(|| sub.current_period_end.clone())
+            .unwrap_or_else(|| "next billing date".to_owned());
+        let active_plan = self.nitro.plans.iter().find(|p| p.id == sub.plan_id);
+        let yearly = active_plan.is_some_and(|p| p.is_yearly());
+        let period_word = if yearly { "year" } else { "month" };
+        let plan_price = active_plan
+            .and_then(|_| {
+                let sku = premium::plan_sku(sub.plan_id)?;
+                let p = self.plan_price(sku, yearly)?.display();
+                Some(format!("{p}/{period_word}"))
+            })
+            .unwrap_or_else(|| format!("$9.99/{period_word}"));
+        let kept_items: Vec<Value> = sub
+            .renewal_mutations
+            .as_ref()
+            .map_or(&sub.items, |m| &m.items)
+            .iter()
+            .filter(|i| premium::plan_premium_type(i.plan_id).is_none())
+            .map(|i| json!({ "plan_id": i.plan_id.to_string(), "quantity": i.quantity }))
+            .collect();
         let boost_count: u64 = sub
             .items
             .iter()
@@ -1391,18 +1416,97 @@ impl Root {
         self.nitro_mgmt_overlay = Some(NitroMgmtOverlay::CancelPreview {
             subscription_id: sub.id.clone(),
             plan_name,
-            plan_price: "$9.99/month".into(),
+            plan_price,
             tier,
             renewal_date,
-            renewal_rate: Some("$9.98/month".into()),
-            boost_count: boost_count.max(2),
-            boost_price: "$9.98".into(),
-            yearly: false,
+            renewal_rate: None,
+            boost_count: boost_count.max(1),
+            boost_price: "Calculating...".to_owned(),
+            yearly,
+            kept_items,
             details_expanded: true,
             busy: false,
             failed: false,
         });
         cx.notify();
+    }
+
+    pub(in crate::ui) fn handle_nitro_mgmt_response(
+        &mut self,
+        key: &str,
+        body: &Value,
+        cx: &mut Context<Self>,
+    ) {
+        let (ok, inner) = super::super::unwrap_rest_response(body);
+        if key == CANCEL_PREVIEW_KEY {
+            if ok
+                && let Some(NitroMgmtOverlay::CancelPreview {
+                    yearly,
+                    renewal_rate,
+                    boost_price,
+                    ..
+                }) = self.nitro_mgmt_overlay.as_mut()
+                && let Some(total) = inner["total"].as_i64()
+            {
+                let currency = inner["currency"].as_str().unwrap_or("usd");
+                let formatted = premium::format_currency(total, 2, currency);
+                let unit = if *yearly { "year" } else { "month" };
+                *boost_price = formatted.clone();
+                *renewal_rate = Some(format!("{formatted}/{unit}"));
+            }
+            cx.notify();
+            return;
+        }
+        if key == CANCEL_PREVIEW_CONFIRM_KEY {
+            if ok {
+                self.nitro_mgmt_overlay = None;
+                self.refresh_subscriptions();
+                self.refresh_boost_slots();
+                self.show_success_toast("Subscription updated.".to_owned(), cx);
+            } else {
+                let msg = inner["message"]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .map(ToOwned::to_owned)
+                    .unwrap_or_else(|| dc_intl::t("5mlOCW").to_owned());
+                if let Some(NitroMgmtOverlay::CancelPreview { busy, failed, .. }) =
+                    self.nitro_mgmt_overlay.as_mut()
+                {
+                    *busy = false;
+                    *failed = true;
+                } else {
+                    self.put_app_toast(msg, false, cx);
+                }
+            }
+            cx.notify();
+            return;
+        }
+        if key == REDEEM_OFFER_KEY {
+            if let Some(NitroMgmtOverlay::ClaimDiscount {
+                applied,
+                busy,
+                error,
+                ..
+            }) = self.nitro_mgmt_overlay.as_mut()
+            {
+                *busy = false;
+                if ok {
+                    *applied = true;
+                    *error = None;
+                    self.refresh_subscriptions();
+                    self.show_success_toast("Discount applied!".to_owned(), cx);
+                } else {
+                    *error = Some(
+                        inner["message"]
+                            .as_str()
+                            .filter(|s| !s.is_empty())
+                            .map(ToOwned::to_owned)
+                            .unwrap_or_else(|| dc_intl::t("5mlOCW").to_owned()),
+                    );
+                }
+            }
+            cx.notify();
+        }
     }
 
     /// Renders `488110` / `347378` / `702698` / `412314` overlay modal when open.
@@ -1422,10 +1526,12 @@ impl Root {
                 boost_count,
                 boost_price,
                 yearly,
+                kept_items,
                 details_expanded,
                 busy,
                 failed,
             } => {
+                let kept_for_submit = kept_items.clone();
                 let sub_id = subscription_id.clone();
                 let date_arg = Arg::When {
                     date: Cow::Borrowed(renewal_date),
@@ -1714,20 +1820,42 @@ impl Root {
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         if !is_busy {
                                             if !sub_id.is_empty() && sub_id != "demo" {
+                                                if let Some(NitroMgmtOverlay::CancelPreview {
+                                                    busy,
+                                                    failed,
+                                                    ..
+                                                }) = this.nitro_mgmt_overlay.as_mut()
+                                                {
+                                                    *busy = true;
+                                                    *failed = false;
+                                                }
+                                                let body = if kept_for_submit.is_empty() {
+                                                    json!({ "status": 3 })
+                                                } else {
+                                                    json!({ "items": kept_for_submit })
+                                                };
                                                 let _ = this.requests.send(Request::Rest {
-                                                    key: Some(CANCEL_PREVIEW_KEY.to_owned()),
+                                                    key: Some(
+                                                        CANCEL_PREVIEW_CONFIRM_KEY.to_owned(),
+                                                    ),
                                                     method: reqwest::Method::PATCH,
                                                     route: format!(
                                                         "/users/@me/billing/subscriptions/{sub_id}"
                                                     ),
-                                                    body: Some(json!({ "status": 3 })),
+                                                    body: Some(body),
                                                 });
+                                                cx.notify();
+                                                return;
                                             }
                                             this.nitro_mgmt_overlay = None;
                                             cx.notify();
                                         }
                                     }))
-                                    .child(confirm_cta),
+                                    .child(if is_busy {
+                                        "Canceling...".to_owned()
+                                    } else {
+                                        confirm_cta
+                                    }),
                             ),
                     )
                     .into_any_element()
@@ -1822,7 +1950,7 @@ impl Root {
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         if !sub_id.is_empty() && sub_id != "demo" {
                                             let _ = this.requests.send(Request::Rest {
-                                                key: Some(CANCEL_PREVIEW_KEY.to_owned()),
+                                                key: Some(CANCEL_PREVIEW_CONFIRM_KEY.to_owned()),
                                                 method: reqwest::Method::PATCH,
                                                 route: format!(
                                                     "/users/@me/billing/subscriptions/{sub_id}"
@@ -1842,10 +1970,14 @@ impl Root {
                 percent,
                 offer_id,
                 applied,
+                busy,
+                error,
             } => {
                 let pct = *percent;
                 let oid = offer_id.clone();
                 let is_applied = *applied;
+                let is_busy = *busy;
+                let err_msg = error.clone();
                 let title = if is_applied {
                     dc_intl::t("PZSyRk").to_owned() // "Discount applied!"
                 } else {
@@ -1857,13 +1989,33 @@ impl Root {
                 } else {
                     DiscountOfferState::Confirming
                 };
-                let canceled = self.premium_subscription().is_some_and(|s| s.status == 3);
+                let active_sub = self.premium_subscription();
+                let canceled = active_sub.as_ref().is_some_and(|s| s.status == 3);
+                let (regular, discounted, period) = active_sub
+                    .as_ref()
+                    .and_then(|sub| {
+                        let plan = self.nitro.plans.iter().find(|p| p.id == sub.plan_id)?;
+                        let sku = premium::plan_sku(sub.plan_id)?;
+                        let p = self.plan_price(sku, plan.is_yearly())?;
+                        let reg = p.display();
+                        let disc_amt = (p.amount * (100 - i64::from(pct))) / 100;
+                        let disc = premium::format_currency(disc_amt, p.exponent, &p.currency);
+                        let iv = if plan.is_yearly() { "year" } else { "month" };
+                        Some((reg, disc, iv))
+                    })
+                    .unwrap_or_else(|| {
+                        (
+                            "$9.99".to_owned(),
+                            premium::format_currency((999 * (100 - i64::from(pct))) / 100, 2, "USD"),
+                            "month",
+                        )
+                    });
                 let offer_card = render_discount_offer_card(
                     pct,
                     1,
-                    "$6.99",
-                    "$9.99",
-                    "month",
+                    &discounted,
+                    &regular,
+                    period,
                     canceled,
                     offer_state,
                 );
@@ -1892,6 +2044,19 @@ impl Root {
                             .child(title),
                     )
                     .child(offer_card)
+                    .when_some(err_msg, |col, msg| {
+                        col.child(
+                            div()
+                                .p(px(10.))
+                                .rounded(px(6.))
+                                .bg(rgba(0xda373c22))
+                                .border_1()
+                                .border_color(color("--status-danger"))
+                                .text_size(px(13.))
+                                .text_color(color("--text-feedback-critical"))
+                                .child(msg),
+                        )
+                    })
                     .child(
                         div()
                             .flex()
@@ -1924,7 +2089,8 @@ impl Root {
                                     .px(px(16.))
                                     .rounded(px(8.))
                                     .bg(color("--control-primary-background-default"))
-                                    .cursor_pointer()
+                                    .when(!is_busy, |d| d.cursor_pointer())
+                                    .when(is_busy, |d| d.opacity(0.6))
                                     .flex()
                                     .items_center()
                                     .text_size(px(14.))
@@ -1933,24 +2099,29 @@ impl Root {
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         if is_applied {
                                             this.nitro_mgmt_overlay = None;
-                                        } else {
+                                        } else if !is_busy {
+                                            if let Some(NitroMgmtOverlay::ClaimDiscount {
+                                                busy,
+                                                error,
+                                                ..
+                                            }) = this.nitro_mgmt_overlay.as_mut()
+                                            {
+                                                *busy = true;
+                                                *error = None;
+                                            }
                                             let _ = this
                                                 .requests
                                                 .send(redeem_discount_offer_request(&oid));
-                                            this.nitro_mgmt_overlay =
-                                                Some(NitroMgmtOverlay::ClaimDiscount {
-                                                    percent: pct,
-                                                    offer_id: oid.clone(),
-                                                    applied: true,
-                                                });
                                         }
                                         cx.notify();
                                     }))
-                                    .child(dc_intl::t(if is_applied {
-                                        "BddRzS"
+                                    .child(if is_busy {
+                                        "Applying..."
+                                    } else if is_applied {
+                                        dc_intl::t("BddRzS")
                                     } else {
-                                        "cY+Oob"
-                                    })),
+                                        dc_intl::t("cY+Oob")
+                                    }),
                             ),
                     )
                     .into_any_element()
@@ -3659,15 +3830,16 @@ impl Root {
         }) = self.nitro_mgmt_overlay.as_mut()
         {
             *submitting = false;
-            match body["code"].as_u64() {
-                None => {
+            let (ok, inner) = super::super::unwrap_rest_response(body);
+            match (ok, inner["code"].as_u64()) {
+                (true, _) => {
                     self.nitro_mgmt_overlay = None;
                 }
-                Some(code) if code == SQUAD_INVITE_ALREADY_ACCEPTED_CODE => {
+                (false, Some(code)) if code == SQUAD_INVITE_ALREADY_ACCEPTED_CODE => {
                     *already_accepted = true;
                     *has_error = false;
                 }
-                Some(_) => {
+                _ => {
                     *has_error = true;
                 }
             }
@@ -3723,6 +3895,7 @@ impl Root {
                     boost_count: 2,
                     boost_price: "$9.98".into(),
                     yearly: false,
+                    kept_items: Vec::new(),
                     details_expanded: true,
                     busy: false,
                     failed: false,
@@ -3783,6 +3956,8 @@ impl Root {
                     percent: 30,
                     offer_id: "offer_demo_30".into(),
                     applied: false,
+                    busy: false,
+                    error: None,
                 });
                 cx.notify();
                 "nitro-mgmt: discount-confirm".into()
@@ -3792,6 +3967,8 @@ impl Root {
                     percent: 30,
                     offer_id: "offer_demo_30".into(),
                     applied: true,
+                    busy: false,
+                    error: None,
                 });
                 cx.notify();
                 "nitro-mgmt: discount-applied".into()

@@ -23,6 +23,20 @@ pub use upload::Progress;
 /// The connection a WebSocket of [`chromium::websocket`] runs on.
 pub use wreq::Upgraded;
 
+/// Solved CAPTCHA challenge headers sent alongside retried authenticated REST requests.
+#[derive(Clone, PartialEq, Eq)]
+pub struct CaptchaHeaders {
+    pub key: String,
+    pub rqtoken: Option<String>,
+    pub session_id: Option<String>,
+}
+
+impl std::fmt::Debug for CaptchaHeaders {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("CaptchaHeaders(<redacted>)")
+    }
+}
+
 /// The answer of [`Client::fetch_public_timed`].
 #[derive(Debug)]
 pub struct PublicFetch {
@@ -82,6 +96,34 @@ pub enum ConditionalGet {
 }
 
 const MAX_RATE_LIMIT_RETRIES: u32 = 5;
+
+/// Every network test runs under this bound, so a mock server that stops answering fails the test instead of
+/// holding the test binary forever.
+#[cfg(test)]
+pub(crate) async fn test_bound<F: std::future::Future>(future: F) -> F::Output {
+    tokio::time::timeout(Duration::from_secs(60), future)
+        .await
+        .expect("the test did not finish within 60 seconds")
+}
+
+/// Whether a request spends money or changes a paid plan: a purchase (`POST /store/skus/{sku}/purchase`), a
+/// subscription made, changed or paid (`/users/@me/billing/subscriptions` and below, previews left out), a billing
+/// order, a gift card redeemed, Boosts applied. Such a request is sent once: no rate limit retry here and no
+/// transport retry in the client ([`Client::send`]); a second copy could charge twice.
+pub fn spends_money(method: &Method, route: &str) -> bool {
+    if *method == Method::GET {
+        return false;
+    }
+    let path = route.split('?').next().unwrap_or(route);
+    if path.ends_with("/preview") {
+        return false;
+    }
+    (path.starts_with("/store/skus/") && path.ends_with("/purchase"))
+        || path.starts_with("/users/@me/billing/subscriptions")
+        || path.starts_with("/billing/")
+        || path.starts_with("/users/@me/billing/invoices")
+        || (path.starts_with("/guilds/") && path.ends_with("/premium/subscriptions"))
+}
 
 /// A route as the debug log writes it: the path only. Queries can carry what the user typed (a search) or a
 /// refresh token, and debug logs leave the machine in bug reports.
@@ -309,6 +351,17 @@ pub fn locale() -> Option<String> {
 /// sleep, a changed network) is found by its pings and dropped, so the next requests open a new one instead of waiting
 /// on it. The connect timeout covers the TCP connect and the TLS handshake.
 fn pool(identity: &Identity) -> Result<wreq::Client, Error> {
+    pool_builder(identity)
+        .map(|builder| builder.build())?
+        .map_err(Into::into)
+}
+
+/// [`pool`] with its own retry policy, for the requests that must go out once ([`spends_money`]).
+fn pool_with(identity: &Identity, retry: wreq::retry::Policy) -> Result<wreq::Client, Error> {
+    Ok(pool_builder(identity)?.retry(retry).build()?)
+}
+
+fn pool_builder(identity: &Identity) -> Result<wreq::ClientBuilder, Error> {
     let mut emulation = chromium::emulation();
     if let Some(http2) = &mut emulation.http2_options {
         http2.keep_alive_interval = Some(Duration::from_secs(10));
@@ -319,8 +372,7 @@ fn pool(identity: &Identity) -> Result<wreq::Client, Error> {
         .emulation(emulation)
         .default_headers(fixed_headers(identity)?)
         .tcp_nodelay(true)
-        .pool_max_idle_per_host(32)
-        .build()?)
+        .pool_max_idle_per_host(32))
 }
 
 /// The client of a request outside the API routes: the pinned one for a Discord host, the plain one for any other.
@@ -559,8 +611,17 @@ impl Client {
         url: &str,
         authorization: Option<String>,
     ) -> wreq::RequestBuilder {
-        let mut request = self
-            .http()
+        self.api_request_on(&self.http(), method, url, authorization)
+    }
+
+    fn api_request_on(
+        &self,
+        client: &wreq::Client,
+        method: Method,
+        url: &str,
+        authorization: Option<String>,
+    ) -> wreq::RequestBuilder {
+        let mut request = client
             .request(method.clone(), url)
             .header(
                 "authorization",
@@ -589,11 +650,27 @@ impl Client {
         route: &str,
         body: Option<&Value>,
         context: Option<&str>,
+        captcha: Option<&CaptchaHeaders>,
     ) -> Result<wreq::Response, Error> {
         let (route, reason) = split_audit_reason(route);
         let url = format!("{}{route}", self.api_base);
         let url = dc_proto::replay::rewrite(&url).into_owned();
-        let mut request = self.api_request(method.clone(), &url, None);
+        let mut request = if spends_money(method, &route) {
+            // A pool of its own with wreq's protocol-NACK retries turned off: the request goes out once.
+            let once = pool_with(&self.identity, wreq::retry::Policy::never())?;
+            self.api_request_on(&once, method.clone(), &url, None)
+        } else {
+            self.api_request(method.clone(), &url, None)
+        };
+        if let Some(captcha) = captcha {
+            request = request.header("x-captcha-key", &captcha.key);
+            if let Some(rqtoken) = &captcha.rqtoken {
+                request = request.header("x-captcha-rqtoken", rqtoken);
+            }
+            if let Some(session_id) = &captcha.session_id {
+                request = request.header("x-captcha-session-id", session_id);
+            }
+        }
         if let Some(context) = context {
             request = request.header("x-context-properties", context);
         }
@@ -616,7 +693,18 @@ impl Client {
         route: &str,
         body: Option<&Value>,
     ) -> Result<Value, Error> {
-        self.request_in(method, route, body, None).await
+        self.request_in(method, route, body, None, None).await
+    }
+
+    pub async fn request_with_captcha(
+        &self,
+        method: Method,
+        route: &str,
+        body: Option<&Value>,
+        captcha: &CaptchaHeaders,
+    ) -> Result<Value, Error> {
+        self.request_in(method, route, body, None, Some(captcha))
+            .await
     }
 
     /// [`Client::request`] with `X-Context-Properties`: the base64 JSON of the request's `context` (module 620632
@@ -630,7 +718,8 @@ impl Client {
         context: &Value,
     ) -> Result<Value, Error> {
         let encoded = context_properties(context);
-        self.request_in(method, route, body, Some(&encoded)).await
+        self.request_in(method, route, body, Some(&encoded), None)
+            .await
     }
 
     async fn request_in(
@@ -639,17 +728,25 @@ impl Client {
         route: &str,
         body: Option<&Value>,
         context: Option<&str>,
+        captcha: Option<&CaptchaHeaders>,
     ) -> Result<Value, Error> {
         let diagnostic = diagnostic_route(route);
         let mut last_retry_after = None;
         for attempt in 0..=MAX_RATE_LIMIT_RETRIES {
             let asked = std::time::Instant::now();
-            let response = self.send(&method, route, body, context).await?;
+            let response = self.send(&method, route, body, context, captcha).await?;
             let status = response.status();
             let content_type = content_type(response.headers());
             debug!("{method} {}: {status}", log_path(route));
             if status == StatusCode::TOO_MANY_REQUESTS {
                 let body: Value = response.json().await.unwrap_or(Value::Null);
+                if spends_money(&method, route) {
+                    // A purchase is never sent a second time; the caller gets the wait.
+                    return Err(Error::RateLimited {
+                        route: diagnostic.to_owned(),
+                        retry_after: body["retry_after"].as_f64(),
+                    });
+                }
                 if slowmode_rejection(&body) {
                     return Err(Error::Status {
                         route: diagnostic.to_owned(),
@@ -1879,45 +1976,130 @@ mod tests {
         server.abort();
     }
 
+    #[test]
+    fn purchases_and_plan_changes_are_money_requests() {
+        assert!(spends_money(&Method::POST, "/store/skus/1/purchase"));
+        assert!(!spends_money(
+            &Method::GET,
+            "/store/skus/1/purchase?gift=true"
+        ));
+        assert!(spends_money(
+            &Method::POST,
+            "/users/@me/billing/subscriptions"
+        ));
+        assert!(spends_money(
+            &Method::PATCH,
+            "/users/@me/billing/subscriptions/7"
+        ));
+        assert!(!spends_money(
+            &Method::POST,
+            "/users/@me/billing/subscriptions/preview"
+        ));
+        assert!(!spends_money(
+            &Method::PATCH,
+            "/users/@me/billing/subscriptions/7/preview"
+        ));
+        assert!(spends_money(
+            &Method::PUT,
+            "/guilds/1/premium/subscriptions"
+        ));
+        assert!(spends_money(&Method::POST, "/billing/gift-card/redeem"));
+        assert!(!spends_money(&Method::POST, "/channels/1/messages"));
+        assert!(!spends_money(
+            &Method::GET,
+            "/users/@me/billing/subscriptions"
+        ));
+    }
+
+    #[tokio::test]
+    async fn a_rate_limited_purchase_is_not_sent_again() {
+        crate::test_bound(async move {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = listener.local_addr().unwrap();
+            let answered = Arc::new(std::sync::atomic::AtomicU32::new(0));
+            let count = answered.clone();
+            let server = tokio::spawn(async move {
+                while let Ok((mut stream, _)) = listener.accept().await {
+                    let mut seen = Vec::new();
+                    let mut buffer = [0_u8; 4096];
+                    while !seen.windows(4).any(|window| window == b"\r\n\r\n") {
+                        let read = stream.read(&mut buffer).await.unwrap();
+                        if read == 0 {
+                            break;
+                        }
+                        seen.extend_from_slice(&buffer[..read]);
+                    }
+                    let body = r#"{"message":"You are being rate limited.","retry_after":0.01,"global":false}"#;
+                    let answer = format!(
+                        "HTTP/1.1 429 Too Many Requests\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    stream.write_all(answer.as_bytes()).await.unwrap();
+                    count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                }
+            });
+            let client = Client::new(Token::new("fixture"), Identity::new())
+                .unwrap()
+                .with_api_base(format!("http://{address}"));
+            let error = client
+                .request(
+                    Method::POST,
+                    "/store/skus/1/purchase",
+                    Some(&json!({"gift": true})),
+                )
+                .await
+                .unwrap_err();
+            assert!(matches!(error, Error::RateLimited { .. }), "{error:?}");
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            assert_eq!(answered.load(std::sync::atomic::Ordering::SeqCst), 1);
+            server.abort();
+        })
+        .await
+    }
+
     #[tokio::test]
     async fn a_route_that_stays_rate_limited_reports_the_last_retry_after() {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let address = listener.local_addr().unwrap();
-        let server = tokio::spawn(async move {
-            let mut answered = 0;
-            while let Ok((mut stream, _)) = listener.accept().await {
-                let mut seen = Vec::new();
-                let mut buffer = [0_u8; 4096];
-                while !seen.windows(4).any(|window| window == b"\r\n\r\n") {
-                    let read = stream.read(&mut buffer).await.unwrap();
-                    if read == 0 {
+        crate::test_bound(async move {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = listener.local_addr().unwrap();
+            let server = tokio::spawn(async move {
+                let mut answered = 0;
+                while let Ok((mut stream, _)) = listener.accept().await {
+                    let mut seen = Vec::new();
+                    let mut buffer = [0_u8; 4096];
+                    while !seen.windows(4).any(|window| window == b"\r\n\r\n") {
+                        let read = stream.read(&mut buffer).await.unwrap();
+                        if read == 0 {
+                            break;
+                        }
+                        seen.extend_from_slice(&buffer[..read]);
+                    }
+                    let body = r#"{"message":"You are being rate limited.","retry_after":0.01,"global":false}"#;
+                    let answer = format!(
+                        "HTTP/1.1 429 Too Many Requests\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    stream.write_all(answer.as_bytes()).await.unwrap();
+                    answered += 1;
+                    if answered > MAX_RATE_LIMIT_RETRIES {
                         break;
                     }
-                    seen.extend_from_slice(&buffer[..read]);
                 }
-                let body = r#"{"message":"You are being rate limited.","retry_after":0.01,"global":false}"#;
-                let answer = format!(
-                    "HTTP/1.1 429 Too Many Requests\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
-                    body.len()
-                );
-                stream.write_all(answer.as_bytes()).await.unwrap();
-                answered += 1;
-                if answered > MAX_RATE_LIMIT_RETRIES {
-                    break;
-                }
-            }
-            answered
-        });
-        let client = Client::new(Token::new("fixture"), Identity::new())
-            .unwrap()
-            .with_api_base(format!("http://{address}"));
-        let error = client.get("/streams/call:1:2/preview").await.unwrap_err();
-        let Error::RateLimited { retry_after, .. } = error else {
-            panic!("{error:?}");
-        };
-        assert_eq!(retry_after, Some(0.01));
-        assert_eq!(server.await.unwrap(), MAX_RATE_LIMIT_RETRIES + 1);
+                answered
+            });
+            let client = Client::new(Token::new("fixture"), Identity::new())
+                .unwrap()
+                .with_api_base(format!("http://{address}"));
+            let error = client.get("/streams/call:1:2/preview").await.unwrap_err();
+            let Error::RateLimited { retry_after, .. } = error else {
+                panic!("{error:?}");
+            };
+            assert_eq!(retry_after, Some(0.01));
+            assert_eq!(server.await.unwrap(), MAX_RATE_LIMIT_RETRIES + 1);
+        })
+        .await
     }
 
     #[tokio::test]
@@ -2101,5 +2283,60 @@ mod tests {
         let client = Client::new(Token::new("fixture"), Identity::new()).unwrap();
         assert!(client.reset_pool());
         assert!(!client.reset_pool());
+    }
+
+    #[tokio::test]
+    async fn request_with_captcha_sends_captcha_headers() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let captcha = CaptchaHeaders {
+            key: "SECRET_CAPTCHA_TOKEN".to_owned(),
+            rqtoken: Some("SECRET_RQTOKEN".to_owned()),
+            session_id: Some("SECRET_SESSION".to_owned()),
+        };
+        assert_eq!(format!("{captcha:?}"), "CaptchaHeaders(<redacted>)");
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let captured = Arc::new(std::sync::Mutex::new(String::new()));
+        let seen = captured.clone();
+
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut raw = Vec::new();
+            let mut buf = [0_u8; 4096];
+            loop {
+                let n = stream.read(&mut buf).await.unwrap();
+                if n == 0 {
+                    break;
+                }
+                raw.extend_from_slice(&buf[..n]);
+                if raw.windows(4).any(|w| w == b"\r\n\r\n") {
+                    break;
+                }
+            }
+            *seen.lock().unwrap() = String::from_utf8_lossy(&raw).into_owned();
+            let reply = "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: 11\r\n\r\n{\"ok\":true}";
+            let _ = stream.write_all(reply.as_bytes()).await;
+        });
+
+        let client = Client::new(Token::new("fixture"), Identity::new())
+            .unwrap()
+            .with_api_base(format!("http://{address}"));
+        let value = client
+            .request_with_captcha(
+                Method::POST,
+                "/quests/42/claim-reward",
+                Some(&serde_json::json!({"platform": 0})),
+                &captcha,
+            )
+            .await
+            .expect("captcha retry succeeds");
+        assert_eq!(value["ok"], serde_json::json!(true));
+        server.await.unwrap();
+
+        let raw_headers = captured.lock().unwrap().to_ascii_lowercase();
+        assert!(raw_headers.contains("x-captcha-key: secret_captcha_token"));
+        assert!(raw_headers.contains("x-captcha-rqtoken: secret_rqtoken"));
+        assert!(raw_headers.contains("x-captcha-session-id: secret_session"));
     }
 }

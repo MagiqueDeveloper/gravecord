@@ -81,6 +81,7 @@ impl Root {
         } else {
             modal.error = None;
             modal.step = BoostUncancelStep::Saved;
+            self.refresh_boost_slots();
         }
         cx.notify();
     }

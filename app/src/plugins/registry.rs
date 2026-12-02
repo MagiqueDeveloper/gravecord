@@ -11580,48 +11580,6 @@ pub(crate) const DEFS: &[Def] = &[
         ],
     },
     Def {
-        id: "ShowHiddenChannels",
-        name: "ShowHiddenChannels",
-        description: "Shows hidden channels with a lock icon and channel details screen.",
-        origin: Origin::Vencord,
-        source: "src/plugins/showHiddenChannels/index.tsx",
-        authors: &[
-            "BigDuck",
-            "AverageReactEnjoyer",
-            "D3SOX",
-            "Ven",
-            "Nuckyz",
-            "Nickyux",
-            "Rini",
-            "Oggetto",
-        ],
-        default_on: false,
-        settings: &[
-            Setting {
-                key: "channelStyle",
-                label: "Channel Style",
-                description: "The style used to display hidden channels.",
-                kind: Kind::Select {
-                    options: &[("Classic", Lit::Int(0)), ("Muted", Lit::Int(1))],
-                    default: 0,
-                },
-            },
-            Setting {
-                key: "showMode",
-                label: "Show Mode",
-                description: "The mode used to display hidden channels.",
-                kind: Kind::Select {
-                    options: &[
-                        ("Lock Icon replacing channel icon", Lit::Int(0)),
-                        ("Eye icon on the right", Lit::Int(1)),
-                        ("Lock icon on the right", Lit::Int(2)),
-                    ],
-                    default: 0,
-                },
-            },
-        ],
-    },
-    Def {
         id: "ShowHiddenThings",
         name: "ShowHiddenThings",
         description: "Displays various hidden & moderator-only things regardless of permissions.",

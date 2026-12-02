@@ -284,6 +284,12 @@ fn group_thousands(digits: &str) -> String {
     out
 }
 
+/// [`format_currency`] for an amount in the currency's minor units, as invoices carry them.
+pub fn format_minor(amount: i64, currency: &str) -> String {
+    let digits = default_digits(&currency.to_ascii_uppercase());
+    format_currency(amount, digits as u32, currency)
+}
+
 /// `$g(amount, currency)` for en-US: `$9.99`, `TRY 37.99` (a no-break space after a code), `¥1,000`.
 pub fn format_currency(amount: i64, exponent: u32, currency: &str) -> String {
     let currency = &currency.to_ascii_uppercase();

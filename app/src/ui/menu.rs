@@ -541,6 +541,65 @@ pub(super) struct Submenu {
     pub row: gpui::Bounds<Pixels>,
 }
 
+#[derive(Clone)]
+pub(super) enum QuickReaction {
+    Unicode(&'static dc_tokens::emoji_data::Emoji),
+    Custom {
+        id: Id,
+        name: String,
+        animated: bool,
+    },
+}
+
+impl PartialEq for QuickReaction {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Unicode(a), Self::Unicode(b)) => std::ptr::eq(*a, *b),
+            (Self::Custom { id: a, .. }, Self::Custom { id: b, .. }) => a == b,
+            _ => false,
+        }
+    }
+}
+
+impl QuickReaction {
+    pub(super) fn route(&self) -> String {
+        match self {
+            Self::Unicode(emoji) => emoji.surrogates.to_owned(),
+            Self::Custom { id, name, .. } => format!("{name}:{id}"),
+        }
+    }
+
+    pub(super) fn track_key(&self) -> String {
+        match self {
+            Self::Unicode(emoji) => emoji.surrogates.to_owned(),
+            Self::Custom { id, .. } => id.to_string(),
+        }
+    }
+
+    pub(super) fn short_name(&self) -> &str {
+        match self {
+            Self::Unicode(emoji) => emoji.names[0],
+            Self::Custom { name, .. } => name.as_str(),
+        }
+    }
+
+    pub(super) fn image_key(&self) -> String {
+        match self {
+            Self::Unicode(emoji) => format!("emoji:{}", emoji.surrogates),
+            Self::Custom { id, .. } => format!("emoji-id:{id}"),
+        }
+    }
+
+    pub(super) fn matches_reaction(&self, reaction: &dc_state::Reaction) -> bool {
+        match self {
+            Self::Unicode(emoji) => {
+                reaction.emoji_id.is_none() && reaction.name == emoji.surrogates
+            }
+            Self::Custom { id, .. } => reaction.emoji_id == Some(*id),
+        }
+    }
+}
+
 /// `message` menu order from the capture; `own` adds the author's entries.
 #[cfg(test)]
 pub(super) fn message_items(own: bool) -> Vec<Item> {
@@ -568,11 +627,90 @@ fn push_menu_group(items: &mut Vec<Item>, group: Vec<Item>) {
     items.extend(group);
 }
 
+fn push_saved_image_rows(pictures: &mut Vec<Item>, saved: SavedState) {
+    if saved.image {
+        pictures.push(Item::Entry(
+            "Copy Image",
+            "clips_image",
+            Action::CopyImage,
+            false,
+        ));
+        pictures.push(Item::Entry(
+            "Save Image",
+            "clips_image",
+            Action::SaveImage,
+            false,
+        ));
+    } else if saved.save_image {
+        pictures.push(Item::Entry(
+            "Save Image",
+            "clips_image",
+            Action::SaveImage,
+            false,
+        ));
+    }
+    if saved.voice_file {
+        pictures.push(Item::Entry(
+            "Save File",
+            "clips_download",
+            Action::SaveVoiceFile,
+            false,
+        ));
+    }
+}
+
+fn saved_link_rows(saved: SavedState) -> Vec<Item> {
+    let mut media = Vec::new();
+    let (copy, open) = match saved.link {
+        LinkKind::None => (None, None),
+        LinkKind::ImageLink => (Some("Copy Image Link"), Some("Open Image Link")),
+        LinkKind::MediaLink => (Some("Copy Media Link"), Some("Open Media Link")),
+        _ => (Some("Copy Link"), Some("Open Link")),
+    };
+    if let Some(copy) = copy {
+        media.push(Item::Entry(
+            copy,
+            "menu_copy_message_link",
+            Action::CopyUrl,
+            false,
+        ));
+        match saved.link {
+            LinkKind::Mail => media.push(Item::Entry(
+                "Copy Email Address",
+                "",
+                Action::CopyContact,
+                false,
+            )),
+            LinkKind::Tel => {
+                media.push(Item::Entry(
+                    "Copy Phone Number",
+                    "",
+                    Action::CopyContact,
+                    false,
+                ));
+                media.push(Item::Entry("Send Text Message", "", Action::SendSms, false));
+            }
+            _ => {}
+        }
+    }
+    if let Some(open) = open {
+        media.push(Item::Entry(open, "menu_browser", Action::OpenUrl, false));
+    }
+    if saved.search_image {
+        media.push(Item::Entry(
+            "Search Image",
+            "settings_search",
+            Action::SearchImage,
+            true,
+        ));
+    }
+    media
+}
+
 /// The menu of a message search result (module 847342, opened by the search listbox's `handleContextMenu`, module
 /// 36544): the selection's Copy and Search with Google, then Pin or Unpin (979766), Mark Unread (20883), Copy Message
-/// Link (345254) and Delete (483768) in one group, the link rows (777933), and in developer mode Copy Message ID and
-/// Copy Author ID (50268). No quick reactions and nothing that writes in the composer.
-/// GAP: a search result records no link or picture under the pointer, so the link rows never show.
+/// Link (345254) and Delete (483768) in one group, image/link rows (777933), and in developer mode Copy Message ID
+/// and Copy Author ID (50268). No quick reactions and nothing that writes in the composer.
 pub(super) fn search_result_items(own: bool, saved: SavedState) -> Vec<Item> {
     let mut items = Vec::new();
     if saved.selection {
@@ -623,6 +761,10 @@ pub(super) fn search_result_items(own: bool, saved: SavedState) -> Vec<Item> {
         ));
     }
     push_menu_group(&mut items, actions);
+    let mut pictures = Vec::new();
+    push_saved_image_rows(&mut pictures, saved);
+    push_menu_group(&mut items, pictures);
+    push_menu_group(&mut items, saved_link_rows(saved));
     if saved.developer {
         push_menu_group(
             &mut items,
@@ -987,27 +1129,7 @@ pub(super) fn message_items_saved(own: bool, saved: SavedState) -> Vec<Item> {
             false,
         ));
     }
-    if saved.image {
-        pictures.push(Item::Entry(
-            "Copy Image",
-            "clips_image",
-            Action::CopyImage,
-            false,
-        ));
-        pictures.push(Item::Entry(
-            "Save Image",
-            "clips_image",
-            Action::SaveImage,
-            false,
-        ));
-    } else if saved.save_image {
-        pictures.push(Item::Entry(
-            "Save Image",
-            "clips_image",
-            Action::SaveImage,
-            false,
-        ));
-    }
+    push_saved_image_rows(&mut pictures, saved);
     if saved.remix_image {
         pictures.push(Item::Entry(
             "Remix",
@@ -1032,14 +1154,6 @@ pub(super) fn message_items_saved(own: bool, saved: SavedState) -> Vec<Item> {
             false,
         ));
     }
-    if saved.voice_file {
-        pictures.push(Item::Entry(
-            "Save File",
-            "clips_download",
-            Action::SaveVoiceFile,
-            false,
-        ));
-    }
     // `tF`: a check box with the circled information icon.
     if saved.video {
         pictures.push(Item::Entry(
@@ -1050,52 +1164,7 @@ pub(super) fn message_items_saved(own: bool, saved: SavedState) -> Vec<Item> {
         ));
     }
     push_menu_group(&mut items, pictures);
-    let mut media = Vec::new();
-    let (copy, open) = match saved.link {
-        LinkKind::None => (None, None),
-        LinkKind::ImageLink => (Some("Copy Image Link"), Some("Open Image Link")),
-        LinkKind::MediaLink => (Some("Copy Media Link"), Some("Open Media Link")),
-        _ => (Some("Copy Link"), Some("Open Link")),
-    };
-    if let Some(copy) = copy {
-        media.push(Item::Entry(
-            copy,
-            "menu_copy_message_link",
-            Action::CopyUrl,
-            false,
-        ));
-        match saved.link {
-            LinkKind::Mail => media.push(Item::Entry(
-                "Copy Email Address",
-                "",
-                Action::CopyContact,
-                false,
-            )),
-            LinkKind::Tel => {
-                media.push(Item::Entry(
-                    "Copy Phone Number",
-                    "",
-                    Action::CopyContact,
-                    false,
-                ));
-                media.push(Item::Entry("Send Text Message", "", Action::SendSms, false));
-            }
-            _ => {}
-        }
-    }
-    if let Some(open) = open {
-        media.push(Item::Entry(open, "menu_browser", Action::OpenUrl, false));
-    }
-    // Not in the pinned client: ReverseImageSearch, at the end of the link group (`findGroupChildrenByChildId`).
-    if saved.search_image {
-        media.push(Item::Entry(
-            "Search Image",
-            "settings_search",
-            Action::SearchImage,
-            true,
-        ));
-    }
-    push_menu_group(&mut items, media);
+    push_menu_group(&mut items, saved_link_rows(saved));
 
     if saved.developer {
         push_menu_group(
@@ -1516,38 +1585,39 @@ impl Root {
         }
     }
 
-    /// `getEmojiInPriorityOrderWithoutFetchingLatest` (module 121681, `D6` of 822123): the favourite emoji, then the
-    /// frecent reactions, each once. GAP: unicode emoji only (the dataset's); a custom favourite or reaction is left
-    /// out of the menu's rows.
-    pub(super) fn priority_reactions(&self) -> Vec<&'static dc_tokens::emoji_data::Emoji> {
+    /// `getEmojiInPriorityOrderWithoutFetchingLatest` (module 121681, `D6` of 822123): the favourite emoji, then
+    /// the frecent reactions (unicode and custom), each once.
+    pub(super) fn priority_reactions(&self) -> Vec<QuickReaction> {
         priority_order(
             self.favorite_emoji_keys(),
             self.frequent_reactions(),
-            |name| dc_tokens::emoji_by_name(name).map(Same),
+            |name| self.resolve_quick_reaction(name),
         )
-        .into_iter()
-        .map(|Same(emoji)| emoji)
-        .collect()
     }
 
     /// The quick reaction row of the message menu (module 761304 `tr`): the first four in priority order, less the
     /// sprite-sheet faces of `eP`.
-    pub(super) fn quick_reactions(&self) -> Vec<&'static dc_tokens::emoji_data::Emoji> {
+    pub(super) fn quick_reactions(&self) -> Vec<QuickReaction> {
         // Not in the pinned client: MoreQuickReactions lifts the cut at 4, and `frequentEmojis` keeps the favourites
         // out (`plugin_hooks/more_quick_reactions.rs`).
         let grid = super::plugin_hooks::more_quick_grid();
         let more = grid.is_some();
-        let ordered: Vec<&'static dc_tokens::emoji_data::Emoji> = match grid {
+        let ordered: Vec<QuickReaction> = match grid {
             Some(grid) if grid.frequent_only => self
                 .frequent_reactions()
                 .iter()
-                .filter_map(|name| dc_tokens::emoji_by_name(name))
+                .filter_map(|name| self.resolve_quick_reaction(name))
                 .collect(),
             _ => self.priority_reactions(),
         };
         ordered
             .into_iter()
-            .filter(|emoji| !(emoji.sprite.is_some() && NOT_QUICK.contains(&emoji.names[0])))
+            .filter(|item| match item {
+                QuickReaction::Unicode(emoji) => {
+                    !(emoji.sprite.is_some() && NOT_QUICK.contains(&emoji.names[0]))
+                }
+                QuickReaction::Custom { .. } => true,
+            })
             .take(if more { usize::MAX } else { 4 })
             .collect()
     }
@@ -1555,27 +1625,32 @@ impl Root {
     /// The hover bar's three (module 891522 `np`): the frecent reactions only (`QZ`), topped up with
     /// `100`, `laughing` and `sparkling_heart` when fewer than three.
     /// Not in the pinned client: the hover bar's row with MoreQuickReactions' `reactionCount`.
-    pub(super) fn hover_bar_reactions_up_to(
-        &self,
-        count: usize,
-    ) -> Vec<&'static dc_tokens::emoji_data::Emoji> {
+    pub(super) fn hover_bar_reactions_up_to(&self, count: usize) -> Vec<QuickReaction> {
         hover_order_up_to(
             self.frequent_reactions(),
-            |name| dc_tokens::emoji_by_name(name).map(Same),
+            |name| self.resolve_quick_reaction(name),
             count,
         )
-        .into_iter()
-        .map(|Same(emoji)| emoji)
-        .collect()
     }
 
-    pub(super) fn hover_bar_reactions(&self) -> Vec<&'static dc_tokens::emoji_data::Emoji> {
+    pub(super) fn hover_bar_reactions(&self) -> Vec<QuickReaction> {
         hover_order(self.frequent_reactions(), |name| {
-            dc_tokens::emoji_by_name(name).map(Same)
+            self.resolve_quick_reaction(name)
         })
-        .into_iter()
-        .map(|Same(emoji)| emoji)
-        .collect()
+    }
+
+    fn resolve_quick_reaction(&self, key: &str) -> Option<QuickReaction> {
+        if let Some(emoji) = dc_tokens::emoji_by_name(key) {
+            return Some(QuickReaction::Unicode(emoji));
+        }
+        match self.emoji_lookup(key)? {
+            super::picker::Item::Unicode(idx) => dc_tokens::emoji_data::EMOJIS
+                .get(usize::from(idx))
+                .map(QuickReaction::Unicode),
+            super::picker::Item::Custom { id, name, animated } => {
+                Some(QuickReaction::Custom { id, name, animated })
+            }
+        }
     }
 
     pub(super) fn run_action(
@@ -2078,25 +2153,29 @@ impl Root {
     pub(super) fn react_from_menu(
         &mut self,
         message: Id,
-        surrogates: &'static str,
+        emoji_route: &str,
         cx: &mut Context<Self>,
     ) {
         self.menu = None;
         if let Some(channel) = self.menu_channel(message) {
+            let (name, emoji_id) = parse_reaction_route(emoji_route);
             let already_me = self.menu_message(message).is_some_and(|known| {
                 known.reactions.iter().any(|reaction| {
-                    reaction.emoji_id.is_none() && reaction.name == surrogates && reaction.me
+                    reaction.emoji_id == emoji_id && reaction.name == name && reaction.me
                 })
             });
             let add = !already_me;
             if add {
-                self.track_reaction(surrogates);
+                let key = emoji_id
+                    .map(|id| id.to_string())
+                    .unwrap_or_else(|| emoji_route.to_owned());
+                self.track_reaction(&key);
             }
             self.send_and_apply_reaction(
                 channel,
                 message,
                 ReactionOp {
-                    emoji: surrogates.to_owned(),
+                    emoji: emoji_route.to_owned(),
                     add,
                     location: "Message Context Menu",
                     burst: false,
@@ -2392,10 +2471,8 @@ impl Root {
                 .flex()
                 .gap(px(4.))
                 .children(reactions.into_iter().enumerate().map(|(index, emoji)| {
-                    let picture = self
-                        .images
-                        .get(&format!("emoji:{}", emoji.surrogates))
-                        .cloned();
+                    let route = emoji.route();
+                    let picture = self.images.get(&emoji.image_key()).cloned();
                     div()
                         .id(SharedString::from(format!("quickreact-{index}")))
                         .size(px(44.))
@@ -2409,7 +2486,7 @@ impl Root {
                         .justify_center()
                         .children(picture.map(|picture| img(picture).size(px(20.))))
                         .on_click(cx.listener(move |this, _, _, cx| {
-                            this.react_from_menu(message, emoji.surrogates, cx)
+                            this.react_from_menu(message, &route, cx)
                         }))
                 }))
                 .into_any_element(),
@@ -2695,10 +2772,9 @@ impl Root {
             .take(12)
             .enumerate()
             .map(|(index, emoji)| {
-                let picture = self
-                    .images
-                    .get(&format!("emoji:{}", emoji.surrogates))
-                    .cloned();
+                let route = emoji.route();
+                let short_name = emoji.short_name().to_owned();
+                let picture = self.images.get(&emoji.image_key()).cloned();
                 let leading = div()
                     .size(px(20.))
                     .children(picture.map(|picture| img(picture).size(px(20.))))
@@ -2707,12 +2783,12 @@ impl Root {
                     self.submenu_item(
                         SharedString::from(format!("reaction-row-{index}")),
                         Some(leading),
-                        format!(":{}:", emoji.names[0]),
+                        format!(":{short_name}:"),
                         36.,
                     )
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.submenu = None;
-                        this.react_from_menu(message, emoji.surrogates, cx);
+                        this.react_from_menu(message, &route, cx);
                     }))
                     .into_any_element(),
                     36.,
@@ -2853,6 +2929,10 @@ impl Root {
         ))
     }
 
+    fn hit_near(a: gpui::Point<Pixels>, b: gpui::Point<Pixels>) -> bool {
+        (a.x - b.x).abs() <= px(8.) && (a.y - b.y).abs() <= px(8.)
+    }
+
     pub(super) fn open_menu(
         &mut self,
         anchor: Anchor,
@@ -2860,11 +2940,8 @@ impl Root {
         own: bool,
         cx: &mut Context<Self>,
     ) {
-        let near = |a: gpui::Point<Pixels>, b: gpui::Point<Pixels>| {
-            (a.x - b.x).abs() <= px(8.) && (a.y - b.y).abs() <= px(8.)
-        };
         if let Some((at, game_id)) = self.chat_extra.game_mention_hit.take()
-            && matches!(anchor, Anchor::Pointer(pointer) if near(pointer, at))
+            && matches!(anchor, Anchor::Pointer(pointer) if Self::hit_near(pointer, at))
         {
             self.menu_hit = None;
             self.open_context_menu(super::context_menu::Target::GameMention(game_id), at, cx);
@@ -2872,14 +2949,14 @@ impl Root {
         }
         // A right press on a channel mention opens the mention's menu (module 223998) in place of the message's.
         if let Some((at, channel)) = self.chat_extra.mention_hit.take()
-            && matches!(anchor, Anchor::Pointer(pointer) if near(pointer, at))
+            && matches!(anchor, Anchor::Pointer(pointer) if Self::hit_near(pointer, at))
         {
             self.menu_hit = None;
             self.open_context_menu(super::context_menu::Target::ChannelMention(channel), at, cx);
             return;
         }
         if let Some((at, url, name)) = self.chat_extra.attachment_hit.take()
-            && matches!(anchor, Anchor::Pointer(pointer) if near(pointer, at))
+            && matches!(anchor, Anchor::Pointer(pointer) if Self::hit_near(pointer, at))
         {
             self.menu_hit = None;
             self.context.attachment_link = Some((url, name));
@@ -2888,7 +2965,7 @@ impl Root {
         }
         // The element under a right press recorded what it was before this handler ran; allow slight pointer jitter.
         let hit = self.menu_hit.take().and_then(|(at, hit)| {
-            matches!(anchor, Anchor::Pointer(pointer) if near(pointer, at)).then_some(hit)
+            matches!(anchor, Anchor::Pointer(pointer) if Self::hit_near(pointer, at)).then_some(hit)
         });
         self.menu_extra = MenuExtra {
             reactions_confirm: None,
@@ -2963,7 +3040,7 @@ impl Root {
     }
 
     /// A right press on a search result (module 36544 `handleContextMenu`): the result's menu (module 847342) for its
-    /// own message and channel, which need not be the open one.
+    /// own message and channel, which need not be the open one, keeping any media/link pointer hit under it.
     pub(super) fn open_search_result_menu(
         &mut self,
         at: Point<Pixels>,
@@ -2976,11 +3053,14 @@ impl Root {
             .as_ref()
             .is_some_and(|me| me.id == message.author.id);
         let id = message.id;
-        self.menu_hit = None;
+        let hit = self
+            .menu_hit
+            .take()
+            .and_then(|(recorded_at, hit)| Self::hit_near(at, recorded_at).then_some(hit));
         self.close_all_context_menus();
         self.menu_scroll.set_offset(gpui::point(px(0.), px(0.)));
         self.menu_extra = MenuExtra {
-            hit: None,
+            hit,
             selection: self.selected_text(),
             reactions_confirm: None,
             foreign: Some(message),
@@ -3012,25 +3092,28 @@ impl Root {
         }
     }
 
-    fn request_quick_reaction_images(&mut self) {
-        let wanted: Vec<&'static str> = self
-            .quick_reactions()
-            .into_iter()
-            .map(|emoji| emoji.surrogates)
-            .collect();
-        for surrogates in wanted {
-            self.request_emoji_image(surrogates);
+    pub(super) fn request_quick_reaction_item(&mut self, item: &QuickReaction) {
+        match item {
+            QuickReaction::Unicode(emoji) => self.request_emoji_image(emoji.surrogates),
+            QuickReaction::Custom { id, animated, .. } => {
+                let animate = self.pref_on("animate_emojis", true);
+                self.request_image(
+                    format!("emoji-id:{id}"),
+                    super::media_image::custom_reaction_emoji_url(*id, *animated, animate),
+                );
+            }
         }
     }
-}
 
-/// One dataset emoji, compared by identity (the official lists compare the emoji objects).
-#[derive(Clone, Copy)]
-struct Same(&'static dc_tokens::emoji_data::Emoji);
-
-impl PartialEq for Same {
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self.0, other.0)
+    pub(super) fn request_quick_reaction_images(&mut self) {
+        let wanted: Vec<QuickReaction> = self
+            .quick_reactions()
+            .into_iter()
+            .chain(self.hover_bar_reactions())
+            .collect();
+        for item in wanted {
+            self.request_quick_reaction_item(&item);
+        }
     }
 }
 

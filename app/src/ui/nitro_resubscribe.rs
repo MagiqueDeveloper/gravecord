@@ -178,6 +178,7 @@ impl Root {
         } else {
             modal.error = None;
             modal.step = ResubscribeStep::Success;
+            self.refresh_subscriptions();
         }
         cx.notify();
     }

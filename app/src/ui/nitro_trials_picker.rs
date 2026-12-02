@@ -62,6 +62,8 @@ pub(crate) struct NitroTrialsPickerModal {
     pub selected: HashSet<Id>,
     pub search_editor: Option<Entity<crate::editor::Editor>>,
     pub submitting: bool,
+    pub pending_sends: usize,
+    pub list_scroll: gpui::ScrollHandle,
     pub was_reminder: bool,
     pub results: Vec<TrialShareResult>,
 }
@@ -78,6 +80,8 @@ impl NitroTrialsPickerModal {
             selected: HashSet::new(),
             search_editor: None,
             submitting: false,
+            pending_sends: 0,
+            list_scroll: gpui::ScrollHandle::new(),
             was_reminder: false,
             results: Vec::new(),
         }
@@ -225,35 +229,136 @@ impl Root {
         if modal.submitting || modal.selected.is_empty() {
             return;
         }
-        modal.submitting = true;
-        modal.was_reminder = modal.screen == TrialsPickerScreen::Reminder;
-        let chosen: Vec<TrialCandidate> = modal
+        let chosen_ids: Vec<Id> = modal
             .candidates
             .iter()
             .filter(|c| modal.selected.contains(&c.user_id))
-            .cloned()
+            .map(|c| c.user_id)
             .collect();
-        let mut results = Vec::with_capacity(chosen.len());
-        for c in chosen {
+        if chosen_ids.is_empty() {
+            return;
+        }
+        modal.submitting = true;
+        modal.was_reminder = modal.screen == TrialsPickerScreen::Reminder;
+        modal.results.clear();
+        modal.pending_sends = chosen_ids.len();
+        for uid in chosen_ids {
             let _ = self.requests.send(Request::Rest {
-                key: Some(format!("referrals-send:{}", c.user_id)),
+                key: Some(format!("referrals-send:{uid}")),
                 method: reqwest::Method::POST,
-                route: format!("/users/@me/referrals/{}", c.user_id),
+                route: format!("/users/@me/referrals/{uid}"),
                 body: Some(serde_json::json!({})),
             });
-            results.push(TrialShareResult {
-                user_id: c.user_id,
-                display_name: c.display_name,
-                avatar_url: c.avatar_url,
-                succeeded: true,
-            });
-        }
-        if let Some(modal) = self.nitro_trials_picker.as_mut() {
-            modal.submitting = false;
-            modal.results = results;
-            modal.screen = TrialsPickerScreen::Confirmation;
         }
         cx.notify();
+    }
+
+    pub(super) fn handle_nitro_trials_response(
+        &mut self,
+        key: &str,
+        body: &serde_json::Value,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(modal) = self.nitro_trials_picker.as_mut() else {
+            return;
+        };
+        let (ok, inner) = super::unwrap_rest_response(body);
+        if key == "referrals-eligibility" {
+            if !ok {
+                modal.fetch_error = true;
+            } else {
+                modal.fetch_error = false;
+                if let Some(rem) = inner["referrals_remaining"].as_u64() {
+                    modal.referrals_remaining = Some(rem as usize);
+                }
+            }
+            cx.notify();
+            return;
+        }
+        if key == "referrals-eligible-users" {
+            if !ok {
+                modal.fetch_error = true;
+            } else if let Some(users) = inner["users"].as_array() {
+                let mut parsed = Vec::with_capacity(users.len());
+                for u in users {
+                    let Some(uid) = u["id"]
+                        .as_u64()
+                        .or_else(|| u["id"].as_str().and_then(|s| s.parse::<u64>().ok()))
+                    else {
+                        continue;
+                    };
+                    let username = u["username"].as_str().unwrap_or_default().to_owned();
+                    let display_name = u["global_name"]
+                        .as_str()
+                        .filter(|s| !s.is_empty())
+                        .map(ToOwned::to_owned)
+                        .unwrap_or_else(|| {
+                            if username.is_empty() {
+                                format!("User {uid}")
+                            } else {
+                                username.clone()
+                            }
+                        });
+                    let avatar_url = u["avatar"].as_str().map(|hash| {
+                        let ext = if hash.starts_with("a_") { "gif" } else { "png" };
+                        format!("https://cdn.discordapp.com/avatars/{uid}/{hash}.{ext}?size=64")
+                    });
+                    let status = match u["trial_status"].as_u64() {
+                        Some(2) => RecipientTrialStatus::PendingResend,
+                        Some(3) => RecipientTrialStatus::Redeemed,
+                        _ => RecipientTrialStatus::Eligible,
+                    };
+                    parsed.push(TrialCandidate {
+                        user_id: uid,
+                        display_name,
+                        username,
+                        avatar_url,
+                        status,
+                    });
+                }
+                modal.has_eligible_friends = !parsed.is_empty();
+                if !parsed.is_empty() {
+                    modal.candidates = parsed;
+                }
+            }
+            cx.notify();
+            return;
+        }
+        if let Some(uid_str) = key.strip_prefix("referrals-send:")
+            && let Ok(uid) = uid_str.parse::<Id>()
+        {
+            let (display_name, avatar_url, was_new_send) = modal
+                .candidates
+                .iter()
+                .find(|c| c.user_id == uid)
+                .map(|c| {
+                    (
+                        c.display_name.clone(),
+                        c.avatar_url.clone(),
+                        c.status == RecipientTrialStatus::Eligible,
+                    )
+                })
+                .unwrap_or_else(|| (format!("User {uid}"), None, true));
+            modal.results.push(TrialShareResult {
+                user_id: uid,
+                display_name,
+                avatar_url,
+                succeeded: ok,
+            });
+            if ok
+                && was_new_send
+                && let Some(rem) = modal.referrals_remaining.as_mut()
+            {
+                *rem = rem.saturating_sub(1);
+            }
+            modal.pending_sends = modal.pending_sends.saturating_sub(1);
+            if modal.pending_sends == 0 {
+                modal.submitting = false;
+                modal.selected.clear();
+                modal.screen = TrialsPickerScreen::Confirmation;
+            }
+            cx.notify();
+        }
     }
 
     pub(in crate::ui) fn nitro_trials_picker_layer(
@@ -455,13 +560,20 @@ impl Root {
                         )
                         .into_any_element()
                 } else {
+                    let list_scroll = modal.list_scroll.clone();
                     div()
+                        .relative()
                         .max_h(px(260.))
-                        .overflow_hidden()
-                        .flex()
-                        .flex_col()
-                        .gap(px(4.))
-                        .children(filtered.iter().map(|c| {
+                        .child(
+                            div()
+                                .id("nitro-trials-list")
+                                .max_h(px(260.))
+                                .overflow_y_scroll()
+                                .track_scroll(&list_scroll)
+                                .flex()
+                                .flex_col()
+                                .gap(px(4.))
+                                .children(filtered.iter().map(|c| {
                             let uid = c.user_id;
                             let checked = modal.selected.contains(&uid);
                             let allowed = modal.can_select(c);
@@ -558,7 +670,9 @@ impl Root {
                                     }
                                     cx.notify();
                                 }))
-                        }))
+                        })),
+                        )
+                        .child(super::settings::auto_scrollbar(list_scroll))
                         .into_any_element()
                 };
 

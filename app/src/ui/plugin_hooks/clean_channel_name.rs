@@ -58,6 +58,9 @@ pub(in crate::ui) fn toggle_ignored(channel_id: Id) {
 
 impl Root {
     pub(in crate::ui) fn clean_channel_display_name(&self, channel: &Channel) -> String {
+        if channel.is_obfuscated() {
+            return dc_intl::t("/YzI63").to_owned();
+        }
         let editing = self.channel_settings.as_ref().map(|s| s.channel);
         plugins::with(|state| {
             display_name_in(state, channel.id, &channel.name, channel.kind, editing)

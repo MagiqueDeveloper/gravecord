@@ -129,8 +129,6 @@ pub(crate) struct BoostApply {
     _field_events: Option<Subscription>,
     sending: bool,
     error: Option<String>,
-    /// Pressed on the account's Server Boost page: with no free Boost, the server's own Boost page opens.
-    from_settings: bool,
 }
 
 /// The slots of the answer that are free: on no server and not cooling down (`isAvailable`).
@@ -242,7 +240,7 @@ impl Root {
     pub(super) fn boost_server_from(
         &mut self,
         guild: Id,
-        from_settings: bool,
+        _from_settings: bool,
         cx: &mut Context<Self>,
     ) {
         if self
@@ -265,7 +263,6 @@ impl Root {
             _field_events: None,
             sending: false,
             error: None,
-            from_settings,
         });
         let _ = self.requests.send(Request::Rest {
             key: Some(SLOTS_KEY.to_owned()),
@@ -302,21 +299,9 @@ impl Root {
                 };
                 match available.len() {
                     0 => {
-                        // No free Boost: buying one is not drawn. From the server, the account's Server Boost
-                        // page shows what it has; from that page, the server's own Boost page opens.
-                        let (guild, from_settings) = (open.guild, open.from_settings);
+                        let guild = open.guild;
                         self.boost_apply = None;
-                        if from_settings {
-                            self.close_settings(cx);
-                            if self.guild != Some(guild) {
-                                self.select(guild, None);
-                            }
-                            self.open_boost_page(cx);
-                        } else {
-                            self.boost_page = None;
-                            self.server_settings = None;
-                            self.open_settings_section("Server Boost", cx);
-                        }
+                        self.open_boost_purchase(guild, cx);
                     }
                     1 => {
                         open.available = available;
@@ -1231,7 +1216,6 @@ impl Root {
                     _field_events: None,
                     sending: false,
                     error: None,
-                    from_settings: true,
                 });
                 cx.notify();
                 format!("boost-apply: {}", words[0])
@@ -1253,7 +1237,6 @@ impl Root {
                     _field_events: None,
                     sending: false,
                     error: None,
-                    from_settings: false,
                 });
                 let slots: Vec<Value> = (0..free)
                     .map(|index| json!({"id": format!("{}", 9000 + index), "premium_guild_subscription": null, "cooldown_ends_at": null}))

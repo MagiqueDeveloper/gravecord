@@ -163,8 +163,17 @@ impl Root {
                 self.shop.feed_visible = next;
                 if let Some(sort @ (Sort::Recent | Sort::PriceLow)) = self.shop.feed_sort {
                     let limit = (self.shop.feed_visible + 8) as u32;
-                    let route = data::search_route(&Filters::default(), sort, 0, limit);
-                    let key = format!("shop:feed:{sort:?}:{limit}");
+                    let orbs = self.shop.tab == super::Tab::Orbs;
+                    let filters = Filters {
+                        orbs_eligible: orbs,
+                        ..Filters::default()
+                    };
+                    let route = data::search_route(&filters, sort, 0, limit);
+                    let key = if orbs {
+                        format!("shop:feed:orbs:{sort:?}:{limit}")
+                    } else {
+                        format!("shop:feed:{sort:?}:{limit}")
+                    };
                     self.shop_request(&key, route);
                     if let Some(body) = self.fetched.get(&key).cloned() {
                         let (ids, _) = data::parse_search(&body);
@@ -1246,8 +1255,17 @@ impl Root {
                 if !matches!(sort, Sort::Popular | Sort::Recommended) {
                     // `limit: numVisibleItems + 8` (module 253782).
                     let limit = (this.shop.feed_visible + 8) as u32;
-                    let route = data::search_route(&Filters::default(), sort, 0, limit);
-                    let key = format!("shop:feed:{sort:?}:{limit}");
+                    let orbs = this.shop.tab == super::Tab::Orbs;
+                    let filters = Filters {
+                        orbs_eligible: orbs,
+                        ..Filters::default()
+                    };
+                    let route = data::search_route(&filters, sort, 0, limit);
+                    let key = if orbs {
+                        format!("shop:feed:orbs:{sort:?}:{limit}")
+                    } else {
+                        format!("shop:feed:{sort:?}:{limit}")
+                    };
                     this.shop.feed.clear();
                     this.shop_request(&key, route);
                     if let Some(body) = this.fetched.get(&key).cloned() {
@@ -1265,13 +1283,19 @@ impl Root {
                 this.shop.shuffle += 1;
                 // `randomize: true`, `limit: numVisibleItems + 32`.
                 let limit = this.shop.feed_visible + 32;
-                let key = format!("shop:feed:shuffle{}", this.shop.shuffle);
+                let orbs = this.shop.tab == super::Tab::Orbs;
+                let key = if orbs {
+                    format!("shop:feed:orbs:shuffle{}", this.shop.shuffle)
+                } else {
+                    format!("shop:feed:shuffle{}", this.shop.shuffle)
+                };
+                let extra = if orbs { "&orbs_eligible=true" } else { "" };
                 this.shop.feed_sort = Some(Sort::Relevance);
                 this.shop.feed.clear();
                 this.shop_request(
                     &key,
                     format!(
-                        "/shop/search?randomize=true&offset=0&limit={limit}&published_collections_only=true"
+                        "/shop/search?randomize=true&offset=0&limit={limit}&published_collections_only=true{extra}"
                     ),
                 );
                 cx.notify();

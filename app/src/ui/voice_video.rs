@@ -819,6 +819,7 @@ impl Root {
         });
         self.stream_watchdog(key, generation, cx);
         self.streamer_mode_on_stream(true);
+        self.sync_quest_heartbeats(cx);
         cx.notify();
     }
 
@@ -1269,6 +1270,7 @@ impl Root {
         live.controls.stop();
         if live.last.role == Role::Send {
             self.streamer_mode_on_stream(false);
+            self.sync_quest_heartbeats(cx);
         }
         let _ = live.tracker.stopped();
         let _ = self.requests.send(Request::StreamOp {
@@ -1345,6 +1347,24 @@ impl Root {
             .iter()
             .find(|(key, live)| key.owner() == me && live.last.role == Role::Send)
             .and_then(|(_, live)| live.started.clone())
+    }
+
+    /// Wire stream key (`guild:...` / `call:...`) and title of our active outgoing Go Live stream.
+    pub(super) fn own_stream_key(&self) -> Option<(String, String)> {
+        let me = self.stores.current_user.as_ref()?.id;
+        self.video
+            .streams
+            .iter()
+            .find(|(key, live)| key.owner() == me && live.last.role == Role::Send)
+            .map(|(key, live)| {
+                (
+                    key.to_string(),
+                    live.started
+                        .as_ref()
+                        .map(|s| s.name.clone())
+                        .unwrap_or_default(),
+                )
+            })
     }
 
     /// Picks the camera in Voice & Video or the camera menu: stored in `audio.video_device`, and switched to at once

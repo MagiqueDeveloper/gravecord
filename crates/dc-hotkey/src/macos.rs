@@ -398,6 +398,11 @@ impl MouseTap {
     pub fn stop(self) {}
 }
 
+/// Never active on macOS: there is no global raw mouse hook, only Core Graphics polling.
+pub fn raw_mouse_active() -> bool {
+    false
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

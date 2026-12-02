@@ -121,3 +121,13 @@ pub fn is_process_elevated(_pid: u32) -> bool {
 pub fn is_current_process_elevated() -> bool {
     false
 }
+
+/// Steam only reports running App IDs through Windows' registry on this platform, so nothing is found here.
+pub fn steam_running_app_ids() -> Vec<u32> {
+    Vec::new()
+}
+
+/// Window titles need a native enumeration this module does not do, so the Steam title match never fires here.
+pub fn window_titles_by_pid() -> std::collections::HashMap<u32, String> {
+    std::collections::HashMap::new()
+}
