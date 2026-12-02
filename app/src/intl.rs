@@ -435,6 +435,28 @@ mod guard {
 
     /// Literals that read like a message but are not shown as written, with why: (file, text, reason).
     pub(super) const ALLOWED: &[(&str, &str, &str)] = &[
+        // The System page's General rows sit in the `system_general!` macro, which the guard does not read as an item;
+        // the page draws their labels through `tr` like every other row.
+        (
+            "ui/settings/pages.rs",
+            "Automatically open Discord when your computer starts up",
+            "a System row in system_general!, translated where drawn",
+        ),
+        (
+            "ui/settings/pages.rs",
+            "Start Discord minimized",
+            "a System row in system_general!, translated where drawn",
+        ),
+        (
+            "ui/settings/pages.rs",
+            "Minimize Discord to System Tray",
+            "a System row in system_general!, translated where drawn",
+        ),
+        (
+            "ui/settings/pages.rs",
+            "Enable Hardware Acceleration",
+            "a System row in system_general!, translated where drawn",
+        ),
         // Not in the pinned client: Translate+'s own labels, English in the original whatever the locale.
         (
             "ui/hover_bar.rs",

@@ -1828,8 +1828,15 @@ impl Root {
             "voice-member"
         };
         let mut members = self.stores.voice_members(guild, channel);
-        // Stable within each group so starting or stopping a stream preserves join order.
-        members.sort_by_key(|state| !state.self_stream);
+        // By the name each row shows, as the official list orders them; streaming does not move anyone.
+        let scope = (guild != 0).then_some(guild);
+        members.sort_by_cached_key(|state| {
+            let name = scope
+                .and_then(|id| self.stores.members.get(id, state.user_id))
+                .and_then(|member| member.nick.clone())
+                .unwrap_or_else(|| self.voice_user_identity(scope, state.user_id).display_name().to_owned());
+            (name.to_lowercase(), state.user_id)
+        });
         members.into_iter()
             .filter(|state| !self.client_side_block_hides_voice_member(state.user_id, guild))
             .map(|state| {

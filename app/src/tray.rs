@@ -1,15 +1,22 @@
-//! SystemTrayManager state (596339) and the Windows menu from desktop-core 1275.
+//! SystemTrayManager state (596339) and the Windows menu from desktop-core 1275; on Linux a StatusNotifierItem with the
+//! same menu (`linux.rs`).
 use crate::{branding::IconSet, net::Update};
 use tokio::sync::mpsc::UnboundedSender;
 
+#[cfg(target_os = "linux")]
+mod linux;
 #[cfg(target_os = "macos")]
 mod macos;
 #[cfg(windows)]
 mod windows;
 
+#[cfg(target_os = "linux")]
+pub use linux::hides_on_close;
+
 /// Whether this platform has a tray icon. Without one the window is never hidden to it: closing the main window quits
-/// and `--start-minimized` opens the window as usual.
-pub const AVAILABLE: bool = cfg!(any(windows, target_os = "macos"));
+/// and `--start-minimized` opens the window as usual. On Linux the icon also needs a tray to show it
+/// (`hides_on_close`).
+pub const AVAILABLE: bool = cfg!(any(windows, target_os = "macos", target_os = "linux"));
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Voice {
@@ -77,6 +84,9 @@ pub enum Action {
     CheckUpdates = 6,
     Camera = 7,
     Disconnect = 8,
+    /// Brings the window back (the Linux icon's click and its "Open gravecord").
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    Show = 9,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -164,12 +174,15 @@ impl State {
                 )),
             ]);
         }
-        items.extend([
-            None,
-            Some(MenuItem::action(
+        items.push(None);
+        // On Linux only the AppImage updates itself; the package manager updates the others.
+        if has_updater() {
+            items.push(Some(MenuItem::action(
                 "Check For Updates...",
                 Action::CheckUpdates,
-            )),
+            )));
+        }
+        items.extend([
             Some(MenuItem::action(
                 "Acknowledgements",
                 Action::Acknowledgements,
@@ -191,6 +204,19 @@ impl State {
     }
 }
 
+/// Whether this copy updates itself: on Windows, and on Linux when it runs from the AppImage.
+fn has_updater() -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        static APPIMAGE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *APPIMAGE.get_or_init(|| crate::updater::appimage_path().is_some())
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        cfg!(windows)
+    }
+}
+
 /// Wait before attaching again after the window could not be hooked.
 #[cfg(any(windows, target_os = "macos"))]
 const ATTACH_RETRY: std::time::Duration = std::time::Duration::from_secs(5);
@@ -201,27 +227,27 @@ pub struct Runtime {
     observed: Option<State>,
     #[cfg(windows)]
     binding: Option<windows::Binding>,
+    #[cfg(target_os = "linux")]
+    binding: Option<linux::Binding>,
     #[cfg(target_os = "macos")]
     binding: Option<macos::Binding>,
     /// When a failed attach may be tried again; `attach` is called from render and must not retry every frame.
     #[cfg(any(windows, target_os = "macos"))]
     attach_after: Option<std::time::Instant>,
-    #[cfg(any(windows, target_os = "macos"))]
     sender: UnboundedSender<Update>,
 }
 impl Runtime {
     pub fn new(sender: UnboundedSender<Update>) -> Self {
-        #[cfg(not(any(windows, target_os = "macos")))]
+        #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
         let _ = sender;
         Self {
             capture: crate::storage::is_capture_run(),
             state: State::default(),
             observed: None,
-            #[cfg(any(windows, target_os = "macos"))]
+            #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
             binding: None,
             #[cfg(any(windows, target_os = "macos"))]
             attach_after: None,
-            #[cfg(any(windows, target_os = "macos"))]
             sender,
         }
     }
@@ -248,7 +274,11 @@ impl Runtime {
                 .is_none()
                 .then(|| std::time::Instant::now() + ATTACH_RETRY);
         }
-        #[cfg(not(any(windows, target_os = "macos")))]
+        #[cfg(target_os = "linux")]
+        if self.binding.is_none() {
+            self.binding = linux::Binding::new(self.sender.clone(), self.state);
+        }
+        #[cfg(target_os = "linux")]
         let _ = window;
     }
     #[cfg_attr(not(windows), allow(clippy::needless_return))]
@@ -261,7 +291,7 @@ impl Runtime {
             }
             return;
         }
-        #[cfg(any(windows, target_os = "macos"))]
+        #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
         if let Some(binding) = &self.binding {
             binding.refresh(state);
         }
@@ -304,6 +334,10 @@ mod tests {
                 },
                 ..State::default()
             };
+            if !has_updater() {
+                assert!(!state.allows(Action::CheckUpdates), "no updater here");
+                continue;
+            }
             assert!(state.allows(Action::CheckUpdates));
             let items: Vec<_> = state.menu().into_iter().flatten().collect();
             let update = items

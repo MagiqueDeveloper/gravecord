@@ -203,6 +203,9 @@ impl Root {
                 .current_user
                 .as_ref()
                 .is_some_and(|user| user.id == id)
+            || self
+                .guild
+                .is_some_and(|guild| self.stores.members.get(guild, id).is_some())
     }
 
     /// Copy's `plain` text of a void (module 323350): `@` and the user tag, `@` and the role name, the channel's name

@@ -1714,7 +1714,9 @@ const DIVERSITY_SHEET: &str = "https://cdn.discordapp.com/assets/content/2f1adbb
 const SHEET_COLUMNS: u32 = 42;
 const DIVERSITY_COLUMNS: u32 = 10;
 
-/// Every cell of a sheet as a PNG under `<prefix>:<index>` at its stored resolution.
+/// Every cell of a sheet as a PNG under `<prefix>:<index>`, at the sheet's own resolution: the emoji sheet is stored at
+/// twice the drawn size, 80px cells, which is what a 2x screen draws them from, and the renderer scales them down
+/// sharply where the screen is 1x.
 ///
 /// The 3360-by-3120 sheet provides 80px cells for Retina windows. A row at a time keeps the 42 MB decoded sheet out
 /// of memory; each cell's PNG is kept at its length because the picker retains the whole set.
@@ -6660,6 +6662,8 @@ mod sheet_tests {
                 let bytes = sheet(3, 2, cell, color, trns);
                 let cells = sheet_cells(&bytes, 8, 3, "sprite").unwrap();
                 assert_eq!(cells.len(), 6, "{color:?} {cell}");
+                // Kept at the sheet's resolution, not shrunk to the drawn 40px.
+                assert!(decoded(&cells).iter().all(|image| image.width() == cell));
                 assert_eq!(cells[5].0, "sprite:5");
                 assert_eq!(decoded(&cells), cut_whole(&bytes, 8, 3), "{color:?} {cell}");
                 assert!(cells.iter().all(|(_, png)| png.capacity() == png.len()));

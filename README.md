@@ -727,8 +727,10 @@ sudo apt-get install build-essential clang libclang-dev cmake nasm pkg-config li
 cargo build --release -p gravecord
 ```
 
-`cargo xtask package-linux` writes a tarball (the binary, `app/assets`, a desktop entry and `install.sh`)
-to `gravecord-dist/linux`. The sign-in token is kept in the Secret Service (GNOME Keyring, KWallet); without one it
+`rust-toolchain.toml` names the Windows toolchain, so `RUSTUP_TOOLCHAIN=1.98.1` picks the same Rust release for
+Linux. `cargo xtask package-linux` writes a tarball (the binary, `app/assets`, a desktop entry and `install.sh`)
+to `gravecord-dist/linux`; `--arch` adds an Arch package and `--appimage` a self-updating AppImage (see
+[docs/installer.md](docs/installer.md#linux)). `packaging/arch/PKGBUILD` also builds from source with makepkg. The sign-in token is kept in the Secret Service (GNOME Keyring, KWallet); without one it
 is kept in a file only the user can read.
 
 **Workspace commands** (`cargo xtask <command>`, an alias in `.cargo/config.toml`):
@@ -736,6 +738,7 @@ is kept in a file only the user can read.
 | command | what it does |
 | - | - |
 | `package` | Builds the installer `gravecord-setup.exe` and a portable folder in `gravecord-dist` next to the repository. `--channel nightly` builds a tester build. |
+| `package-linux` | On Linux: the release tarball in `gravecord-dist/linux`, with `--arch` the Arch package and with `--appimage` the self-updating AppImage. `--channel nightly` builds a tester build. |
 | `package-macos` | Builds and ad hoc signs an Apple Silicon app bundle and archives it as a ZIP. |
 | `parity [--screen X]` | Layout-tree and pixel comparison of a screen against the official captures. |
 | `drift` | Re-captures screens and compares them with the official ones. |

@@ -46,6 +46,7 @@ pub(super) static CLAIMED_INJECTED: std::sync::atomic::AtomicBool =
 const CURRENT_KEY: &str = "quests:current";
 const CLAIMED_KEY: &str = "quests:claimed";
 const BALANCE_KEY: &str = "quests:balance";
+pub(super) const DECISION_KEY: &str = "quests:decision";
 const CLAIMED_IMAGE: &str = "quests:claimed-art";
 /// `sX`: the empty Claimed Quests art, 415 by 200, dark (module 317017) and light (module 826223).
 const CLAIMED_ART_DARK: &str = "https://discord.com/assets/4e11cf8e80a816c6.svg";
@@ -438,6 +439,32 @@ impl Root {
         }
         self.quests_fetch(CURRENT_KEY, dc_state::quests::CURRENT_ROUTE);
         self.quests.store.begin_current();
+        self.request_bar_decision();
+    }
+
+    /// Asks the server which quest the Quest Bar shows (`fetchQuestToDeliver(DESKTOP_ACCOUNT_PANEL_AREA)` of module
+    /// 343559), with the servers the rail shows: those at its root and in open folders.
+    pub(super) fn request_bar_decision(&mut self) {
+        if super::plugin_hooks::questify::blocks_quest_fetch() {
+            return;
+        }
+        let mut visible = Vec::new();
+        for item in self.stores.folders.roots() {
+            match item {
+                dc_state::folders::Item::Guild(id) => visible.push(*id),
+                dc_state::folders::Item::Folder(folder)
+                    if self.stores.folders.is_expanded(folder.id) =>
+                {
+                    visible.extend(folder.guilds.iter().copied());
+                }
+                dc_state::folders::Item::Folder(_) => {}
+            }
+        }
+        let route = dc_state::quests::decision_route(
+            dc_state::quests::placement::DESKTOP_ACCOUNT_PANEL_AREA,
+            &visible,
+        );
+        self.quests_fetch(DECISION_KEY, &route);
     }
 
     /// Ensures the Orbs balance has been requested (e.g. when opening the bottom-left account popout).
@@ -557,6 +584,32 @@ impl Root {
                         self.request_image(url.clone(), url);
                     }
                 }
+            }
+            DECISION_KEY => {
+                let decision = if failed {
+                    dc_state::quests::Decision::default()
+                } else {
+                    dc_state::quests::Decision::from_value(&body)
+                };
+                let bar = &mut self.quests.bar;
+                bar.decision = Some(decision.quest);
+                bar.decision_generation += 1;
+                // Asked again once the answer lapses (`Oh` of module 710969).
+                if let Some(ttl) = decision.ttl_seconds.filter(|ttl| *ttl > 0) {
+                    let generation = bar.decision_generation;
+                    cx.spawn(async move |this, cx| {
+                        cx.background_executor()
+                            .timer(std::time::Duration::from_secs(ttl))
+                            .await;
+                        let _ = this.update(cx, |this, _| {
+                            if this.quests.bar.decision_generation == generation {
+                                this.request_bar_decision();
+                            }
+                        });
+                    })
+                    .detach();
+                }
+                cx.notify();
             }
             BALANCE_KEY if failed => self.quests.currency.fail(),
             BALANCE_KEY => {
@@ -689,6 +742,7 @@ impl Root {
                         }
                         self.quests_fetch(CURRENT_KEY, dc_state::quests::CURRENT_ROUTE);
                         self.quests_fetch(BALANCE_KEY, dc_state::quests::BALANCE_ROUTE);
+                        self.request_bar_decision();
                         self.quests.currency.begin();
                     } else if let Some((challenge, invalid_retry)) =
                         super::rest_captcha::parse_captcha_response(&body)
@@ -830,10 +884,12 @@ impl Root {
                         );
                         self.put_app_toast(msg, false, cx);
                     }
-                } else if let Some(qid) = key.strip_prefix("quests:dismiss:")
-                    && !failed
-                {
-                    self.apply_quest_rest_status(qid, &body);
+                } else if let Some(qid) = key.strip_prefix("quests:dismiss:") {
+                    if !failed {
+                        self.apply_quest_rest_status(qid, &body);
+                    }
+                    // The bar shows whatever the server picks once the dismissal is recorded: often nothing.
+                    self.request_bar_decision();
                 }
             }
         }

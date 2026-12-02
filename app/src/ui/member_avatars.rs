@@ -317,6 +317,18 @@ fn over(base: &mut [f32; 4], pixel: Rgba<u8>, coverage: f32) {
 fn compose(avatar: &RgbaImage, decoration: Option<&RgbaImage>, spec: Spec) -> RgbaImage {
     let geometry = spec.size.geometry();
     let feather = geometry.art / spec.pixels as f32;
+    // The file is scaled to the pixels the avatar covers first, with a sharp filter, so the composition samples it
+    // one to one: bilinear sampling straight from an 80px file into 64 pixels blurred it, and into fewer skipped
+    // its pixels.
+    let side = (geometry.base / feather).round().max(1.) as u32;
+    let scaled;
+    let avatar = if avatar.dimensions() == (side, side) {
+        avatar
+    } else {
+        scaled =
+            image::imageops::resize(avatar, side, side, image::imageops::FilterType::CatmullRom);
+        &scaled
+    };
     RgbaImage::from_fn(spec.pixels, spec.pixels, |x, y| {
         let x = (x as f32 + 0.5) * feather;
         let y = (y as f32 + 0.5) * feather;
@@ -820,7 +832,7 @@ impl Root {
             let scale = self.ui_scale.get();
             let spec = Spec {
                 size,
-                pixels: (geometry.art * scale * 2.).ceil() as u32,
+                pixels: (geometry.art * scale).ceil() as u32,
                 status,
                 tint,
             };
@@ -867,7 +879,7 @@ impl Root {
                             };
                             let spec = Spec {
                                 size,
-                                pixels: (geometry.art * window.scale_factor() * 2.).ceil() as u32,
+                                pixels: (geometry.art * window.scale_factor()).ceil() as u32,
                                 status,
                                 tint,
                             };

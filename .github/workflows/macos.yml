@@ -45,5 +45,5 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: gravecord-macos-apple-silicon
-          path: gravecord-dist/macos/gravecord-*-aarch64-macos.zip
+          path: gravecord-dist/macos/gravecord-aarch64-macos.zip
           if-no-files-found: error

@@ -363,7 +363,7 @@ fn run(
         return Ok(());
     }
     let position = Arc::new(AtomicUsize::new(0));
-    let stream_config = config.config();
+    let stream_config = crate::audio::pulse_buffer(&host, config.config());
     let stream = match config.sample_format() {
         cpal::SampleFormat::F32 => {
             stream::<f32>(&device, &stream_config, &samples, &position, looped)

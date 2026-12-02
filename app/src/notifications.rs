@@ -117,7 +117,14 @@ pub fn restore_window(window: &gpui::Window) {
     if let Some(window) = macos::native_window(window) {
         macos::restore(&window);
     }
-    #[cfg(not(any(windows, target_os = "macos")))]
+    // A clicked notification's activation token, when the server gave one, is what lets a Wayland compositor focus
+    // the window: without it the window only asks for attention.
+    #[cfg(target_os = "linux")]
+    match linux::take_activation_token() {
+        Some(token) => window.activate_window_with_token(token),
+        None => window.activate_window(),
+    }
+    #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
     window.activate_window();
 }
 

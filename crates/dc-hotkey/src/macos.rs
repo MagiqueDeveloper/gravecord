@@ -307,6 +307,16 @@ pub fn supports_global_shortcut(shortcut: &[Part]) -> bool {
     })
 }
 
+/// macOS has no portal to describe a trigger in: the name and description are ignored.
+pub fn start_named(
+    _name: &str,
+    _description: &str,
+    shortcut: Vec<Part>,
+    on_change: impl Fn(bool) + Send + Sync + 'static,
+) -> Result<Hook, &'static str> {
+    start(shortcut, on_change)
+}
+
 pub fn start(
     mut shortcut: Vec<Part>,
     on_change: impl Fn(bool) + Send + Sync + 'static,

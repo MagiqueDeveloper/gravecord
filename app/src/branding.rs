@@ -138,18 +138,31 @@ pub fn tray_png(set: IconSet, icon: crate::tray::Icon, size: u32) -> Option<Vec<
     std::fs::read(path).ok()
 }
 
+/// The tray icon as straight (not premultiplied) RGBA, for a tray that takes plain pixels.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub fn tray_rgba(set: IconSet, icon: crate::tray::Icon, size: u32) -> Option<(u32, Vec<u8>)> {
+    let image = tray_image(&crate::find_assets()?, set, icon, size)?;
+    Some((image.width(), image.into_raw()))
+}
 fn tray_at(
     root: &Path,
     set: IconSet,
     icon: crate::tray::Icon,
     size: u32,
 ) -> Option<(u32, Vec<u8>)> {
+    let image = tray_image(root, set, icon, size)?;
+    Some((image.width(), premultiplied(image)))
+}
+
+fn tray_image(
+    root: &Path,
+    set: IconSet,
+    icon: crate::tray::Icon,
+    size: u32,
+) -> Option<image::RgbaImage> {
     let (size, path) = tray_path(root, set, icon, size);
     let image = image::open(path).ok()?.into_rgba8();
-    if image.dimensions() != (size, size) {
-        return None;
-    }
-    Some((size, premultiplied(image)))
+    (image.dimensions() == (size, size)).then_some(image)
 }
 
 fn tray_path(
@@ -158,12 +171,10 @@ fn tray_path(
     icon: crate::tray::Icon,
     size: u32,
 ) -> (u32, std::path::PathBuf) {
-    // Voice state uses the call indicator rather than an application-logo badge (desktop core systemtray/win32).
     let set = match icon {
         crate::tray::Icon::Default | crate::tray::Icon::Unread => set,
         _ => IconSet::Original,
     };
-    // Native optical sizes supplied in both packs, matching the pinned Windows resources.
     let variants = [
         (16, ""),
         (20, "@1.25x"),

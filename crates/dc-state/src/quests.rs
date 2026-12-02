@@ -1591,6 +1591,61 @@ pub struct QuestRequest {
 /// `QuestContent.QUEST_HOME_DESKTOP` (module 696292): the `location` of requests made from this page.
 pub const QUEST_HOME_DESKTOP: u64 = 11;
 
+/// `GET /quests/decision` (`QUEST_FETCH_QUEST_TO_DELIVER`, `fetchQuestToDeliver` of module 343559): the server picks
+/// the one quest a placement shows, or none.
+pub const DECISION_ROUTE: &str = "/quests/decision";
+
+/// Ad placements (module 252313): where a decided quest is shown.
+pub mod placement {
+    /// The Quest Bar above the account panel.
+    pub const DESKTOP_ACCOUNT_PANEL_AREA: u64 = 1;
+}
+
+/// The decision route for `placement`, with the servers the rail shows (at most 50, as the official client sends).
+pub fn decision_route(placement: u64, visible_guild_ids: &[crate::Id]) -> String {
+    let mut route = format!("{DECISION_ROUTE}?placement={placement}");
+    for id in visible_guild_ids.iter().take(50) {
+        route.push_str(&format!("&visible_guild_ids={id}"));
+    }
+    route
+}
+
+/// The answer of [`DECISION_ROUTE`]: the quest to show, if any, and how long the answer holds.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Decision {
+    pub quest: Option<Quest>,
+    pub ttl_seconds: Option<u64>,
+}
+
+impl Decision {
+    /// `creative.creative_type` 1 (`QUEST`) carries the quest's config in `creative_content` and the user's status
+    /// beside it; 4 (`NO_FILL`), a bounty or a playable shows no quest here. An answer without a creative may carry
+    /// the config as `quest`.
+    pub fn from_value(value: &Value) -> Self {
+        const QUEST: u64 = 1;
+        let config = match &value["creative"] {
+            Value::Null => &value["quest"],
+            creative if creative["creative_type"].as_u64() == Some(QUEST) => {
+                &creative["creative_content"]
+            }
+            _ => &Value::Null,
+        };
+        let quest = config["id"].as_str().and_then(|id| {
+            let status = &value["user_status"];
+            let status = (status["quest_id"].as_str() == Some(id)).then(|| status.clone());
+            Quest::from_value(&serde_json::json!({
+                "id": id,
+                "config": config,
+                "user_status": status,
+            }))
+        });
+        Self {
+            quest,
+            ttl_seconds: value["response_ttl_seconds"].as_u64(),
+        }
+    }
+}
+
 /// Enrol in a quest: `POST /quests/{id}/enroll` (`enrollInQuest`, module 343559). The body is the location, the
 /// ad-decision fields (`Kc` of module 710969, `{is_targeted: false}` without a decision) and the two sealed blobs.
 pub fn enroll_request(quest_id: &str, location: u64) -> QuestRequest {
@@ -2085,6 +2140,61 @@ mod tests {
         assert!(store.get_quest("q").unwrap().is_enrolled());
         store.apply_user_status(UserStatus::from_value(&json!({"quest_id": "other"})));
         assert_eq!(store.quests.len(), 1);
+    }
+
+    #[test]
+    fn a_decision_reads_the_quest_it_delivers_or_none() {
+        let config = quest(
+            "q",
+            "2026-01-01T00:00:00Z",
+            "2027-01-01T00:00:00Z",
+            &[],
+            &[4],
+        )["config"]
+            .clone();
+        let delivered = Decision::from_value(&json!({
+            "creative": {"creative_type": 1, "creative_content": config},
+            "user_status": {"quest_id": "q", "dismissed_quest_content": 2},
+            "response_ttl_seconds": 300,
+        }));
+        let quest = delivered.quest.unwrap();
+        assert_eq!(quest.id, "q");
+        assert!(quest.is_dismissed_for(dismiss_flag::QUEST_BAR));
+        assert_eq!(delivered.ttl_seconds, Some(300));
+
+        // Another quest's status is not this one's.
+        let other = Decision::from_value(&json!({
+            "creative": {"creative_type": 1, "creative_content": config},
+            "user_status": {"quest_id": "other", "dismissed_quest_content": 2},
+        }));
+        assert!(other.quest.unwrap().user_status.is_none());
+
+        let legacy = Decision::from_value(&json!({"quest": config}));
+        assert_eq!(legacy.quest.unwrap().id, "q");
+
+        let no_fill = Decision::from_value(&json!({
+            "creative": {"creative_type": 4, "creative_content": {"ad_content_id": "x"}},
+            "response_ttl_seconds": 60,
+        }));
+        assert_eq!(no_fill.quest, None);
+        assert_eq!(no_fill.ttl_seconds, Some(60));
+        assert_eq!(Decision::from_value(&json!({})).quest, None);
+    }
+
+    #[test]
+    fn the_decision_route_names_the_placement_and_up_to_50_servers() {
+        assert_eq!(decision_route(1, &[]), "/quests/decision?placement=1");
+        assert_eq!(
+            decision_route(1, &[5, 6]),
+            "/quests/decision?placement=1&visible_guild_ids=5&visible_guild_ids=6"
+        );
+        let many: Vec<crate::Id> = (0..80).collect();
+        assert_eq!(
+            decision_route(1, &many)
+                .matches("visible_guild_ids")
+                .count(),
+            50
+        );
     }
 
     #[test]

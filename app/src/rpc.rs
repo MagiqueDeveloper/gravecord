@@ -92,7 +92,11 @@ pub fn start(client: Arc<Client>, updates: mpsc::UnboundedSender<Update>) -> Opt
         return None;
     }
     let (events, mut received) = mpsc::unbounded_channel();
-    let server = match Server::start(Arc::new(Rest(client)), events, Config::default()) {
+    let config = Config {
+        sandbox_names: dc_rpc::sandbox_names(),
+        ..Config::default()
+    };
+    let server = match Server::start(Arc::new(Rest(client)), events, config) {
         Ok(server) => server,
         Err(error) => {
             tracing::warn!(%error, "RPC pipe unavailable");

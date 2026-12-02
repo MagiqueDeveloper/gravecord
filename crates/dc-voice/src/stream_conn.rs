@@ -294,6 +294,10 @@ impl Capture {
                 if worker.backend() == Some(dc_media::Backend::Hardware) {
                     return "VideoToolbox";
                 }
+                #[cfg(target_os = "linux")]
+                if worker.backend() == Some(dc_media::Backend::Hardware) {
+                    return "GStreamer";
+                }
                 let _ = worker;
                 "OpenH264"
             }
@@ -432,10 +436,9 @@ fn start_capture(
             );
             #[cfg(target_os = "macos")]
             let worker = screen::Worker::start_at_tagged(settings, start, video, sound);
-            #[cfg(windows)]
-            let worker =
-                screen::Worker::start_at(settings, start, move |frame| video(0, frame), sound);
-            #[cfg(not(any(windows, target_os = "macos")))]
+            #[cfg(any(windows, target_os = "linux"))]
+            let worker = screen::Worker::start_at(settings, start, move |frame| video(0, frame), sound);
+            #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
             let worker = screen::Worker::start(settings, move |frame| video(0, frame), sound);
             worker
                 .map(|worker| {

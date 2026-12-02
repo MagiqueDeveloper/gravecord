@@ -202,28 +202,60 @@ impl Prefs {
     }
 }
 
+/// A PulseAudio stream gets 20 ms buffers: the server's default ones add a second or more of latency, and put the
+/// echo canceller's reference out of step with what is heard (as Serein found). Every output stream takes them, not
+/// only the call's: a video's sound, a voice message and the app's sounds would otherwise start, pause and change
+/// volume a second or more late. Other hosts keep theirs.
+pub(crate) fn pulse_buffer(host: &cpal::Host, config: cpal::StreamConfig) -> cpal::StreamConfig {
+    #[cfg(target_os = "linux")]
+    if host.id() == cpal::HostId::PulseAudio {
+        return cpal::StreamConfig {
+            buffer_size: cpal::BufferSize::Fixed(config.sample_rate / 50),
+            ..config
+        };
+    }
+    let _ = host;
+    config
+}
+
+/// Reads from the host the device lists come from. On Linux it is made once: a PulseAudio host opens a server
+/// connection and a thread, and the lists are read every two seconds (`devices.rs`). Elsewhere each read makes its own,
+/// as before (a WASAPI enumerator belongs to the thread that made it).
+fn with_listing_host<R>(read: impl FnOnce(&cpal::Host) -> R) -> R {
+    #[cfg(target_os = "linux")]
+    {
+        static HOST: std::sync::OnceLock<cpal::Host> = std::sync::OnceLock::new();
+        read(HOST.get_or_init(cpal::default_host))
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        read(&cpal::default_host())
+    }
+}
+
 /// The system's microphones and speakers by name, and the default ones.
 pub fn input_devices() -> Vec<String> {
-    let host = cpal::default_host();
-    host.input_devices()
-        .map(|devices| devices.map(|device| device.to_string()).collect())
-        .unwrap_or_default()
+    with_listing_host(|host| {
+        host.input_devices()
+            .map(|devices| devices.map(|device| device.to_string()).collect())
+            .unwrap_or_default()
+    })
 }
 pub fn output_devices() -> Vec<String> {
-    let host = cpal::default_host();
-    host.output_devices()
-        .map(|devices| devices.map(|device| device.to_string()).collect())
-        .unwrap_or_default()
+    with_listing_host(|host| {
+        host.output_devices()
+            .map(|devices| devices.map(|device| device.to_string()).collect())
+            .unwrap_or_default()
+    })
 }
 pub fn default_input_device() -> Option<String> {
-    cpal::default_host()
-        .default_input_device()
-        .map(|device| device.to_string())
+    with_listing_host(|host| host.default_input_device().map(|device| device.to_string()))
 }
 pub fn default_output_device() -> Option<String> {
-    cpal::default_host()
-        .default_output_device()
-        .map(|device| device.to_string())
+    with_listing_host(|host| {
+        host.default_output_device()
+            .map(|device| device.to_string())
+    })
 }
 
 /// The chosen device, or the default when none is chosen or it is gone.
@@ -731,7 +763,7 @@ impl Streams {
         render: Playback,
         output: Option<rtrb::Producer<Stereo>>,
     ) -> Result<Self, &'static str> {
-        let stream_config = config.config();
+        let stream_config = pulse_buffer(&host, config.config());
         let stream = match config.sample_format() {
             cpal::SampleFormat::F32 => output_stream::<f32>(&device, &stream_config, render, gate),
             cpal::SampleFormat::I16 => output_stream::<i16>(&device, &stream_config, render, gate),
@@ -775,7 +807,7 @@ fn open_input(
     );
     let (ring, read) = rtrb::RingBuffer::new(RING);
     let capture = Capture::new(config.sample_rate(), ring);
-    let stream_config = config.config();
+    let stream_config = pulse_buffer(host, config.config());
     let stream = match config.sample_format() {
         cpal::SampleFormat::F32 => input_stream::<f32>(&device, &stream_config, capture, gate),
         cpal::SampleFormat::I16 => input_stream::<i16>(&device, &stream_config, capture, gate),

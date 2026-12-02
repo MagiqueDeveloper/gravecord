@@ -494,6 +494,15 @@ impl Images {
     }
 
     /// If `key` was evicted from memory, clears its evicted mark and returns its remembered URL.
+    /// The keys whose remembered address passes `test`.
+    pub(super) fn keys_with_url(&self, test: impl Fn(&str) -> bool) -> Vec<String> {
+        self.urls
+            .iter()
+            .filter(|(_, url)| test(url))
+            .map(|(key, _)| key.clone())
+            .collect()
+    }
+
     pub(super) fn take_evicted_url(&mut self, key: &str) -> Option<String> {
         self.evicted
             .remove(key)

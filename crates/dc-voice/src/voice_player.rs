@@ -685,7 +685,7 @@ fn open_sink() -> Result<Sink, &'static str> {
     let shared = Arc::new(Shared::default());
     let opened = Instant::now();
     let mut feed = Feed::new(consumer, shared.clone(), RATE as f64 / device_rate);
-    let stream_config = config.config();
+    let stream_config = crate::audio::pulse_buffer(&host, config.config());
     let timing = shared.clone();
     let mut fill = move |data: &mut [f32], info: &cpal::OutputCallbackInfo| {
         feed.fill(data, channels);

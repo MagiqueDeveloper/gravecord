@@ -2859,6 +2859,12 @@ impl Root {
                 if name == "QUESTS_CAPTURE_CURRENT" {
                     self.quests.store.apply_current(&data);
                 }
+                // ... `gw QUESTS_CAPTURE_DECISION <body>` for the Quest Bar's `GET /quests/decision`.
+                #[cfg(feature = "capture")]
+                if name == "QUESTS_CAPTURE_DECISION" {
+                    self.fetched.insert(quests::DECISION_KEY.to_owned(), data.clone());
+                    self.quests_fetched(quests::DECISION_KEY, cx);
+                }
                 // Capture only: `gw LIBRARY_CAPTURE [entries]` stands for the library answer.
                 #[cfg(feature = "capture")]
                 if name == "LIBRARY_CAPTURE" {
@@ -5204,7 +5210,13 @@ impl Root {
         // A shared key is filled from several views: keep the address that covers a Retina display at the widest
         // zoom (a 256px server icon, a full-size custom emoji) and the largest thumbnail rendition asked for.
         let url = cdn::shared_guild_icon_request(&key, url);
-        let mut url = cdn::shared_custom_emoji_request(&key, url);
+        let url = cdn::shared_custom_emoji_request(&key, url);
+        // Custom emoji share one copy per emoji, asked for at the screen's pixel ratio wherever it is first shown.
+        let mut url = if key.starts_with("custom:") {
+            media_image::emoji_url_at_ratio(&url, media_image::pixel_ratio()).unwrap_or(url)
+        } else {
+            url
+        };
         if self.images.prefer_thumbnail(&key, &mut url) {
             // A larger rendition of a picture already asked for is fetched again.
             self.requested.remove(&key);
@@ -7325,10 +7337,18 @@ impl Root {
         let (users, opacity) = motion::typing::row(channel, users)?;
         // TypingTweaks draws its line from the same people, the remembered ones while the row fades out.
         let tweaks = tweaks.map(|_| users.clone());
+        // The names the server shows (a nickname first), as the official line does; known members who are not in the
+        // user cache still count.
         let names: Vec<String> = users
             .iter()
-            .filter_map(|user| self.stores.users.get(user))
-            .map(|user| self.guild_display_name(user))
+            .filter_map(|id| {
+                self.stores.users.get(id).cloned().or_else(|| {
+                    self.guild
+                        .and_then(|guild| self.stores.members.get(guild, *id))
+                        .map(|member| member.user.clone())
+                })
+            })
+            .map(|user| self.guild_display_name(&user))
             .collect();
         // Module 620014 `X`: one, two and three names (`lJ9sZX`, `rB0CUa`, `StKThj`), else "Several people"
         // (`Q8lUnE`); the names in bold.
@@ -11527,11 +11547,21 @@ impl Root {
     fn span_label(&self, span: &Span) -> String {
         match &span.kind {
             Kind::User(id) => {
-                let user = self.stores.users.get(id).or(self
+                // A member known from the member list but not the user cache still has a name.
+                let user = self
                     .stores
-                    .current_user
-                    .as_ref()
-                    .filter(|user| user.id == *id));
+                    .users
+                    .get(id)
+                    .or(self
+                        .stores
+                        .current_user
+                        .as_ref()
+                        .filter(|user| user.id == *id))
+                    .or_else(|| {
+                        self.guild
+                            .and_then(|guild| self.stores.members.get(guild, *id))
+                            .map(|member| &member.user)
+                    });
                 let mut label = self.smyn_mention_label(user);
                 if plugin_hooks::mention_avatars::setting() == Some(false)
                     && let Some(stripped) = label.strip_prefix('@')
@@ -16462,7 +16492,11 @@ fn code_lines(language: Option<&str>, text: &str) -> Vec<AnyElement> {
 
 /// Minimize, maximize and close. They sit in the official `systemBar`, above every layer and its scrim.
 #[cfg(not(target_os = "macos"))]
-fn window_controls() -> impl IntoElement {
+fn window_controls() -> AnyElement {
+    // Under the desktop's own title bar its buttons are the window's; gravecord's would only repeat them.
+    if !crate::window_frame::own_window_controls() {
+        return div().into_any_element();
+    }
     let control = |id: &'static str, name: &str, area: WindowControlArea| {
         let close = id == "close";
         let hover_background = if close {
@@ -16511,6 +16545,7 @@ fn window_controls() -> impl IntoElement {
         .child(control("min", "minimize", WindowControlArea::Min))
         .child(control("max", "maximize", WindowControlArea::Max))
         .child(control("close", "close", WindowControlArea::Close))
+        .into_any_element()
 }
 
 #[cfg(target_os = "macos")]
@@ -16589,6 +16624,15 @@ impl Render for Root {
         #[cfg(feature = "capture")]
         crate::perf::RENDERS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         window.set_ui_zoom(self.zoom_factor(), cx);
+        // Before anything this frame asks for a picture, so each is sized for the pixels it will cover. Media proxy
+        // copies asked for at another ratio (before the first frame, or before a zoom or display change) are asked for
+        // again: the copy at the old size would be stretched over the new one.
+        if media_image::set_pixel_ratio(window.scale_factor()) {
+            for key in self.images.keys_with_url(media_image::sized_for_ratio) {
+                self.requested.remove(&key);
+            }
+            self.request_images();
+        }
         self.video.scale.set(window.scale_factor());
         // Autoscroll takes the mouse (Blink's `AutoscrollController`): no message keeps its hover bar while it is on.
         if autoscroll::active(&self.autoscroll) {

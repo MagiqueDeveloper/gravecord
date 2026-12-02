@@ -294,15 +294,16 @@ impl Deep {
                 let model_delay = model.fft_size.saturating_sub(model.hop_size)
                     + model.lookahead * model.hop_size;
                 thread_delay.store(model_delay as u32, Ordering::Release);
+                // A restart starts again from this copy. `DfTract::init` refills the noisy-spectrum history without
+                // emptying it, so each restart made the model read that history 50 ms further back (5 hops) while the
+                // rest of its output stayed current: after a few unmutes the voice went out twice, a lagging copy
+                // under the current one. A copy also restarts the recurrent and STFT state, which `init` keeps.
+                let fresh = model.clone();
                 thread_ready.store(true, Ordering::Release);
                 // The worker dropping its end ends the thread.
                 while let Ok(message) = frames.recv() {
                     match message {
-                        ToDeep::Reset => {
-                            if let Err(error) = model.init() {
-                                warn!("DeepFilterNet could not restart: {error}");
-                            }
-                        }
+                        ToDeep::Reset => model = fresh.clone(),
                         ToDeep::Frame(sequence, mut frame) => {
                             for block in frame.as_chunks_mut::<BLOCK>().0 {
                                 let mut output = [0.0; BLOCK];
@@ -810,6 +811,84 @@ mod tests {
         }
         let (before, after) = (energy(&input), energy(&output));
         assert!(after < before * 0.5, "noise left: {after} of {before}");
+    }
+
+    /// A gap in the microphone (each unmute) restarts DeepFilterNet, and the voice keeps the model's delay. It used to
+    /// fall 50 ms further behind with every restart, and went out twice: a lagging copy under the current one.
+    #[test]
+    fn deepfilternet_keeps_its_delay_across_restarts() {
+        let prefs = ProcessingPrefs::new();
+        prefs.set_echo_cancellation(false);
+        prefs.set_automatic_gain_control(false);
+        prefs.set_suppression(Suppression::DeepFilterNet);
+        let mut processor = Processor::new();
+        let deadline = Instant::now() + Duration::from_secs(120);
+        while !processor.deep_ready() {
+            let mut frame = [0.0f32; 960];
+            processor.capture(&mut frame, &prefs);
+            assert!(
+                Instant::now() < deadline,
+                "DeepFilterNet did not load in time"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let mut seed = 3u32;
+        let mut noise = move || {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            ((seed >> 8) as f32 / (1u32 << 24) as f32 - 0.5) * 0.15
+        };
+        // Half a second of a voiced sound (150 Hz and its harmonics, its loudness wavering) over a noise floor, the
+        // processors restarted before each, as an unmute does.
+        const FRAMES: usize = 25;
+        let mut lags = Vec::new();
+        for _ in 0..6 {
+            processor.reset();
+            let (mut input, mut output) = (Vec::new(), Vec::new());
+            for index in 0..FRAMES {
+                let mut frame = [0.0f32; 960];
+                for (i, sample) in frame.iter_mut().enumerate() {
+                    let t = (index * 960 + i) as f32 / 48_000.0;
+                    let envelope = 0.15 * (1.0 + (2.0 * std::f32::consts::PI * 3.0 * t).sin());
+                    *sample = noise()
+                        + envelope
+                            * (1..8)
+                                .map(|h| {
+                                    (2.0 * std::f32::consts::PI * 150.0 * h as f32 * t).sin()
+                                        / h as f32
+                                })
+                                .sum::<f32>();
+                }
+                input.extend_from_slice(&frame);
+                processor.capture(&mut frame, &prefs);
+                output.extend_from_slice(&frame);
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            // The delay at which the output's loudness best follows the input's, in 10 ms steps up to 400 ms.
+            let envelope = |signal: &[f32]| -> Vec<f32> {
+                signal
+                    .chunks(480)
+                    .map(|block| block.iter().map(|s| s * s).sum::<f32>().sqrt())
+                    .collect()
+            };
+            let (a, b) = (envelope(&input), envelope(&output));
+            let mean = |x: &[f32]| x.iter().sum::<f32>() / x.len() as f32;
+            let (ma, mb) = (mean(&a), mean(&b));
+            let best = (0..40)
+                .max_by(|&x, &y| {
+                    let score = |lag: usize| -> f32 {
+                        (0..a.len() - lag)
+                            .map(|i| (a[i] - ma) * (b[i + lag] - mb))
+                            .sum::<f32>()
+                    };
+                    score(x).total_cmp(&score(y))
+                })
+                .unwrap();
+            lags.push(best * 10);
+        }
+        assert!(
+            lags.iter().all(|ms| *ms <= 60),
+            "the voice fell behind across restarts (ms after each restart): {lags:?}"
+        );
     }
 
     #[test]
