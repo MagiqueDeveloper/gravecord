@@ -285,7 +285,15 @@ impl Runtime {
                 "badge-count"
             });
             self.badge = Some((count, set));
-        } else if let Some(sender) = &self.sender
+            return;
+        }
+        // Apply on the main thread. The worker is only the fallback when this is called from elsewhere.
+        #[cfg(target_os = "macos")]
+        if macos::set_badge(count) {
+            self.badge = Some((count, set));
+            return;
+        }
+        if let Some(sender) = &self.sender
             && sender.try_send(Command::Badge(count, set)).is_ok()
         {
             self.badge = Some((count, set));
@@ -294,9 +302,15 @@ impl Runtime {
     pub fn flash(&self, enabled: bool) {
         if self.capture {
             record(if enabled { "flash-start" } else { "flash-stop" });
-        } else if let Some(sender) = &self.sender {
+            return;
+        }
+        // macOS shows the counted Dock badge instead of bouncing the icon.
+        #[cfg(not(target_os = "macos"))]
+        if let Some(sender) = &self.sender {
             let _ = sender.try_send(Command::Flash(enabled));
         }
+        #[cfg(target_os = "macos")]
+        let _ = enabled;
     }
     pub fn show(&self, notice: Notice) {
         self.show_with_icon(notice, None);
