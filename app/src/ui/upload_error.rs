@@ -162,30 +162,41 @@ pub(super) fn header_glow(width: u32, height: u32) -> Arc<RenderImage> {
 }
 
 impl Root {
-    /// Current account/guild maximum attachment size in bytes.
-    pub(in crate::ui) fn current_upload_limit(&self) -> u64 {
-        let features = self
-            .guild
-            .and_then(|current| self.stores.guilds.iter().find(|guild| guild.id == current))
-            .map(|guild| guild.features.clone())
-            .unwrap_or_default();
-        limit(self.premium(), &features)
+    fn guild_features(&self, guild: Option<dc_state::Id>) -> &[String] {
+        guild
+            .and_then(|current| self.stores.guilds.iter().find(|g| g.id == current))
+            .map_or(&[], |g| g.features.as_slice())
     }
 
-    /// Puts the dialog up for a refused batch, or reports that the batch may join the row.
-    pub(super) fn refuse_upload(&mut self, sizes: &[u64]) -> bool {
-        let features = self
-            .guild
-            .and_then(|current| self.stores.guilds.iter().find(|guild| guild.id == current))
-            .map(|guild| guild.features.clone())
-            .unwrap_or_default();
-        match check(sizes, self.pending_files.len(), self.premium(), &features) {
+    /// Maximum attachment size in bytes for the given guild context.
+    pub(in crate::ui) fn upload_limit_for_guild(&self, guild: Option<dc_state::Id>) -> u64 {
+        limit(self.premium(), self.guild_features(guild))
+    }
+
+    /// Current account/guild maximum attachment size in bytes.
+    pub(in crate::ui) fn current_upload_limit(&self) -> u64 {
+        self.upload_limit_for_guild(self.guild)
+    }
+
+    /// Puts the dialog up for a refused batch against `existing` staged files in `guild`.
+    pub(super) fn refuse_upload_for(
+        &mut self,
+        sizes: &[u64],
+        existing: usize,
+        guild: Option<dc_state::Id>,
+    ) -> bool {
+        match check(sizes, existing, self.premium(), self.guild_features(guild)) {
             Ok(()) => false,
             Err(error) => {
                 self.upload_error = Some(error);
                 true
             }
         }
+    }
+
+    /// Puts the dialog up for a refused batch, or reports that the batch may join the row.
+    pub(super) fn refuse_upload(&mut self, sizes: &[u64]) -> bool {
+        self.refuse_upload_for(sizes, self.pending_files.len(), self.guild)
     }
 
     pub(super) fn upload_error_modal(&self, cx: &mut Context<Self>) -> Option<AnyElement> {

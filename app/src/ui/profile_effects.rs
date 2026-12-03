@@ -489,7 +489,7 @@ pub(super) struct Cache {
 }
 
 impl Cache {
-    fn decoded_bytes(&self) -> usize {
+    pub(super) fn decoded_bytes(&self) -> usize {
         self.clips
             .values()
             .map(|slot| slot.clip.bytes)
@@ -497,7 +497,7 @@ impl Cache {
             + self.decoding.values().sum::<usize>()
     }
 
-    fn encoded_bytes(&self) -> usize {
+    pub(super) fn encoded_bytes(&self) -> usize {
         self.encoded.values().map(|(bytes, _)| bytes.len()).sum()
     }
 

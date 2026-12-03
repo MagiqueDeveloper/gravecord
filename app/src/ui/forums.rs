@@ -1175,6 +1175,17 @@ impl Root {
                 }
                 cx.notify();
             }))
+            .on_mouse_up(
+                gpui::MouseButton::Right,
+                cx.listener(move |this, event: &gpui::MouseUpEvent, _, cx| {
+                    this.open_context_menu(
+                        super::context_menu::Target::Thread(id),
+                        event.position,
+                        cx,
+                    );
+                    cx.stop_propagation();
+                }),
+            )
             .flex()
             .gap(px(12.))
             .child(
@@ -1655,6 +1666,17 @@ impl Root {
                 }
                 cx.notify();
             }))
+            .on_mouse_up(
+                gpui::MouseButton::Right,
+                cx.listener(move |this, event: &gpui::MouseUpEvent, _, cx| {
+                    this.open_context_menu(
+                        super::context_menu::Target::Thread(id),
+                        event.position,
+                        cx,
+                    );
+                    cx.stop_propagation();
+                }),
+            )
             .child(
                 div()
                     .px(px(12.))

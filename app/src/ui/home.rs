@@ -1,7 +1,7 @@
 //! Home: the DM sidebar, the friends panel and direct messages. Geometry is from `design/dom/home/friends-darker-cozy.json`.
 
 use super::tooltip::{Body, Side, Tip};
-use super::{Root, avatar_source, color, icon, motion};
+use super::{Root, color, icon, motion};
 use crate::parity::Parity;
 use dc_state::{Id, PrivateChannel};
 use gpui::{
@@ -285,11 +285,9 @@ impl Root {
                         })
                         .bg(color("--interactive-background-selected"))
                     })
-                    // `.interactive_zln_tS:hover` and `:active` (834050).
-                    .when(!selected, |this| {
-                        this.hover(|style| style.bg(color("--interactive-background-hover")))
-                            .active(|style| style.bg(color("--interactive-background-selected")))
-                    })
+                    // `.interactive_zln_tS:hover` and `:active` (834050) override `.interactiveSelected_zln_tS`.
+                    .hover(|style| style.bg(color("--interactive-background-hover")))
+                    .active(|style| style.bg(color("--interactive-background-selected")))
                     .child(icon(name, 20., tint))
                     .child(
                         div()
@@ -365,7 +363,6 @@ impl Root {
             .as_ref()
             .is_some_and(|open| open.target == super::context_menu::Target::Dm(id));
         let row_selected = selected || context_menu_open;
-        let avatar = self.images.get(&avatar_source(&recipient).0).cloned();
         // Module 935154: a Twitch or YouTube stream shows as the streaming status.
         let status = self.display_status(recipient.id, None);
         let look = row_look_with_menu(
@@ -471,42 +468,42 @@ impl Root {
                         .gap(px(12.))
                         .text_color(color(tint))
                         // `.interactive_zln_tS:hover`, `:active` and `.interactiveSelected_zln_tS` (834050; `s || eo` in
-                        // 181254): a pressed or menu-open row looks like the selected one.
+                        // 181254): hover overrides the selected fill and active restores it.
                         .when(row_selected, |this| {
                             this.bg(color("--interactive-background-selected"))
                         })
-                        .when(!row_selected, |this| {
-                            this.hover(|style| style.bg(color("--interactive-background-hover")))
-                                .active(|style| {
-                                    style.bg(color("--interactive-background-selected"))
-                                })
-                        })
+                        .hover(|style| style.bg(color("--interactive-background-hover")))
+                        .active(|style| style.bg(color("--interactive-background-selected")))
                         .child(
                             div()
                                 .relative()
                                 .size(px(32.))
                                 // `.muted_TBNqol .avatar_TBNqol`.
                                 .when(look.dimmed, |avatar| avatar.opacity(0.3))
-                                .children(self.live_avatar(&recipient, 32., hovered, cx).or_else(
-                                    || {
-                                        if avatar.is_none() {
-                                            let (k, u) = super::avatar_source(&recipient);
-                                            self.want_image(k, u, cx);
-                                        }
-                                        avatar.map(|image| {
-                                            img(image)
-                                                .size(px(32.))
-                                                .rounded_full()
-                                                .into_any_element()
-                                        })
-                                    },
-                                ))
-                                // `r.isSystemUser() || (n = ...)`: the system account's avatar has no status.
-                                .when(!system || typing, |this| {
-                                    this.child(super::typing_avatar::status_corner(
-                                        &status,
+                                .child(self.decorated_avatar_custom(
+                                    &recipient,
+                                    super::member_avatars::AvatarOptions {
+                                        guild: None,
+                                        status: if system && !typing {
+                                            super::member_avatars::HIDDEN_STATUS
+                                        } else {
+                                            &status
+                                        },
+                                        size: super::member_avatars::Size::Member,
+                                        probe: false,
+                                        hovered: hovered || row_selected,
+                                        only_animate_decoration_on_hover: true,
                                         typing,
-                                        "--background-base-lowest",
+                                        avatar_override: None,
+                                        decoration_override: None,
+                                        speaking_ring: None,
+                                        tile_scope: "dm-row",
+                                    },
+                                    cx,
+                                ))
+                                .when(typing, |this| {
+                                    this.child(super::typing_avatar::typing_pill_overlay(
+                                        &status,
                                         32.,
                                         motion::key(&("dm-row-avatar", id)),
                                         super::typing_avatar::css_dots(&self.stores.experiments),

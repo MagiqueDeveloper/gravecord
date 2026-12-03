@@ -748,7 +748,6 @@ impl Root {
         let bio = super::dm_profile::shown_bio(user.id, bio);
         let platform =
             self.platform_icons(user.id, super::plugin_hooks::PlatformPlace::Profile, cx);
-        let has_platform = platform.is_some();
 
         let names = div()
             .flex()
@@ -782,6 +781,7 @@ impl Root {
                                 "profile-name-styled",
                             )),
                     )
+                    .when_some(platform, |row, icons| row.child(icons))
                     // `displayNameTrailing_C2XpHA` (frame rail/account-popout): Copy Username sits 4px after the display
                     // name, not after the username.
                     .when(!self.profile_username(&user).1, |row| {
@@ -794,7 +794,7 @@ impl Root {
                     .flex()
                     .flex_wrap()
                     .items_center()
-                    .gap_x(px(if has_pronouns || has_platform || has_tag {
+                    .gap_x(px(if has_pronouns || has_tag {
                         6.
                     } else {
                         9.33
@@ -830,10 +830,6 @@ impl Root {
                             line.into_any_element()
                         }
                     })
-                    .when_some(platform, |row, icons| {
-                        row.child(div().mx(px(1.)).flex_none().size(px(4.)).rounded_full().bg(default))
-                            .child(icons)
-                    })
                     .when_some(pronouns, |this, pronouns| {
                         let tip = super::tooltip::Tip::text(
                             dc_intl::t!("GI2A8C"),
@@ -844,9 +840,14 @@ impl Root {
                             .id(SharedString::from(format!("status-popout-pronouns-{}", user.id)))
                             .mr(px(2.))
                             .child(pronouns);
-                        this.when(!has_platform, |row| {
-                            row.child(div().mx(px(1.)).flex_none().size(px(4.)).rounded_full().bg(default))
-                        })
+                        this.child(
+                            div()
+                                .mx(px(1.))
+                                .flex_none()
+                                .size(px(4.))
+                                .rounded_full()
+                                .bg(default),
+                        )
                         .child(self.with_tip(
                             format!("status-popout-pronouns-tip-{}", user.id),
                             tip,

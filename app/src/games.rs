@@ -10,7 +10,9 @@
 //! Nothing here runs in a harness run: the scan thread is never started and [`presence_refused`] stops every
 //! presence update, so a capture can neither detect a game nor change the test account's status.
 
+use dc_detect::matcher::{CURRENT_OS, RawBlocklist, RawDetectableEntry, parse_raw_games_for_os};
 use dc_detect::{Blocklist, Candidate, DetectableGame, Detectables, Detected};
+use serde::Deserialize;
 use serde_json::{Value, json};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
@@ -19,12 +21,6 @@ use tokio::sync::mpsc::UnboundedSender;
 /// How often the process table is read. The native observer's interval is not in the snapshot; Serein scans every
 /// ten seconds (`SCAN_INTERVAL` in `apps/desktop/src/game_activity.rs`).
 const SCAN_INTERVAL: Duration = Duration::from_secs(10);
-
-const DETECTABLE_OS: &str = if cfg!(target_os = "macos") {
-    "darwin"
-} else {
-    dc_detect::matcher::WINDOWS
-};
 
 /// `detectableGamesTtl` (module 760751): the lists are refetched after a day.
 const LIST_TTL_MS: u64 = 24 * 60 * 60 * 1000;
@@ -67,7 +63,7 @@ pub enum DueFetch {
 
 #[derive(Default)]
 struct Shared {
-    lists: Detectables,
+    lists: Arc<Detectables>,
     generation: u64,
     games_from_net: bool,
     non_games_from_net: bool,
@@ -372,13 +368,15 @@ impl Runtime {
             _ => self.meta.non_games = entry,
         }
         if let Ok(mut shared) = self.shared.lock() {
+            let owned_games = Arc::try_unwrap(games).unwrap_or_else(|arc| (*arc).clone());
+            let lists = Arc::make_mut(&mut shared.lists);
             match known {
                 GAMES_KEY => {
-                    shared.lists.games = (*games).clone();
+                    lists.games = owned_games;
                     shared.games_from_net = true;
                 }
                 _ => {
-                    shared.lists.non_games = (*games).clone();
+                    lists.non_games = owned_games;
                     shared.non_games_from_net = true;
                 }
             }
@@ -417,17 +415,26 @@ impl Runtime {
             _ => self.meta.blocklist = entry,
         }
         if let Ok(mut shared) = self.shared.lock() {
+            let lists = Arc::make_mut(&mut shared.lists);
             match known {
                 GAMES_KEY => {
-                    shared.lists.games = DetectableGame::list_from_json(body);
+                    let mut parsed = DetectableGame::list_from_json(body);
+                    for game in &mut parsed {
+                        game.executables.retain(|exe| exe.os == CURRENT_OS);
+                    }
+                    lists.games = parsed;
                     shared.games_from_net = true;
                 }
                 NON_GAMES_KEY => {
-                    shared.lists.non_games = DetectableGame::list_from_json(body);
+                    let mut parsed = DetectableGame::list_from_json(body);
+                    for game in &mut parsed {
+                        game.executables.retain(|exe| exe.os == CURRENT_OS);
+                    }
+                    lists.non_games = parsed;
                     shared.non_games_from_net = true;
                 }
                 _ => {
-                    shared.lists.blocklist = Blocklist::from_json(body);
+                    lists.blocklist = Blocklist::from_json(body);
                     shared.blocklist_from_net = true;
                 }
             }
@@ -450,7 +457,7 @@ impl Runtime {
     /// `setGameCandidateOverrides`: the games added by hand, as `(path, name)`.
     pub fn set_overrides(&self, overrides: Vec<(String, String)>) {
         if let Ok(mut shared) = self.shared.lock() {
-            shared.lists.overrides = overrides;
+            Arc::make_mut(&mut shared.lists).overrides = overrides;
             shared.generation = shared.generation.wrapping_add(1);
         }
         notify_wake(&self.wake);
@@ -469,17 +476,17 @@ impl Runtime {
             .name("game-scan".into())
             .spawn(move || {
                 let mut seen_generation = u64::MAX;
-                let mut cached_lists = Detectables::default();
+                let mut cached_lists = Arc::new(Detectables::default());
                 let mut cached_index = dc_detect::Index::default();
                 loop {
                     let seq = wake.0.lock().map_or(0, |s| *s);
                     if let Ok(guard) = shared.lock()
                         && guard.generation != seen_generation
                     {
-                        cached_lists = guard.lists.clone();
+                        cached_lists = Arc::clone(&guard.lists);
                         seen_generation = guard.generation;
                         drop(guard);
-                        cached_index = dc_detect::Index::build(&cached_lists, DETECTABLE_OS);
+                        cached_index = dc_detect::Index::build(&cached_lists, CURRENT_OS);
                     }
                     let scan = scan_with(&cached_lists, &cached_index);
                     if updates
@@ -501,55 +508,98 @@ impl Runtime {
     }
 }
 
-fn load_disk_cache_into(shared: &Mutex<Shared>, wake: &WakeSignal) {
-    let value = {
-        let _guard = CACHE_IO.lock().unwrap_or_else(|e| e.into_inner());
-        cache_path()
-            .and_then(|path| std::fs::read(path).ok())
-            .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
-            .unwrap_or(Value::Null)
-    };
-    if !value.is_object() {
-        return;
+#[derive(Deserialize, Default)]
+struct DiskCachePart<T> {
+    at: Option<u64>,
+    etag: Option<String>,
+    #[serde(default)]
+    cdn: bool,
+    body: Option<T>,
+}
+
+impl<T> DiskCachePart<T> {
+    fn to_meta(&self) -> Option<MetaEntry> {
+        Some(MetaEntry {
+            at: self.at?,
+            etag: self.etag.clone(),
+            cdn: self.cdn,
+        })
     }
-    let meta = CacheMeta::from_value(&value);
+}
+
+#[derive(Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+struct DiskCacheDoc {
+    games: Option<DiskCachePart<Vec<RawDetectableEntry>>>,
+    non_games: Option<DiskCachePart<Vec<RawDetectableEntry>>>,
+    blocklist: Option<DiskCachePart<RawBlocklist>>,
+}
+
+fn load_disk_cache_into(shared: &Mutex<Shared>, wake: &WakeSignal) {
+    let bytes = {
+        let _guard = CACHE_IO.lock().unwrap_or_else(|e| e.into_inner());
+        cache_path().and_then(|path| std::fs::read(path).ok())
+    };
+    let Some(bytes) = bytes else {
+        return;
+    };
+    let Ok(doc) = serde_json::from_slice::<DiskCacheDoc>(&bytes) else {
+        return;
+    };
+    drop(bytes);
+
+    let meta = CacheMeta {
+        games: doc.games.as_ref().and_then(DiskCachePart::to_meta),
+        non_games: doc.non_games.as_ref().and_then(DiskCachePart::to_meta),
+        blocklist: doc.blocklist.as_ref().and_then(DiskCachePart::to_meta),
+    };
     if !meta_path().is_some_and(|p| p.exists()) {
         meta.write();
     }
-    let games = value
-        .get("games")
-        .and_then(|e| e.get("body"))
-        .map(DetectableGame::list_from_json);
-    let non_games = value
-        .get("nonGames")
-        .and_then(|e| e.get("body"))
-        .map(DetectableGame::list_from_json);
-    let blocklist = value
-        .get("blocklist")
-        .and_then(|e| e.get("body"))
-        .map(Blocklist::from_json);
+
+    let games = doc
+        .games
+        .and_then(|part| part.body)
+        .map(|raw| parse_raw_games_for_os(raw, Some(CURRENT_OS)));
+    let non_games = doc
+        .non_games
+        .and_then(|part| part.body)
+        .map(|raw| parse_raw_games_for_os(raw, Some(CURRENT_OS)));
+    let blocklist = doc
+        .blocklist
+        .and_then(|part| part.body)
+        .map(RawBlocklist::into_blocklist);
+
     let mut updated = false;
     if let Ok(mut guard) = shared.lock() {
-        if !guard.games_from_net
+        let Shared {
+            lists,
+            games_from_net,
+            non_games_from_net,
+            blocklist_from_net,
+            generation,
+        } = &mut *guard;
+        let lists = Arc::make_mut(lists);
+        if !*games_from_net
             && let Some(games) = games
         {
-            guard.lists.games = games;
+            lists.games = games;
             updated = true;
         }
-        if !guard.non_games_from_net
+        if !*non_games_from_net
             && let Some(non_games) = non_games
         {
-            guard.lists.non_games = non_games;
+            lists.non_games = non_games;
             updated = true;
         }
-        if !guard.blocklist_from_net
+        if !*blocklist_from_net
             && let Some(blocklist) = blocklist
         {
-            guard.lists.blocklist = blocklist;
+            lists.blocklist = blocklist;
             updated = true;
         }
         if updated {
-            guard.generation = guard.generation.wrapping_add(1);
+            *generation = generation.wrapping_add(1);
         }
     }
     if updated {
@@ -563,12 +613,23 @@ pub(crate) fn parse_and_cache_cdn(
     etag: Option<&str>,
     bytes: &[u8],
 ) -> Option<Arc<Vec<DetectableGame>>> {
-    let value: Value = serde_json::from_slice(bytes).ok()?;
-    if !value.is_array() {
-        return None;
+    let parsed = DetectableGame::list_from_bytes_for_os(bytes, Some(CURRENT_OS))?;
+    let games = Arc::new(parsed);
+    if !cfg!(test) {
+        let key_owned = key.to_owned();
+        let etag_owned = etag.map(str::to_owned);
+        let bytes_owned = bytes.to_vec();
+        let now = now_ms();
+        let _ = std::thread::Builder::new()
+            .name("detectables-cdn-save".into())
+            .spawn(move || {
+                if let Ok(value) = serde_json::from_slice::<Value>(&bytes_owned)
+                    && value.is_array()
+                {
+                    persist_cache_part(&key_owned, now, etag_owned.as_deref(), true, Some(&value));
+                }
+            });
     }
-    let games = Arc::new(DetectableGame::list_from_json(&value));
-    persist_cache_part(key, now_ms(), etag, true, Some(&value));
     Some(games)
 }
 
@@ -633,8 +694,8 @@ fn scan_with_inputs(
     window_titles: &std::collections::HashMap<u32, String>,
     foreground: Option<u32>,
 ) -> GameScan {
-    let scan = lists.scan_with_index(processes, DETECTABLE_OS, index);
-    let candidates = lists.candidates(processes, windows, &scan, DETECTABLE_OS);
+    let scan = lists.scan_with_index(processes, CURRENT_OS, index);
+    let candidates = lists.candidates(processes, windows, &scan, CURRENT_OS);
     let streamer_tools = scan
         .observed
         .iter()

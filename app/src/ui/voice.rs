@@ -1244,11 +1244,6 @@ impl Root {
                 .cursor_pointer()
                 .hover(|style| style.bg(color("--interactive-background-hover")))
         };
-        let round = |id: &'static str, name: &'static str| {
-            round_box(id).child(super::icon(name, 20., "--text-subtle"))
-        };
-        // The row's icons are the animated hooks of module 596339 (`useVideoLottie`, `useScreenshareLottie`,
-        // `useActivityLottie`, `useSoundboardLottie`), 20px (`buttonIcon_9U6LUN`), with the hover events on the button.
         let wide_box = |id: &'static str| {
             div()
                 .id(id)
@@ -1295,11 +1290,12 @@ impl Root {
                 ))
             };
         let panel_id = |name: &str| format!("panel-{name}-{channel_id}");
-        let (camera_id, screen_id, activity_id, soundboard_id, disconnect_id) = (
+        let (camera_id, screen_id, activity_id, soundboard_id, noise_id, disconnect_id) = (
             panel_id("camera"),
             panel_id("screen"),
             panel_id("activity"),
             panel_id("soundboard"),
+            panel_id("noise"),
             panel_id("disconnect"),
         );
         let ping = div()
@@ -1326,18 +1322,23 @@ impl Root {
                 .into_any_element(),
             _ => ping.into_any_element(),
         };
-        let noise = round(
-            "voice-krisp",
-            if noise_on {
-                "voice_krisp"
-            } else {
-                "voice_krisp_off"
-            },
-        )
-        .when(noise_open, |this| {
-            this.bg(color("--interactive-background-selected"))
-        })
-        .on_click(cx.listener(|this, _, _, cx| this.toggle_panel_popout(Popout::Noise, cx)));
+        let noise = round_box("voice-krisp")
+            .when(noise_open, |this| {
+                this.bg(color("--interactive-background-selected"))
+            })
+            .on_hover(lottie_hover(noise_id.clone(), cx))
+            .on_click(cx.listener(|this, _, _, cx| this.toggle_panel_popout(Popout::Noise, cx)))
+            .child(lottie_icon::icon(
+                &noise_id,
+                Anim::NoiseSuppression,
+                Some(if noise_on { "disable" } else { "enable" }),
+                20.,
+                color(if lottie_icon::hovered(&noise_id) || noise_open {
+                    "--interactive-text-hover"
+                } else {
+                    "--text-subtle"
+                }),
+            ));
         let noise: AnyElement = if noise_open {
             noise.into_any_element()
         } else {

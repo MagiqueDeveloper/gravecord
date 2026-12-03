@@ -1,34 +1,42 @@
 //! Avatar artwork with the source's transparent SVG masks and size table (97808/778712).
-use super::{Root, color};
+use super::{Root, color, gif_tiles};
 use crate::parity::Parity;
 use dc_state::{Id, User, collectibles::AvatarDecoration};
-use gpui::{Context, Corners, Image, RenderImage, Window, canvas, div, prelude::*, px};
-use image::{Rgba, RgbaImage};
+use gpui::{AnyElement, Context, Corners, Image, RenderImage, Window, canvas, div, prelude::*, px};
+use image::{Rgba, RgbaImage, imageops::FilterType};
 use std::{
     collections::{HashMap, HashSet},
     sync::Arc,
     time::{Duration, Instant},
 };
 
-#[derive(Clone, Copy, PartialEq, Eq, Hash)]
-enum Size {
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub(super) enum Size {
     Member,
+    Chat,
+    PanelTile,
     Profile,
+    ModalCompact,
     Modal,
 }
 
 impl Size {
     fn geometry(self) -> Geometry {
+        // Module 778712 size table (`SIZE_32`, `SIZE_40`, `SIZE_72`, `SIZE_80`, `SIZE_96`, `SIZE_120`).
         let (base, status, stroke, offset) = match self {
             Self::Member => (32., 10., 3., 0.),
+            Self::Chat => (40., 12., 4., 0.),
+            Self::PanelTile => (72., 16., 6., 4.),
             Self::Profile => (80., 16., 6., 4.),
+            Self::ModalCompact => (96., 20., 8., 6.),
             Self::Modal => (120., 24., 8., 8.),
         };
         Geometry {
             base,
             art: base * 1.2,
-            inset: base * 0.1,
+            inset: base / 10.,
             status,
+            offset,
             center: base - offset - status / 2.,
             hole: status / 2. + stroke,
         }
@@ -40,6 +48,7 @@ struct Geometry {
     art: f32,
     inset: f32,
     status: f32,
+    offset: f32,
     center: f32,
     hole: f32,
 }
@@ -56,6 +65,8 @@ enum Status {
     Idle,
     Dnd,
     Offline,
+    /// Typing pill cutout in DM rows (transparent hole; animated pill & dots drawn as overlay).
+    Typing,
     /// No status at all (`HIDDEN_STATUS`): a non-user bot's profile avatar (`isNonUserBot`, module 718019).
     Hidden,
     /// `STREAMING` (module 935154): a Twitch or YouTube stream among the activities (960076), purple with a play mark.
@@ -78,7 +89,7 @@ impl Status {
     }
     fn token(self) -> &'static str {
         match self {
-            Self::Online | Self::Mobile => "--icon-status-online",
+            Self::Online | Self::Mobile | Self::Typing => "--icon-status-online",
             Self::Idle => "--icon-status-idle",
             Self::Dnd => "--icon-status-dnd",
             Self::Offline | Self::Hidden => "--icon-status-offline",
@@ -86,6 +97,20 @@ impl Status {
             Self::Streaming => "--platform-twitch",
         }
     }
+    fn cutout_tag(self) -> &'static str {
+        match self {
+            Self::Hidden => "none",
+            Self::Mobile => "mobile",
+            Self::Typing => "typing",
+            _ => "round",
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) struct SpeakingRing {
+    pub color: [u8; 4],
+    pub backing: [u8; 4],
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -94,6 +119,7 @@ struct Spec {
     pixels: u32,
     status: Status,
     tint: [u8; 4],
+    ring: Option<SpeakingRing>,
 }
 
 /// Rows painted in the last `IDLE_AFTER` stay cached, and so do the `KEEP_RECENT` most recently painted ones, so
@@ -128,9 +154,9 @@ type PaintedFrame = (Arc<RenderImage>, Option<Arc<RenderImage>>);
 #[derive(Default)]
 pub(super) struct Cache {
     decoded: HashMap<u64, Option<Arc<RgbaImage>>>,
-    frames: HashMap<(Id, Size), CachedFrame>,
+    frames: HashMap<(Id, Size, bool), CachedFrame>,
     /// When each cached frame was last painted.
-    touched: HashMap<(Id, Size), Instant>,
+    touched: HashMap<(Id, Size, bool), Instant>,
     expiry: Option<f64>,
     generation: u64,
 }
@@ -160,8 +186,8 @@ impl Cache {
     fn retain_at(&mut self, users: &HashSet<(Id, Size)>, now: Instant) -> Vec<Arc<RenderImage>> {
         let mut retired = Vec::new();
         let idle: HashSet<_> = idle_keys(&self.touched, now).into_iter().collect();
-        self.frames.retain(|user, frame| {
-            if users.contains(user) && !idle.contains(user) {
+        self.frames.retain(|key @ (user, size, _), frame| {
+            if users.contains(&(*user, *size)) && !idle.contains(key) {
                 true
             } else {
                 retired.push(frame.image.clone());
@@ -169,7 +195,7 @@ impl Cache {
             }
         });
         self.touched
-            .retain(|user, _| self.frames.contains_key(user));
+            .retain(|key, _| self.frames.contains_key(key));
         let images: HashSet<_> = self
             .frames
             .values()
@@ -187,8 +213,9 @@ impl Cache {
         spec: Spec,
     ) -> Option<PaintedFrame> {
         let decoration_id = decoration.map(Image::id);
-        self.touched.insert((user, spec.size), Instant::now());
-        if let Some(frame) = self.frames.get(&(user, spec.size))
+        let key = (user, spec.size, spec.status != Status::Hidden);
+        self.touched.insert(key, Instant::now());
+        if let Some(frame) = self.frames.get(&key)
             && frame.avatar == avatar.id()
             && frame.decoration == decoration_id
             && frame.spec == spec
@@ -205,7 +232,7 @@ impl Cache {
         let retired = self
             .frames
             .insert(
-                (user, spec.size),
+                key,
                 CachedFrame {
                     avatar: avatar.id(),
                     decoration: decoration_id,
@@ -256,16 +283,23 @@ fn status_cutout(x: f32, y: f32, spec: Spec, decoration: bool, feather: f32) -> 
     if spec.status == Status::Hidden {
         return 0.;
     }
+    if spec.status == Status::Typing {
+        // Module 573435 `k` / `F` (`svg-mask-avatar-status-typing-*` / `svg-mask-avatar-decoration-status-typing-*`).
+        let stroke = g.hole - g.status / 2.;
+        let expand = (2.5 * g.status - g.status + 2. * stroke) / 2.;
+        let left = g.base - g.status - expand - g.offset;
+        let top = g.base - g.status - stroke - g.offset;
+        let width = 2.5 * g.status + 2. * stroke;
+        let height = g.status + 2. * stroke;
+        return rounded_rect(x, y, [left, top, width, height], height / 2., feather);
+    }
     if spec.status != Status::Mobile {
         return circle(x, y, g.center, g.center, g.hole, feather);
     }
-    // 573435's avatar and decoration masks share the physical box but different corner radii.
+    // Module 573435 `B` / `V`: avatar and decoration masks share the physical box but decoration scales rx/ry by 1.2
+    // inside its 1.2x viewBox.
     let stroke = g.hole - g.status / 2.;
-    let radius = match spec.size {
-        Size::Member => 4.2,
-        Size::Profile => 7.2,
-        Size::Modal => 10.4,
-    } * if decoration { 1.2 } else { 1. };
+    let radius = (1.5 * g.status + 2. * stroke) * 0.2 * if decoration { 1.2 } else { 1. };
     rounded_rect(
         x,
         y,
@@ -288,12 +322,12 @@ fn status_mask(x: f32, y: f32, status: Status, feather: f32) -> f32 {
         let button = circle(x, y, 5., 12.5, 1.25, feather);
         return shell * (1. - screen) * (1. - button);
     }
-    if status == Status::Hidden {
+    if matches!(status, Status::Hidden | Status::Typing) {
         return 0.;
     }
     let disk = circle(x, y, 5., 5., 5., feather);
     let hole = match status {
-        Status::Online | Status::Mobile | Status::Hidden => 0.,
+        Status::Online | Status::Mobile | Status::Typing | Status::Hidden => 0.,
         // `svg-mask-status-streaming`: the disk without the play triangle (0.35,0.25 0.783,0.5 0.35,0.75).
         Status::Streaming => triangle(x, y, [(3.5, 2.5), (7.830_127_5, 5.), (3.5, 7.5)], feather),
         Status::Offline => circle(x, y, 5., 5., 2.5, feather),
@@ -329,6 +363,19 @@ fn compose(avatar: &RgbaImage, decoration: Option<&RgbaImage>, spec: Spec) -> Rg
             image::imageops::resize(avatar, side, side, image::imageops::FilterType::CatmullRom);
         &scaled
     };
+    let deco_scaled;
+    let decoration = match decoration {
+        Some(art) if art.dimensions() != (spec.pixels, spec.pixels) => {
+            deco_scaled = image::imageops::resize(
+                art,
+                spec.pixels,
+                spec.pixels,
+                FilterType::CatmullRom,
+            );
+            Some(&deco_scaled)
+        }
+        other => other,
+    };
     RgbaImage::from_fn(spec.pixels, spec.pixels, |x, y| {
         let x = (x as f32 + 0.5) * feather;
         let y = (y as f32 + 0.5) * feather;
@@ -350,6 +397,22 @@ fn compose(avatar: &RgbaImage, decoration: Option<&RgbaImage>, spec: Spec) -> Rg
                     geometry.base / 2.,
                     feather,
                 ) * cutout,
+            );
+        }
+        if let Some(ring) = spec.ring {
+            let half = geometry.base / 2.;
+            let outer = circle(ax, ay, half, half, half, feather);
+            let backing_inner = circle(ax, ay, half, half, (half - 3.).max(0.), feather);
+            let ring_inner = circle(ax, ay, half, half, (half - 2.).max(0.), feather);
+            over(
+                &mut output,
+                Rgba(ring.backing),
+                (outer - backing_inner).clamp(0., 1.) * cutout,
+            );
+            over(
+                &mut output,
+                Rgba(ring.color),
+                (outer - ring_inner).clamp(0., 1.) * cutout,
             );
         }
         if let Some(pixel) = decoration.and_then(|art| {
@@ -386,6 +449,64 @@ fn compose(avatar: &RgbaImage, decoration: Option<&RgbaImage>, spec: Spec) -> Rg
         }
         Rgba(output.map(|channel| (channel.clamp(0., 1.) * 255.).round() as u8))
     })
+}
+
+/// Applies the official `573435.js` status cutout mask to one decoded animated decoration frame.
+fn mask_decoration_frame(mut frame: RgbaImage, spec: Spec) -> RgbaImage {
+    if spec.status == Status::Hidden {
+        return frame;
+    }
+    let (w, h) = frame.dimensions();
+    if w == 0 || h == 0 {
+        return frame;
+    }
+    let g = spec.size.geometry();
+    let sx = g.art / w as f32;
+    let sy = g.art / h as f32;
+    let feather = sx.max(sy);
+    for (px_x, px_y, pixel) in frame.enumerate_pixels_mut() {
+        if pixel[3] == 0 {
+            continue;
+        }
+        let ax = (px_x as f32 + 0.5) * sx - g.inset;
+        let ay = (px_y as f32 + 0.5) * sy - g.inset;
+        let keep = 1. - status_cutout(ax, ay, spec, true, feather);
+        if keep < 1. {
+            pixel[3] = (pixel[3] as f32 * keep).round().clamp(0., 255.) as u8;
+        }
+    }
+    frame
+}
+
+/// Official Discord decoration animation rule (module 338932 `T`) plus `AlwaysAnimate::Icons`.
+pub(super) fn should_animate_decoration(
+    focused: bool,
+    hovered: bool,
+    reduced_motion: bool,
+    only_animate_on_hover: bool,
+    always_animate: bool,
+) -> bool {
+    focused && (hovered || always_animate || (!reduced_motion && !only_animate_on_hover))
+}
+
+pub(super) fn decoration_static_key(decoration: &AvatarDecoration) -> String {
+    if decoration.sku_id != 0 {
+        format!("avatar-decoration:{}", decoration.sku_id)
+    } else if let Some(asset) = &decoration.asset {
+        format!("avatar-decoration:asset:{asset}")
+    } else {
+        "avatar-decoration:0".to_owned()
+    }
+}
+
+pub(super) fn decoration_animated_key(decoration: &AvatarDecoration) -> String {
+    if decoration.sku_id != 0 {
+        format!("avatar-decoration-anim:{}", decoration.sku_id)
+    } else if let Some(asset) = &decoration.asset {
+        format!("avatar-decoration-anim:asset:{asset}")
+    } else {
+        "avatar-decoration-anim:0".to_owned()
+    }
 }
 
 impl Root {
@@ -587,6 +708,82 @@ impl Root {
         Some((key, image))
     }
 
+    pub(super) fn decoration_static_image(
+        &self,
+        decoration: &AvatarDecoration,
+        side: u32,
+        cx: &mut Context<Self>,
+    ) -> Option<Arc<Image>> {
+        let key = decoration_static_key(decoration);
+        if let Some(image) = self.images.get(&key) {
+            return Some(image.clone());
+        }
+        let url = decoration.asset_url(false, side);
+        if let Some(image) = self.images.get(&format!("shop:img:{url}")) {
+            return Some(image.clone());
+        }
+        self.want_image(key, url, cx);
+        None
+    }
+
+    pub(super) fn decoration_animated_image(
+        &self,
+        decoration: &AvatarDecoration,
+        side: u32,
+        request: bool,
+        cx: &mut Context<Self>,
+    ) -> Option<Arc<Image>> {
+        let key = decoration_animated_key(decoration);
+        if let Some(image) = self.images.get(&key) {
+            return gif_tiles::animated(image.bytes()).then(|| image.clone());
+        }
+        let url = decoration.asset_url(true, side);
+        if let Some(image) = self.images.get(&format!("shop:img:{url}")) {
+            return gif_tiles::animated(image.bytes()).then(|| image.clone());
+        }
+        if request {
+            self.want_image(key, url, cx);
+        }
+        None
+    }
+
+    pub(super) fn decoration_static_image_sync(
+        &mut self,
+        decoration: &AvatarDecoration,
+        side: u32,
+    ) -> Option<Arc<Image>> {
+        let key = decoration_static_key(decoration);
+        if let Some(image) = self.images.get(&key) {
+            return Some(image.clone());
+        }
+        let url = decoration.asset_url(false, side);
+        if let Some(image) = self.images.get(&format!("shop:img:{url}")) {
+            return Some(image.clone());
+        }
+        self.request_image(key, url);
+        None
+    }
+
+    pub(super) fn decoration_animated_image_sync(
+        &mut self,
+        decoration: &AvatarDecoration,
+        side: u32,
+        request: bool,
+    ) -> Option<Arc<Image>> {
+        let key = decoration_animated_key(decoration);
+        if let Some(image) = self.images.get(&key) {
+            return gif_tiles::animated(image.bytes()).then(|| image.clone());
+        }
+        let url = decoration.asset_url(true, side);
+        if let Some(image) = self.images.get(&format!("shop:img:{url}")) {
+            return gif_tiles::animated(image.bytes()).then(|| image.clone());
+        }
+        if request {
+            self.request_image(key, url);
+        }
+        None
+    }
+
     pub(super) fn prepare_member_avatars(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let mut members: Vec<_> = self
             .guild
@@ -610,6 +807,46 @@ impl Root {
             .iter()
             .map(|(user, _)| (*user, Size::Member))
             .collect();
+        if let Some(me) = self.stores.current_user.as_ref() {
+            users.insert((me.id, Size::Member));
+            members.push((me.id, self.equipped_decoration_in(me, None).cloned()));
+            if self.status_popout.is_some() {
+                users.insert((me.id, Size::Profile));
+            }
+            if let Some(open) = self.profile_editor.as_ref() {
+                for size in [
+                    Size::Modal,
+                    Size::ModalCompact,
+                    Size::PanelTile,
+                    Size::Chat,
+                    Size::Member,
+                ] {
+                    users.insert((me.id, size));
+                }
+                let edited = self.profile_editor_user();
+                members.push((
+                    me.id,
+                    self.equipped_decoration_in(&edited, open.guild).cloned(),
+                ));
+            }
+        }
+        if self.guild.is_none() {
+            for channel in &self.stores.private_channels {
+                if let Some(recipient) = self.stores.dm_recipient(channel) {
+                    users.insert((recipient.id, Size::Member));
+                    if self.channel == Some(channel.id) {
+                        users.insert((recipient.id, Size::Profile));
+                    }
+                    members.push((recipient.id, self.equipped_decoration_in(recipient, None).cloned()));
+                }
+            }
+            for &id in self.stores.relationships.keys() {
+                users.insert((id, Size::Member));
+                if let Some(user) = self.stores.users.get(&id) {
+                    members.push((id, self.equipped_decoration_in(user, None).cloned()));
+                }
+            }
+        }
         if let Some(profile) = &self.profile {
             users.insert((profile.user, Size::Profile));
             if let Some(user) = self.stores.users.get(&profile.user) {
@@ -683,7 +920,23 @@ impl Root {
         hovered: bool,
         cx: &mut Context<Self>,
     ) -> gpui::Div {
-        self.decorated_avatar(user, status, Size::Member, probe, hovered, cx)
+        self.decorated_avatar_custom(
+            user,
+            AvatarOptions {
+                guild: self.guild,
+                status,
+                size: Size::Member,
+                probe,
+                hovered,
+                only_animate_decoration_on_hover: true,
+                typing: false,
+                avatar_override: None,
+                decoration_override: None,
+                speaking_ring: None,
+                tile_scope: "member",
+            },
+            cx,
+        )
     }
 
     /// The profile popout's avatar plays whenever it is shown (module 891522 draws it as hovered).
@@ -703,8 +956,24 @@ impl Root {
         status: &str,
         cx: &mut Context<Self>,
     ) -> gpui::Div {
-        self.decorated_avatar_in(user, guild, status, Size::Profile, (false, true), cx)
-            .parity("profile-avatar")
+        self.decorated_avatar_custom(
+            user,
+            AvatarOptions {
+                guild,
+                status,
+                size: Size::Profile,
+                probe: false,
+                hovered: true,
+                only_animate_decoration_on_hover: false,
+                typing: false,
+                avatar_override: None,
+                decoration_override: None,
+                speaking_ring: None,
+                tile_scope: "profile",
+            },
+            cx,
+        )
+        .parity("profile-avatar")
     }
 
     /// The full profile modal's 120px avatar (`SIZE_120`, 144px decoration art, 24px status with 8px stroke/offset).
@@ -715,89 +984,207 @@ impl Root {
         status: &str,
         cx: &mut Context<Self>,
     ) -> gpui::Div {
-        self.decorated_avatar_in(user, guild, status, Size::Modal, (false, true), cx)
-            .parity("full-profile-avatar")
+        self.decorated_avatar_custom(
+            user,
+            AvatarOptions {
+                guild,
+                status,
+                size: Size::Modal,
+                probe: false,
+                hovered: true,
+                only_animate_decoration_on_hover: false,
+                typing: false,
+                avatar_override: None,
+                decoration_override: None,
+                speaking_ring: None,
+                tile_scope: "modal",
+            },
+            cx,
+        )
+        .parity("full-profile-avatar")
     }
 
-    fn decorated_avatar(
+    /// Cozy chat avatar decoration overlay (`48px` centered over a `40px` avatar, module 549587 `eX`), playing while
+    /// the message group is hovered or `AlwaysAnimate::Icons` is enabled.
+    pub(super) fn chat_avatar_decoration(
         &self,
         user: &User,
-        status: &str,
-        size: Size,
-        probe: bool,
-        hovered: bool,
+        playing: bool,
+        tile_key: String,
         cx: &mut Context<Self>,
-    ) -> gpui::Div {
-        self.decorated_avatar_in(user, self.guild, status, size, (probe, hovered), cx)
-    }
-
-    fn decorated_avatar_in(
-        &self,
-        user: &User,
-        guild: Option<Id>,
-        status: &str,
-        size: Size,
-        (probe, hovered): (bool, bool),
-        cx: &mut Context<Self>,
-    ) -> gpui::Div {
-        let live = if guild == self.guild {
-            self.live_image(user, size.geometry().base, hovered, cx)
-        } else {
-            self.live_image_in(user, guild, size.geometry().base, hovered, cx)
+    ) -> Option<AnyElement> {
+        let decor = super::plugin_hooks::decor_decoration(user.id);
+        let equipped = decor.is_none().then(|| self.equipped_decoration(user)).flatten();
+        if decor.is_none() && equipped.is_none() {
+            return None;
+        }
+        let scale = self.ui_scale.get();
+        let art = Size::Chat.geometry().art;
+        let cdn_side = super::cdn::side_for(art, scale);
+        let static_deco = match &decor {
+            Some((key, url)) => {
+                let cached = self.images.get(key).cloned();
+                if cached.is_none() {
+                    self.want_image(key.clone(), url.clone(), cx);
+                }
+                cached
+            }
+            None => equipped.and_then(|deco| self.decoration_static_image(deco, cdn_side, cx)),
         };
-        // The still file at the drawn size times the pixel ratio (486020 `kr(size * devicePixelRatio)`): the rows'
-        // 80px file stretched over the full profile's 120px avatar was blurry. The rows' file stands in until the
-        // sharper one arrives.
-        let side = super::cdn::side_for(size.geometry().base, self.ui_scale.get());
-        let (avatar_key, avatar_url) = self.guild_avatar_source_at(user, guild, side);
-        let avatar = match self.images.get(&avatar_key).cloned() {
+        let want_anim = should_animate_decoration(
+            super::motion::window_active(),
+            playing,
+            super::motion::reduced(),
+            true,
+            super::plugin_hooks::always_animate(super::plugin_hooks::AnimatePart::Icons),
+        );
+        let anim_deco = if !want_anim {
+            None
+        } else if decor.is_some() {
+            static_deco
+                .clone()
+                .filter(|image| gif_tiles::animated(image.bytes()))
+        } else {
+            equipped.and_then(|deco| self.decoration_animated_image(deco, cdn_side, true, cx))
+        };
+        let anim_ready = want_anim && anim_deco.is_some() && self.gif_tiles.borrow().has_frame(&tile_key);
+        let pixels = (art * scale).ceil() as u32;
+        let anim_layer = if want_anim
+            && let Some(anim_img) = anim_deco
+        {
+            Some(
+                div()
+                    .absolute()
+                    .inset_0()
+                    .opacity(if anim_ready { 1. } else { 0.004 })
+                    .child(self.media_tile_weak(
+                        &tile_key,
+                        anim_img,
+                        gif_tiles::TileLook {
+                            pixels: (pixels, pixels),
+                            radius: 0.,
+                            cover: true,
+                            post: None,
+                            wanted: true,
+                        },
+                    )),
+            )
+        } else {
+            None
+        };
+        let static_layer = (!anim_ready).then_some(static_deco).flatten().map(|image| {
+            gpui::img(image)
+                .absolute()
+                .top_0()
+                .left_0()
+                .size_full()
+                .object_fit(gpui::ObjectFit::Contain)
+        });
+        if static_layer.is_none() && anim_layer.is_none() {
+            return None;
+        }
+        Some(
+            div()
+                .absolute()
+                .left(px(-4.))
+                .top(px(-4.))
+                .size(px(art))
+                .children(static_layer)
+                .children(anim_layer)
+                .into_any_element(),
+        )
+    }
+
+    pub(super) fn decorated_avatar_custom(
+        &self,
+        user: &User,
+        opts: AvatarOptions<'_>,
+        cx: &mut Context<Self>,
+    ) -> gpui::Div {
+        let geometry = opts.size.geometry();
+        let guild = opts.guild;
+        let hovered = opts.hovered;
+        let live = if opts.avatar_override.is_some() {
+            None
+        } else if guild == self.guild {
+            self.live_image(user, geometry.base, hovered, cx)
+        } else {
+            self.live_image_in(user, guild, geometry.base, hovered, cx)
+        };
+        let side = super::cdn::side_for(geometry.base, self.ui_scale.get());
+        let avatar = match opts.avatar_override {
             Some(avatar) => Some(avatar),
             None => {
-                self.want_image(avatar_key.clone(), avatar_url, cx);
-                let (row_key, row_url) = self.guild_avatar_source_in(user, guild);
-                if row_key == avatar_key {
-                    None
-                } else {
-                    let row = self.images.get(&row_key).cloned();
-                    if row.is_none() {
-                        self.want_image(row_key, row_url, cx);
+                let (avatar_key, avatar_url) = self.guild_avatar_source_at(user, guild, side);
+                match self.images.get(&avatar_key).cloned() {
+                    Some(avatar) => Some(avatar),
+                    None => {
+                        self.want_image(avatar_key.clone(), avatar_url, cx);
+                        let (row_key, row_url) = self.guild_avatar_source_in(user, guild);
+                        if row_key == avatar_key {
+                            None
+                        } else {
+                            let row = self.images.get(&row_key).cloned();
+                            if row.is_none() {
+                                self.want_image(row_key, row_url, cx);
+                            }
+                            row
+                        }
                     }
-                    row
                 }
             }
         };
-        let equipped = self.equipped_decoration_in(user, guild);
+        let decor = if opts.decoration_override.is_some() {
+            None
+        } else {
+            super::plugin_hooks::decor_decoration(user.id)
+        };
+        let equipped = match opts.decoration_override {
+            Some(override_deco) => override_deco,
+            None if decor.is_none() => self.equipped_decoration_in(user, guild),
+            None => None,
+        };
         let deco_sku = equipped.as_ref().map_or(0, |d| d.sku_id);
-        // Not in the pinned client: a Decor decoration in place of the account's (`plugin_hooks/decor.rs`).
-        let decor = super::plugin_hooks::decor_decoration(user.id);
         let deco_sku = decor
             .as_ref()
             .map_or(deco_sku, |(key, _)| super::plugin_hooks::decor_tag(key));
-        let decoration = match decor {
+        let scale = self.ui_scale.get();
+        let cdn_side = super::cdn::side_for(geometry.art, scale);
+        let static_deco = match &decor {
             Some((key, url)) => {
-                let cached = self.images.get(&key).cloned();
+                let cached = self.images.get(key).cloned();
                 if cached.is_none() {
-                    self.want_image(key, url, cx);
+                    self.want_image(key.clone(), url.clone(), cx);
                 }
                 cached
             }
-            None => equipped.and_then(|decoration| {
-                let key = format!("avatar-decoration:{}", decoration.sku_id);
-                let cached = self.images.get(&key).cloned();
-                if cached.is_none() {
-                    self.want_image(key, decoration.static_url(), cx);
-                }
-                cached
-            }),
+            None => equipped.and_then(|deco| self.decoration_static_image(deco, cdn_side, cx)),
+        };
+        let want_anim_deco = should_animate_decoration(
+            super::motion::window_active(),
+            hovered,
+            super::motion::reduced(),
+            opts.only_animate_decoration_on_hover,
+            super::plugin_hooks::always_animate(super::plugin_hooks::AnimatePart::Icons),
+        );
+        let anim_deco = if !want_anim_deco {
+            None
+        } else if decor.is_some() {
+            static_deco
+                .clone()
+                .filter(|image| gif_tiles::animated(image.bytes()))
+        } else {
+            equipped.and_then(|deco| self.decoration_animated_image(deco, cdn_side, true, cx))
         };
         let cache = self.member_avatars.clone();
-        let user = user.id;
-        let mut status = Status::parse(status, self.stores.presence.is_mobile_online(user));
+        let user_id = user.id;
+        let mut status = Status::parse(opts.status, self.stores.presence.is_mobile_online(user_id));
         if status != Status::Offline
+            && status != Status::Hidden
             && self
                 .stores
                 .presence
-                .get(user, guild)
+                .get(user_id, guild)
                 .is_some_and(|presence| presence.activities.iter().any(is_stream))
         {
             status = Status::Streaming;
@@ -809,7 +1196,7 @@ impl Root {
         let status = if status != Status::Mobile
             && status != Status::Offline
             && status != Status::Hidden
-            && super::plugin_hooks::mobile_status(&self.stores, user, false)
+            && super::plugin_hooks::mobile_status(&self.stores, user_id, false)
         {
             Status::Mobile
         } else {
@@ -825,20 +1212,79 @@ impl Root {
             }
             status => status,
         };
-        let geometry = size.geometry();
+        let status = if opts.typing { Status::Typing } else { status };
+        let pixels = (geometry.art * scale).ceil() as u32;
+        let deco_tile_key = format!(
+            "deco-live:{}:{}:{}:{}:{}:{deco_sku}",
+            opts.tile_scope,
+            user_id,
+            geometry.base as u32,
+            status.cutout_tag(),
+            pixels
+        );
+        let deco_anim_ready = want_anim_deco
+            && anim_deco.is_some()
+            && self.gif_tiles.borrow().has_frame(&deco_tile_key);
+        let base_decoration = if deco_anim_ready {
+            None
+        } else {
+            static_deco.clone()
+        };
+        let speaking_ring = opts.speaking_ring;
+        let ring_tag = speaking_ring.map_or(0_u64, |ring| {
+            ((u32::from_be_bytes(ring.color) as u64) << 32)
+                | u32::from_be_bytes(ring.backing) as u64
+        });
+        let spec_for_deco = Spec {
+            size: opts.size,
+            pixels,
+            status,
+            tint,
+            ring: None,
+        };
+        let deco_animation_layer = if want_anim_deco
+            && let Some(anim_img) = anim_deco
+        {
+            let post: Option<gif_tiles::Post> = (status != Status::Hidden).then(|| {
+                Arc::new(move |frame| mask_decoration_frame(frame, spec_for_deco))
+                    as gif_tiles::Post
+            });
+            Some(
+                div()
+                    .absolute()
+                    .inset_0()
+                    // Keep alpha > 0 before frame 0 arrives so GPUI canvas visibility probing runs at once.
+                    .opacity(if deco_anim_ready { 1. } else { 0.004 })
+                    .child(self.media_tile_weak(
+                        &deco_tile_key,
+                        anim_img,
+                        gif_tiles::TileLook {
+                            pixels: (pixels, pixels),
+                            radius: 0.,
+                            cover: true,
+                            post,
+                            wanted: true,
+                        },
+                    )),
+            )
+        } else {
+            None
+        };
+        let baked_sku = if deco_anim_ready { 0 } else { deco_sku };
+        let has_any_deco = static_deco.is_some() || deco_animation_layer.is_some();
         // Playing: every frame of the animated file goes through the same composition as the still one (status
         // ring, decoration) before it is drawn.
         let animation = live.map(|(key, image)| {
-            let scale = self.ui_scale.get();
             let spec = Spec {
-                size,
-                pixels: (geometry.art * scale).ceil() as u32,
+                size: opts.size,
+                pixels,
                 status,
                 tint,
+                ring: speaking_ring,
             };
-            let post_decoration = decoration.clone();
+            let post_decoration = base_decoration.clone();
             let decoded: Arc<std::sync::OnceLock<Option<RgbaImage>>> = Arc::default();
-            let post: super::gif_tiles::Post = Arc::new(move |frame| {
+            let post: gif_tiles::Post = Arc::new(move |frame| {
                 let art = decoded.get_or_init(|| {
                     post_decoration
                         .as_ref()
@@ -849,17 +1295,18 @@ impl Root {
             });
             let side = (geometry.base * scale).round() as u32;
             let key = format!(
-                "{key}:{}:{}:{}:{deco_sku}:{}",
+                "{key}:{}:{}:{}:{baked_sku}:{}:{ring_tag}",
                 geometry.base as u32,
-                status.token(),
-                decoration.is_some(),
+                status.cutout_tag(),
+                base_decoration.is_some(),
                 u32::from_be_bytes(tint)
             );
             self.gif_art_pixels(&key, image, (side, side), 0., Some(post), cx)
         });
+        let size = opts.size;
         div().relative().size(px(geometry.base)).flex_none().child(
             div()
-                .when(probe && decoration.is_some(), |this| {
+                .when(opts.probe && has_any_deco, |this| {
                     this.parity("member-avatar-decoration")
                 })
                 .absolute()
@@ -882,12 +1329,14 @@ impl Root {
                                 pixels: (geometry.art * window.scale_factor()).ceil() as u32,
                                 status,
                                 tint,
+                                ring: speaking_ring,
                             };
-                            if let Some((image, retired)) =
-                                cache
-                                    .borrow_mut()
-                                    .frame(user, avatar, decoration.as_deref(), spec)
-                            {
+                            if let Some((image, retired)) = cache.borrow_mut().frame(
+                                user_id,
+                                avatar,
+                                base_decoration.as_deref(),
+                                spec,
+                            ) {
                                 if let Some(retired) = retired {
                                     cx.drop_image(retired, Some(window));
                                 }
@@ -904,8 +1353,40 @@ impl Root {
                     )
                     .size_full(),
                 )
-                .children(animation),
+                .children(animation)
+                .children(deco_animation_layer),
         )
+    }
+}
+
+pub(super) struct AvatarOptions<'a> {
+    pub guild: Option<Id>,
+    pub status: &'a str,
+    pub size: Size,
+    pub probe: bool,
+    pub hovered: bool,
+    pub only_animate_decoration_on_hover: bool,
+    pub typing: bool,
+    pub avatar_override: Option<Arc<Image>>,
+    pub decoration_override: Option<Option<&'a AvatarDecoration>>,
+    pub speaking_ring: Option<SpeakingRing>,
+    pub tile_scope: &'a str,
+}
+
+impl Cache {
+    pub(super) fn tracked_bytes(&self) -> usize {
+        let decoded: usize = self
+            .decoded
+            .values()
+            .flatten()
+            .map(|image| image.as_raw().len())
+            .sum();
+        let frames: usize = self
+            .frames
+            .values()
+            .map(|frame| super::image_cache::render_bytes(&frame.image))
+            .sum();
+        decoded + frames
     }
 }
 
@@ -934,16 +1415,16 @@ mod tests {
         let mut touched = HashMap::new();
         // 100 rows painted one second apart; at t=200s the newest KEEP_RECENT survive however old they are.
         for row in 0..100u64 {
-            touched.insert((row, Size::Member), start + Duration::from_secs(row));
+            touched.insert((row, Size::Member, true), start + Duration::from_secs(row));
         }
         let now = start + Duration::from_secs(200);
         let gone: HashSet<_> = idle_keys(&touched, now).into_iter().collect();
         assert_eq!(gone.len(), 100 - KEEP_RECENT);
-        assert!(gone.contains(&(0, Size::Member)));
-        assert!(!gone.contains(&(99, Size::Member)));
+        assert!(gone.contains(&(0, Size::Member, true)));
+        assert!(!gone.contains(&(99, Size::Member, true)));
         // Just painted rows are never idle, even past the keep count.
         let recent: HashMap<_, _> = (0..100u64)
-            .map(|row| ((row, Size::Member), start))
+            .map(|row| ((row, Size::Member, true), start))
             .collect();
         assert!(idle_keys(&recent, start + Duration::from_secs(1)).is_empty());
         // The cache hands the evicted textures back for release and keeps the rest.
@@ -958,10 +1439,11 @@ mod tests {
             pixels: 1,
             status: Status::Online,
             tint: [0; 4],
+            ring: None,
         };
         for row in 0..100u64 {
             cache.frames.insert(
-                (row, Size::Member),
+                (row, Size::Member, true),
                 CachedFrame {
                     avatar: row,
                     decoration: None,
@@ -976,6 +1458,146 @@ mod tests {
         assert_eq!(retired.len(), 100 - KEEP_RECENT);
         assert_eq!(cache.frames.len(), KEEP_RECENT);
         assert_eq!(cache.touched.len(), KEEP_RECENT);
+    }
+
+    #[test]
+    fn animation_gate_matches_official_rule_and_always_animate_plugin() {
+        assert!(!should_animate_decoration(false, true, false, false, true));
+        assert!(should_animate_decoration(true, true, true, true, false));
+        assert!(should_animate_decoration(true, false, false, false, false));
+        assert!(!should_animate_decoration(true, false, false, true, false));
+        assert!(!should_animate_decoration(true, false, true, false, false));
+        assert!(should_animate_decoration(true, false, true, true, true));
+    }
+
+    #[test]
+    fn size_table_matches_778712_geometry() {
+        let chat = Size::Chat.geometry();
+        assert_eq!(
+            (chat.base, chat.art, chat.inset, chat.status, chat.offset, chat.center, chat.hole),
+            (40., 48., 4., 12., 0., 34., 10.)
+        );
+        let tile = Size::PanelTile.geometry();
+        assert_eq!(
+            (tile.base, tile.art, tile.inset, tile.status, tile.offset, tile.center, tile.hole),
+            (72., 86.4, 72. / 10., 16., 4., 60., 14.)
+        );
+        assert!((tile.inset - 7.2).abs() < 1e-5);
+        let compact = Size::ModalCompact.geometry();
+        assert_eq!(
+            (
+                compact.base,
+                compact.art,
+                compact.inset,
+                compact.status,
+                compact.offset,
+                compact.center,
+                compact.hole,
+            ),
+            (96., 96. * 1.2, 96. / 10., 20., 6., 80., 18.)
+        );
+        assert!((compact.art - 115.2).abs() < 1e-4);
+        assert!((compact.inset - 9.6).abs() < 1e-5);
+    }
+
+    #[test]
+    fn mask_decoration_frame_cuts_status_holes_cleanly_for_animated_frames() {
+        for (size, status, px_side, check_zero) in [
+            (Size::Modal, Status::Dnd, 144, (112, 112)),
+            (Size::ModalCompact, Status::Dnd, 115, (89, 89)),
+            (Size::Chat, Status::Mobile, 48, (38, 34)),
+            (Size::Member, Status::Typing, 384, (240, 290)),
+        ] {
+            let src = RgbaImage::from_pixel(px_side, px_side, Rgba([120, 200, 255, 255]));
+            let masked = mask_decoration_frame(
+                src,
+                Spec {
+                    size,
+                    pixels: px_side,
+                    status,
+                    tint: [255, 0, 0, 255],
+                    ring: None,
+                },
+            );
+            assert_eq!(masked.get_pixel(check_zero.0, check_zero.1)[3], 0, "{size:?}");
+            assert_eq!(masked.get_pixel(1, 1)[3], 255, "{size:?}");
+        }
+        let hidden = RgbaImage::from_pixel(48, 48, Rgba([10, 20, 30, 255]));
+        let kept = mask_decoration_frame(
+            hidden.clone(),
+            Spec {
+                size: Size::Chat,
+                pixels: 48,
+                status: Status::Hidden,
+                tint: [0; 4],
+                ring: None,
+            },
+        );
+        assert_eq!(kept, hidden);
+    }
+
+    #[test]
+    fn cache_keeps_hidden_and_status_variants_without_thrashing() {
+        let pixels = RgbaImage::from_pixel(32, 32, Rgba([255, 255, 255, 255]));
+        let mut bytes = std::io::Cursor::new(Vec::new());
+        pixels
+            .write_to(&mut bytes, image::ImageFormat::Png)
+            .unwrap();
+        let source = Image::from_bytes(gpui::ImageFormat::Png, bytes.into_inner());
+        let mut cache = Cache::default();
+        let (no_status, r1) = cache
+            .frame(
+                7,
+                &source,
+                None,
+                Spec {
+                    size: Size::Chat,
+                    pixels: 48,
+                    status: Status::Hidden,
+                    tint: [0; 4],
+                    ring: None,
+                },
+            )
+            .unwrap();
+        let (with_status, r2) = cache
+            .frame(
+                7,
+                &source,
+                None,
+                Spec {
+                    size: Size::Chat,
+                    pixels: 48,
+                    status: Status::Dnd,
+                    tint: [255, 0, 0, 255],
+                    ring: None,
+                },
+            )
+            .unwrap();
+        assert!(r1.is_none());
+        assert!(r2.is_none());
+        assert!(!Arc::ptr_eq(&no_status, &with_status));
+        assert_eq!(cache.frames.len(), 2);
+        let retired = cache.retain(&HashSet::new());
+        assert_eq!(retired.len(), 2);
+    }
+
+    #[test]
+    fn high_res_decoration_prescaling_keeps_small_member_edge_and_status_cutout() {
+        let avatar = RgbaImage::from_pixel(128, 128, Rgba([255, 0, 0, 255]));
+        let decoration = RgbaImage::from_pixel(256, 256, Rgba([10, 200, 150, 255]));
+        let rendered = compose(
+            &avatar,
+            Some(&decoration),
+            Spec {
+                size: Size::Member,
+                pixels: 39,
+                status: Status::Dnd,
+                tint: [220, 40, 40, 255],
+                ring: None,
+            },
+        );
+        assert_eq!(rendered.get_pixel(2, 2).0, [10, 200, 150, 255]);
+        assert_eq!(rendered.get_pixel(30, 30)[3], 0);
     }
 
     #[test]
@@ -1006,6 +1628,7 @@ mod tests {
                 pixels: (g.art * 10.).round() as u32,
                 status: Status::Mobile,
                 tint: [0, 0, 255, 255],
+                ring: None,
             };
             let rendered = compose(&avatar, Some(&decoration), spec);
             let at = |x: f32, y: f32| {
@@ -1026,6 +1649,7 @@ mod tests {
             pixels: 384,
             status: Status::Mobile,
             tint: [0, 0, 255, 255],
+            ring: None,
         };
         assert_eq!(status_cutout(20.4, 15.4, spec, false, 0.01), 1.);
         assert_eq!(status_cutout(20.4, 15.4, spec, true, 0.01), 0.);
@@ -1040,6 +1664,7 @@ mod tests {
             pixels: 384,
             status: Status::Dnd,
             tint: [0, 0, 255, 255],
+            ring: None,
         };
         let rendered = compose(&avatar, Some(&decoration), spec);
         assert_eq!(rendered.get_pixel(302, 302)[3], 0); // DND bar.
@@ -1076,6 +1701,7 @@ mod tests {
             pixels: 77,
             status: Status::Online,
             tint: [1, 2, 3, 255],
+            ring: None,
         };
         let (first, retired) = cache.frame(1, &source, None, spec).unwrap();
         assert!(retired.is_none());
@@ -1129,6 +1755,7 @@ mod tests {
                 pixels: 960,
                 status: Status::Online,
                 tint: [0, 255, 0, 255],
+                ring: None,
             },
         );
         assert_eq!(image.get_pixel(760, 630)[3], 0); // 13px from center, inside the 14px cutout.
@@ -1152,11 +1779,40 @@ mod tests {
                 pixels: 1440,
                 status: Status::Online,
                 tint: [0, 255, 0, 255],
+                ring: None,
             },
         );
         // Center in artwork coordinates is 12 + 100 = 112px -> 1120 at 10x; 19px above center (930) is inside the 20px hole.
         assert_eq!(image.get_pixel(1120, 930)[3], 0);
         assert_eq!(image.get_pixel(1120, 1120).0, [0, 255, 0, 255]);
         assert_eq!(image.get_pixel(1120, 900).0, [255, 255, 255, 255]);
+    }
+
+    #[test]
+    fn speaking_ring_is_masked_under_status_cutout() {
+        let avatar = RgbaImage::from_pixel(32, 32, Rgba([40, 80, 200, 255]));
+        let rendered = compose(
+            &avatar,
+            None,
+            Spec {
+                size: Size::Member,
+                pixels: 384,
+                status: Status::Dnd,
+                tint: [240, 50, 50, 255],
+                ring: Some(SpeakingRing {
+                    color: [35, 165, 90, 255],
+                    backing: [20, 22, 26, 255],
+                }),
+            },
+        );
+        // Top rim (ax=16, ay=1 -> x=19.2, y=4.2): green speaking ring.
+        let top = rendered.get_pixel(192, 42).0;
+        assert!(top[1] > top[0] && top[1] > 150 && top[3] > 240, "{top:?}");
+        // Ring path inside the status cutout gap (ax=30, ay=21.8 -> x=33.2, y=25): transparent cutout.
+        assert_eq!(rendered.get_pixel(332, 250)[3], 0);
+        // DND dot upper half (ax=27, ay=24.5 -> x=30.2, y=27.7): solid red badge with no green ring over it.
+        assert_eq!(rendered.get_pixel(302, 277).0, [240, 50, 50, 255]);
+        // DND center bar (ax=27, ay=27 -> x=30.2, y=30.2): transparent bar hole, not painted over by the ring.
+        assert_eq!(rendered.get_pixel(302, 302)[3], 0);
     }
 }

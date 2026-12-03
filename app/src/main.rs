@@ -545,7 +545,13 @@ fn run() -> Result<()> {
     // Start reading cached core fonts immediately so disk I/O overlaps with startup and GPUI platform init.
     let font_read_task = std::thread::Builder::new()
         .name("fonts-read".to_owned())
-        .spawn(fonts::load_cached_core)
+        .spawn(|| {
+            if cfg!(feature = "capture") {
+                fonts::load_cached()
+            } else {
+                fonts::load_cached_core()
+            }
+        })
         .ok();
     record_panics();
     record_log();
@@ -557,6 +563,11 @@ fn run() -> Result<()> {
     {
         logging::start_tester_file(&dir.join("logs"));
         tracing::info!(version = %updater::current_version(), "tester build");
+    }
+    if !storage::is_capture_run()
+        && let Some(dir) = storage::data_dir()
+    {
+        dc_http::chromium::keep_tls_profile_in(dir.join("tls_profile.json"));
     }
     if let Some(error) = instance_error {
         tracing::warn!(%error, "single-instance claim unavailable");
@@ -656,22 +667,32 @@ fn run() -> Result<()> {
                 let cached = font_read_task
                     .and_then(|task| task.join().ok())
                     .flatten()
-                    .or_else(fonts::load_cached_core);
+                    .or_else(|| {
+                        if cfg!(feature = "capture") {
+                            fonts::load_cached()
+                        } else {
+                            fonts::load_cached_core()
+                        }
+                    });
                 let faces = match cached {
                     Some(faces) => faces,
                     None => {
                         // The fonts are public files: no login is needed (or known) yet.
                         let font_client = dc_http::Client::new(Token::new(""), Identity::new())?;
-                        font_handle.block_on(async {
-                            let download = fonts::load_core(&font_client);
-                            if cfg!(target_os = "macos") {
-                                tokio::time::timeout(std::time::Duration::from_secs(8), download)
-                                    .await
-                                    .context("font download timed out")?
-                            } else {
-                                download.await
-                            }
-                        })?
+                        if cfg!(feature = "capture") {
+                            font_handle.block_on(fonts::load_all(&font_client))?
+                        } else {
+                            font_handle.block_on(async {
+                                let download = fonts::load_core(&font_client);
+                                if cfg!(target_os = "macos") {
+                                    tokio::time::timeout(std::time::Duration::from_secs(8), download)
+                                        .await
+                                        .context("font download timed out")?
+                                } else {
+                                    download.await
+                                }
+                            })?
+                        }
                     }
                 };
                 start_trace::mark("fonts_read");
@@ -756,6 +777,7 @@ fn run() -> Result<()> {
                 let main_window = window.window_id();
                 cx.on_window_closed(move |cx, closed| {
                     if closed == main_window {
+                        storage::flush();
                         cx.quit();
                     }
                 })
@@ -766,23 +788,41 @@ fn run() -> Result<()> {
             perf::mark(&perf::WINDOW_MS);
             #[cfg(feature = "capture")]
             perf::checkpoint("window");
-            // Secondary display faces (Nitro / Discover headings) and Run-key refresh run off the startup critical path.
+            // Register secondary faces (italic, 800, mono, display) off the startup critical path and re-shape windows.
+            #[cfg(not(feature = "capture"))]
+            cx.spawn(async move |cx| {
+                let deferred = cx
+                    .background_executor()
+                    .spawn(async move {
+                        fonts::load_cached_deferred().or_else(|| {
+                            let font_client =
+                                dc_http::Client::new(Token::new(""), Identity::new()).ok()?;
+                            deferred_handle
+                                .block_on(fonts::load_deferred(&font_client))
+                                .ok()
+                        })
+                    })
+                    .await;
+                if let Some(faces) = deferred {
+                    match deferred_text_system
+                        .add_fonts(faces.into_iter().map(Cow::Owned).collect())
+                    {
+                        Ok(()) => {
+                            cx.update(|cx| cx.refresh_windows());
+                        }
+                        Err(error) => {
+                            tracing::warn!(%error, "deferred display fonts could not be registered");
+                        }
+                    }
+                }
+            })
+            .detach();
+            #[cfg(feature = "capture")]
+            let _ = (deferred_text_system, deferred_handle);
+            // Run-key refresh runs off the startup critical path.
             let _ = std::thread::Builder::new()
                 .name("post-start".to_owned())
-                .spawn(move || {
-                    let deferred = fonts::load_cached_deferred().or_else(|| {
-                        let font_client =
-                            dc_http::Client::new(Token::new(""), Identity::new()).ok()?;
-                        deferred_handle
-                            .block_on(fonts::load_deferred(&font_client))
-                            .ok()
-                    });
-                    if let Some(faces) = deferred
-                        && let Err(error) = deferred_text_system
-                            .add_fonts(faces.into_iter().map(Cow::Owned).collect())
-                    {
-                        tracing::warn!(%error, "deferred display fonts could not be registered");
-                    }
+                .spawn(|| {
                     autostart::refresh_at_launch();
                 });
             // Capture runs only: `GRAVECORD_START_FRAMES=<folder>` saves the window at fixed moments after the
@@ -942,6 +982,8 @@ fn run() -> Result<()> {
         });
     // Release the claim before media teardown, which can wait for a device driver.
     drop(instance);
+    // Ensure any debounced settings writes hit storage.json before exit.
+    storage::flush();
     // The window closed: whatever Global Attenuation lowered goes back, and the call's recordings are written.
     dc_voice::shutdown();
     // A call still open leaves with the gateway's close.

@@ -469,7 +469,10 @@ impl Root {
         let master = render::plain_switch(
             "mods-master".into(),
             state.master,
-            |_, on| plugins::update(|state| state.master = on),
+            |this, on| {
+                plugins::update(|state| state.master = on);
+                this.refresh_notification_badge();
+            },
             cx,
         )
         .into_any_element();
@@ -1267,7 +1270,12 @@ impl Root {
         let toggle = render::plain_switch(
             SharedString::from(format!("plugin-switch-{id}")),
             enabled,
-            move |_, on| plugins::update(|state| state.set_enabled(id, on)),
+            move |this, on| {
+                plugins::update(|state| state.set_enabled(id, on));
+                if matches!(id, "NoPendingCount" | "NoSystemBadge") {
+                    this.refresh_notification_badge();
+                }
+            },
             cx,
         )
         .into_any_element();
@@ -1414,10 +1422,13 @@ impl Root {
                 render::plain_switch(
                     SharedString::from(format!("plugin-setting-{id}-{key}")),
                     value.as_bool().unwrap_or(false),
-                    move |_, on| {
+                    move |this, on| {
                         plugins::update(|state| {
                             state.set_value(id, key, &serde_json::Value::Bool(on));
-                        })
+                        });
+                        if id == "NoPendingCount" {
+                            this.refresh_notification_badge();
+                        }
                     },
                     cx,
                 ),

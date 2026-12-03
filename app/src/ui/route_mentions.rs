@@ -367,6 +367,7 @@ impl Root {
             hover_underline: link,
             gradient: None,
             wiggle: None,
+            highlight: None,
         }
     }
 
@@ -433,6 +434,7 @@ impl Root {
             hover_underline: false,
             gradient: None,
             wiggle: None,
+            highlight: None,
         }
     }
 

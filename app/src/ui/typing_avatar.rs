@@ -228,6 +228,28 @@ pub(super) fn status_corner(
     key: u64,
     css: bool,
 ) -> AnyElement {
+    status_corner_inner(status, typing, Some(ring), size, key, css)
+}
+
+/// Typing pill and animated dots without an opaque background ring, used when the avatar and decoration canvases
+/// already cut out the transparent hole underneath.
+pub(super) fn typing_pill_overlay(
+    status: &str,
+    size: f32,
+    key: u64,
+    css: bool,
+) -> AnyElement {
+    status_corner_inner(status, true, None, size, key, css)
+}
+
+fn status_corner_inner(
+    status: &str,
+    typing: bool,
+    ring: Option<&str>,
+    size: f32,
+    key: u64,
+    css: bool,
+) -> AnyElement {
     let spec = spec(size);
     let target = if typing { 1. } else { 0. };
     // A window without focus moves at once (`animate-never` while `document.hasFocus()` is false).
@@ -253,6 +275,7 @@ pub(super) fn status_corner(
     };
     let morph = morph.max(0.);
     if morph <= 0.001 && !typing {
+        let ring = ring.unwrap_or("--background-base-lowest");
         return if spec.status >= 12. {
             super::status_dot_40(status, ring).into_any_element()
         } else {
@@ -268,16 +291,18 @@ pub(super) fn status_corner(
         .left_0()
         .top_0()
         .size(px(size))
-        .child(
-            div()
-                .absolute()
-                .left(px(hole.x))
-                .top(px(hole.y))
-                .w(px(hole.w))
-                .h(px(hole.h))
-                .rounded(px(hole.radius))
-                .bg(color(ring)),
-        )
+        .when_some(ring, |this, ring| {
+            this.child(
+                div()
+                    .absolute()
+                    .left(px(hole.x))
+                    .top(px(hole.y))
+                    .w(px(hole.w))
+                    .h(px(hole.h))
+                    .rounded(px(hole.radius))
+                    .bg(color(ring)),
+            )
+        })
         .child(
             div()
                 .absolute()

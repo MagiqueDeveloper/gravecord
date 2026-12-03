@@ -306,6 +306,13 @@ impl Runtime {
             self.badge = Some((count, set));
         }
     }
+
+    /// Clears the taskbar overlay badge only if a non-zero badge is currently applied.
+    pub fn clear_badge_if_shown(&mut self) {
+        if self.badge.is_some_and(|(count, _)| count != 0) {
+            self.badge(0);
+        }
+    }
     pub fn flash(&self, enabled: bool) {
         if self.capture {
             record(if enabled { "flash-start" } else { "flash-stop" });

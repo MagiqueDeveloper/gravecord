@@ -1,7 +1,7 @@
 use crate::{KEYBOARD_KEY, KEYBOARD_MODIFIER_KEY, MOUSE_BUTTON, Part};
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Mutex, Once, mpsc};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, Once, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
@@ -293,8 +293,19 @@ fn down(part: &NativePart) -> bool {
     }
 }
 
+/// A part that starts a modifier+main combo: a letter, a function key or a mouse button. The recording marks
+/// modifiers explicitly, so a keyboard part without that mark is the main key even when its code is a modifier.
+fn is_main_part([kind, _, _]: &Part) -> bool {
+    matches!(*kind, KEYBOARD_KEY | MOUSE_BUTTON)
+}
+
+fn is_modifier_part([kind, _, _]: &Part) -> bool {
+    *kind == KEYBOARD_MODIFIER_KEY
+}
+
 pub struct Hook {
     updates: Option<mpsc::Sender<Vec<Part>>>,
+    trigger_on_main: Arc<AtomicBool>,
     worker: Option<JoinHandle<()>>,
 }
 
@@ -336,10 +347,13 @@ pub fn start(
     }
 
     let (updates, changes) = mpsc::channel();
+    let trigger_on_main = Arc::new(AtomicBool::new(false));
+    let worker_trigger_on_main = Arc::clone(&trigger_on_main);
     let worker = thread::Builder::new()
         .name("gravecord-hotkey".to_owned())
         .spawn(move || {
             let mut held = false;
+            let mut main_down_before = false;
             let mut revision = LAYOUT_REVISION.load(Ordering::Acquire);
             let mut native = current_shortcut(&shortcut);
             loop {
@@ -348,7 +362,22 @@ pub fn start(
                     revision = current;
                     native = current_shortcut(&shortcut);
                 }
-                let next = !native.is_empty() && native.iter().all(down);
+                let combo =
+                    shortcut.iter().any(is_modifier_part) && shortcut.iter().any(is_main_part);
+                let main_down = shortcut
+                    .iter()
+                    .zip(&native)
+                    .any(|(part, native)| is_main_part(part) && down(native));
+                let main_pressed = main_down && !main_down_before;
+                main_down_before = main_down;
+                let all = !native.is_empty() && native.iter().all(down);
+                // With trigger-on-main set, a modifier+main combo starts only on a fresh main press, so holding or
+                // bouncing the modifier while the main key stays down cannot refire it.
+                let next = all
+                    && (!combo
+                        || !worker_trigger_on_main.load(Ordering::Relaxed)
+                        || held
+                        || main_pressed);
                 if std::mem::replace(&mut held, next) != next {
                     on_change(next);
                 }
@@ -356,6 +385,7 @@ pub fn start(
                     Ok(updated) if updated != shortcut => {
                         shortcut = updated;
                         native = current_shortcut(&shortcut);
+                        main_down_before = false;
                     }
                     Ok(_) => {}
                     Err(mpsc::RecvTimeoutError::Timeout) => {}
@@ -369,6 +399,7 @@ pub fn start(
         .map_err(|_| "Could not start the macOS keybind worker")?;
     Ok(Hook {
         updates: Some(updates),
+        trigger_on_main,
         worker: Some(worker),
     })
 }
@@ -378,6 +409,11 @@ impl Hook {
         if let Some(updates) = &self.updates {
             let _ = updates.send(shortcut);
         }
+    }
+
+    /// Opt in (or out) of requiring a non-modifier press to trigger a modifier+main shortcut.
+    pub fn set_trigger_on_main(&self, enabled: bool) {
+        self.trigger_on_main.store(enabled, Ordering::Relaxed);
     }
 
     pub fn stop(self) {}

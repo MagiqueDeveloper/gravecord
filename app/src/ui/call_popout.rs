@@ -71,7 +71,7 @@ impl Render for Popout {
             .relative()
             .size_full()
             .bg(rgb(0x000000))
-            .on_key_down(move |event: &gpui::KeyDownEvent, window, cx| {
+            .capture_key_down(move |event: &gpui::KeyDownEvent, window, cx| {
                 if event.keystroke.key == "escape" {
                     // Full Screen here is the element fullscreen of this window's document (module 540462,
                     // `currentDocument`): the browser takes Escape to leave it before anything in the page.

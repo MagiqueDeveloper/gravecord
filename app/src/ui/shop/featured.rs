@@ -214,8 +214,8 @@ impl Root {
         }
         let app_id = application_id.to_owned();
         let storefront = self.shop.storefronts.get(application_id).cloned();
-        let bg_img = background_image_url.and_then(|u| self.shop_img(u));
-        let logo_img = logo_url.and_then(|u| self.shop_img(u));
+        let bg_img = background_image_url.and_then(|u| self.shop_img_box(u, section, 280.));
+        let logo_img = logo_url.and_then(|u| self.shop_img_box(u, 220., 32.));
         let parsed_grad = (gradient_colors.len() >= 2)
             .then(|| {
                 let parse_hex = |s: &str| -> Option<gpui::Rgba> {
@@ -268,7 +268,7 @@ impl Root {
                 let art = listing
                     .and_then(|l| l.card_image.as_deref())
                     .map(|asset| super::game_shop::asset_url(application_id, asset, 512))
-                    .and_then(|u| self.shop_img(&u));
+                    .and_then(|u| self.shop_img_box(&u, 280., 164.));
                 let open_app = app_id.clone();
                 div()
                     .id(SharedString::from(format!("shop-sl-promo-sku-{i}-{sku}")))
@@ -1125,7 +1125,7 @@ impl Root {
         section: f32,
     ) -> AnyElement {
         let art = self.shop_cover_at(banner, section, 141., (0., 0.5));
-        let logo = logo.and_then(|url| self.shop_img(url));
+        let logo = logo.and_then(|url| self.shop_img_box(url, 96., 96.));
         div()
             .parity("shop-wide-banner")
             .relative()

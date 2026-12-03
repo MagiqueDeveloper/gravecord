@@ -212,6 +212,7 @@ impl Root {
 
     /// Files picked from the panel's attach button join the panel's composer.
     fn pick_thread_files(&mut self, cx: &mut Context<Self>) {
+        let target_thread = self.thread_side.as_ref().map(|side| side.thread);
         let picked = super::native_dialog::open_paths(
             gpui::PathPromptOptions {
                 files: true,
@@ -224,7 +225,13 @@ impl Root {
         );
         cx.spawn(async move |this, cx| {
             if let Ok(Ok(Some(paths))) = picked.await {
-                let _ = this.update(cx, |this, cx| this.attach_thread_files(paths, cx));
+                let _ = this.update(cx, |this, cx| {
+                    if target_thread.is_some()
+                        && this.thread_side.as_ref().map(|side| side.thread) == target_thread
+                    {
+                        this.attach_thread_files(paths, cx);
+                    }
+                });
             }
         })
         .detach();
@@ -236,6 +243,7 @@ impl Root {
         paths: Vec<std::path::PathBuf>,
         cx: &mut Context<Self>,
     ) {
+        self.sync_channel_attachments();
         let Some(side) = self
             .thread_side
             .as_mut()

@@ -2021,6 +2021,7 @@ dependencies = [
  "objc2-app-kit 0.3.2",
  "objc2-foundation 0.3.2",
  "regex",
+ "serde",
  "serde_json",
  "windows-sys 0.61.2",
 ]
@@ -3912,7 +3913,7 @@ dependencies = [
 
 [[package]]
 name = "gravecord"
-version = "0.3.3"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "base64 0.22.1",

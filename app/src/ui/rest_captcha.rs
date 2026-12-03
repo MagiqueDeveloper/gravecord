@@ -14,6 +14,9 @@ pub(super) enum CaptchaContext {
     QuestClaim { quest_id: String },
     QuestBountyClaim { bounty_id: String },
     QuestEnroll { quest_id: String },
+    ShopPurchase,
+    NitroPurchase,
+    BoostPurchase,
 }
 
 #[derive(Clone, Debug)]
@@ -22,6 +25,7 @@ pub(super) struct PendingRestRequest {
     pub method: reqwest::Method,
     pub route: String,
     pub body: Option<Value>,
+    pub rest_context: Option<Value>,
     pub context: CaptchaContext,
 }
 
@@ -65,13 +69,69 @@ fn first_nested_error_message(value: &Value) -> Option<String> {
     }
 }
 
+/// Returns the warning banner text when a previous browser CAPTCHA token was rejected.
+pub(super) fn invalid_retry_note(invalid_retry: bool) -> Option<String> {
+    invalid_retry.then(|| "Verification was not accepted. Please try again in your browser.".to_owned())
+}
+
+/// Extracts the first human-readable message from an un-nested `oldFormErrors` flat body (`{"field": ["msg"]}`).
+pub(crate) fn extract_flat_field_error(body: &Value) -> Option<String> {
+    let map = body.as_object()?;
+    let mut keys: Vec<&str> = map.keys().map(String::as_str).collect();
+    keys.sort_unstable();
+    for key in keys {
+        if matches!(
+            key,
+            "code"
+                | "retry_after"
+                | "global"
+                | "payment_id"
+                | "captcha_service"
+                | "captcha_sitekey"
+                | "captcha_rqdata"
+                | "captcha_rqtoken"
+                | "captcha_session_id"
+                | "should_serve_invisible"
+                | "captcha_key"
+        ) {
+            continue;
+        }
+        let val = &map[key];
+        if let Some(arr) = val.as_array()
+            && let Some(first) = arr.first().and_then(Value::as_str).filter(|s| !s.is_empty())
+        {
+            return Some(if key == "_misc" || first.contains(' ') {
+                first.to_owned()
+            } else {
+                format!("{key}: {first}")
+            });
+        }
+        if val.is_object()
+            && let Some(msg) = first_nested_error_message(val)
+        {
+            return Some(msg);
+        }
+    }
+    None
+}
+
 /// Extracts a human-readable REST failure message from `Request::Rest`'s wrapper envelope.
 pub(super) fn extract_rest_error_message(wrapper: &Value, fallback: &str) -> String {
     let payload = &wrapper["body"];
-    if let Some(msg) = payload["message"].as_str().filter(|s| !s.is_empty()) {
+    let top_msg = payload["message"].as_str().filter(|s| !s.is_empty());
+    let nested = first_nested_error_message(&payload["errors"]);
+    if top_msg == Some("Invalid Form Body")
+        && let Some(msg) = nested
+    {
+        return msg;
+    }
+    if let Some(msg) = top_msg {
         return msg.to_owned();
     }
-    if let Some(msg) = first_nested_error_message(&payload["errors"]) {
+    if let Some(msg) = nested {
+        return msg;
+    }
+    if let Some(msg) = extract_flat_field_error(payload) {
         return msg;
     }
     let status = wrapper["status"].as_u64().unwrap_or(0);
@@ -161,6 +221,7 @@ impl Root {
                         route: state.pending.route,
                         body: state.pending.body,
                         captcha,
+                        context: state.pending.rest_context,
                     });
                     cx.notify();
                     return false;
@@ -244,8 +305,36 @@ impl Root {
             CaptchaContext::QuestEnroll { quest_id } => {
                 self.quests.pending_enrolls.remove(quest_id);
             }
+            CaptchaContext::ShopPurchase => {
+                if let Some(checkout) = self.shop.fiat_checkout.as_mut() {
+                    checkout.submitting = false;
+                    checkout.last_purchase_request = None;
+                }
+            }
+            CaptchaContext::NitroPurchase => {
+                if let Some(purchase) = self.nitro.purchase.as_mut() {
+                    purchase.submitting = false;
+                    purchase.last_submit_request = None;
+                }
+            }
+            CaptchaContext::BoostPurchase => {
+                if let Some(modal) = self.boost_purchase.as_mut() {
+                    modal.submitting = false;
+                    modal.last_submit_request = None;
+                }
+            }
         }
         true
+    }
+
+    pub(super) fn cancel_rest_captcha_if(&mut self, context: &CaptchaContext) {
+        if self
+            .rest_captcha
+            .as_ref()
+            .is_some_and(|state| &state.pending.context == context)
+        {
+            self.cancel_rest_captcha_silent();
+        }
     }
 
     pub(super) fn cancel_rest_captcha(&mut self, cx: &mut Context<Self>) -> bool {
@@ -403,7 +492,7 @@ impl Root {
                             ),
                     ),
             )
-            .with_priority(4)
+            .with_priority(10)
             .into_any_element(),
         )
     }
@@ -499,6 +588,16 @@ mod tests {
         assert_eq!(
             extract_rest_error_message(&code_only, "Fallback"),
             "Fallback (HTTP 403, code 50001)"
+        );
+
+        let flat_field = json!({
+            "ok": false,
+            "status": 400,
+            "body": { "expected_amount": ["Expected amount does not match."] }
+        });
+        assert_eq!(
+            extract_rest_error_message(&flat_field, "Fallback"),
+            "Expected amount does not match."
         );
 
         let transport = json!({ "ok": false, "status": 0, "body": null });

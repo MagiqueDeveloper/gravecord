@@ -1312,6 +1312,9 @@ impl Root {
         if window.is_fullscreen() != self.vv.fullscreen {
             window.toggle_fullscreen();
         }
+        if self.vv.fullscreen {
+            window.focus(&self.focus, cx);
+        }
         cx.notify();
     }
 
@@ -5142,6 +5145,9 @@ impl Root {
     /// The first row of a voice channel's chat: "Welcome to General!".
     /// Whether the call view or Stage view currently shows the docked chat.
     pub(super) fn voice_chat_docked(&self) -> bool {
+        if self.vv.fullscreen && self.call.is_some() {
+            return false;
+        }
         let in_voice = self.voice_view_open()
             && self.channel.is_some_and(|ch| {
                 let popped_here = self

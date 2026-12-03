@@ -26,6 +26,20 @@ pub(crate) fn start(root: &Entity<Root>, cx: &mut App) {
     .detach();
 }
 
+/// Combined cache threshold (128 MiB across decoded + encoded UI caches) where off-screen encoded eviction
+/// switches to tighter limits instead of waiting for `Images` alone to exceed 128 MiB.
+const COMBINED_PRESSURE_BYTES: usize = 128 * 1024 * 1024;
+const PRESSURE_ENCODED_BUDGET: usize = 48 * 1024 * 1024;
+const PRESSURE_ENCODED_SOFT: usize = 32 * 1024 * 1024;
+const PRESSURE_ENCODED_IDLE_MS: u64 = 180_000;
+const PRESSURE_ENCODED_RECENT_MS: u64 = 30_000;
+/// Shop preview images idle off-screen while the Shop is closed expire after 60s (reloaded from shop-art disk cache).
+const SHOP_CLOSED_IDLE_MS: u64 = 60_000;
+const FETCHED_TOTAL_THRESHOLD: usize = 256;
+const FETCHED_PROFILE_CAP: usize = 128;
+const FETCHED_ACTIVITY_CAP: usize = 150;
+const FETCHED_PINS_CAP: usize = 32;
+
 /// Keeps the newest [`KEEP_MESSAGES`] of a list that is over [`MESSAGE_LIMIT`], oldest first as the store keeps them.
 /// Whether it shortened the list.
 #[cfg(test)]
@@ -38,6 +52,21 @@ fn keep_newest<T>(messages: &mut Vec<T>) -> bool {
 }
 
 impl Root {
+    fn combined_media_bytes(&self) -> usize {
+        super::image_cache::used_bytes()
+            + self.images.encoded_bytes()
+            + self.gif_tiles.borrow().decoded_used()
+            + self.member_avatars.borrow().tracked_bytes()
+            + {
+                let pe = self.profile_effects.borrow();
+                pe.decoded_bytes() + pe.encoded_bytes()
+            }
+            + {
+                let sp = self.sticker_ui.player.borrow();
+                sp.total_bytes() + sp.encoded_bytes()
+            }
+    }
+
     /// Releases what the surfaces hold that no view is using.
     fn trim_memory(&mut self) {
         let now = Instant::now();
@@ -52,10 +81,52 @@ impl Root {
                 protected.insert(image_id);
             }
         }
-        for key in self.images.evict(super::image_retry::now_ms(), &protected) {
+        let shop_idle = (!self.shop_active()).then_some(SHOP_CLOSED_IDLE_MS);
+        let under_pressure = self.combined_media_bytes() > COMBINED_PRESSURE_BYTES;
+        let dropped = if under_pressure {
+            self.images.evict_with_shop_idle(
+                super::image_retry::now_ms(),
+                &protected,
+                PRESSURE_ENCODED_BUDGET,
+                PRESSURE_ENCODED_SOFT,
+                PRESSURE_ENCODED_IDLE_MS,
+                PRESSURE_ENCODED_RECENT_MS,
+                shop_idle,
+            )
+        } else {
+            self.images.evict_with_shop_idle(
+                super::image_retry::now_ms(),
+                &protected,
+                super::image_retry::ENCODED_BUDGET,
+                super::image_retry::ENCODED_BUDGET * 3 / 4,
+                super::image_retry::ENCODED_IDLE_MS,
+                super::image_retry::ENCODED_RECENT_MS,
+                shop_idle,
+            )
+        };
+        for key in dropped {
             self.requested.remove(&key);
         }
         self.truncate_closed_channels();
+        self.prune_ephemeral_fetched();
+    }
+
+    fn prune_ephemeral_fetched(&mut self) {
+        let keep_users = [
+            self.stores.current_user.as_ref().map(|user| user.id),
+            self.profile.as_ref().map(|profile| profile.user),
+            self.full_profile.as_ref().map(|profile| profile.user),
+            self.current_dm()
+                .and_then(|channel| self.stores.dm_recipient(channel))
+                .map(|user| user.id),
+        ];
+        prune_ephemeral_keys(
+            &mut self.fetched,
+            &mut self.requested,
+            &keep_users,
+            self.channel,
+            self.game_profile.is_some(),
+        );
     }
 
     /// A channel that is not open and holds more than [`MESSAGE_LIMIT`] messages keeps its newest
@@ -72,6 +143,63 @@ impl Root {
                     .truncate_top(messages, KEEP_MESSAGES);
             }
         }
+    }
+}
+
+fn prune_ephemeral_keys(
+    fetched: &mut std::collections::HashMap<String, serde_json::Value>,
+    requested: &mut std::collections::HashSet<String>,
+    keep_users: &[Option<dc_state::Id>],
+    open_channel: Option<dc_state::Id>,
+    keep_game_profiles: bool,
+) {
+    if fetched.len() <= FETCHED_TOTAL_THRESHOLD {
+        return;
+    }
+    let (mut profiles, mut games, mut apps, mut pins) = (0usize, 0usize, 0usize, 0usize);
+    for key in fetched.keys() {
+        if key.starts_with("profile:") {
+            profiles += 1;
+        } else if key.starts_with("game-profile:") {
+            games += 1;
+        } else if key.starts_with("presence-app:") {
+            apps += 1;
+        } else if key.starts_with("pins:") {
+            pins += 1;
+        }
+    }
+    let drop_profiles = profiles > FETCHED_PROFILE_CAP;
+    let drop_games = !keep_game_profiles && games > FETCHED_ACTIVITY_CAP;
+    let drop_apps = apps > FETCHED_ACTIVITY_CAP;
+    let drop_pins = pins > FETCHED_PINS_CAP;
+    if !drop_profiles && !drop_games && !drop_apps && !drop_pins {
+        return;
+    }
+
+    let mut gone = Vec::new();
+    for key in fetched.keys() {
+        if drop_profiles && let Some(rest) = key.strip_prefix("profile:") {
+            let id = rest
+                .split(':')
+                .next()
+                .and_then(|s| s.parse::<dc_state::Id>().ok());
+            if !id.is_some_and(|id| keep_users.iter().flatten().any(|kept| *kept == id)) {
+                gone.push(key.clone());
+            }
+        } else if (drop_games && key.starts_with("game-profile:"))
+            || (drop_apps && key.starts_with("presence-app:"))
+        {
+            gone.push(key.clone());
+        } else if drop_pins && let Some(rest) = key.strip_prefix("pins:") {
+            let id = rest.parse::<dc_state::Id>().ok();
+            if id != open_channel {
+                gone.push(key.clone());
+            }
+        }
+    }
+    for key in gone {
+        fetched.remove(&key);
+        requested.remove(&key);
     }
 }
 
@@ -93,5 +221,32 @@ mod tests {
         let mut list: Vec<u32> = (0..MESSAGE_LIMIT as u32).collect();
         assert!(!keep_newest(&mut list));
         assert_eq!(list.len(), MESSAGE_LIMIT);
+    }
+
+    #[test]
+    fn ephemeral_fetched_prunes_excess_while_keeping_active_entries() {
+        let mut fetched = std::collections::HashMap::new();
+        let mut requested = std::collections::HashSet::new();
+        for i in 1..=200u64 {
+            let k = format!("profile:{i}");
+            fetched.insert(k.clone(), serde_json::json!({}));
+            requested.insert(k);
+        }
+        for i in 1..=160u64 {
+            let k = format!("game-profile:{i}");
+            fetched.insert(k.clone(), serde_json::json!([]));
+            requested.insert(k);
+        }
+        fetched.insert("pins:42".to_owned(), serde_json::json!([]));
+        for i in 1..=40u64 {
+            fetched.insert(format!("pins:{}", 100 + i), serde_json::json!([]));
+        }
+        prune_ephemeral_keys(&mut fetched, &mut requested, &[Some(7)], Some(42), false);
+        assert!(fetched.contains_key("profile:7"));
+        assert!(!fetched.contains_key("profile:8"));
+        assert!(!fetched.contains_key("game-profile:1"));
+        assert!(!requested.contains("game-profile:1"));
+        assert!(fetched.contains_key("pins:42"));
+        assert!(!fetched.contains_key("pins:101"));
     }
 }

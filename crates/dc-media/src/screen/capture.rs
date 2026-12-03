@@ -46,7 +46,7 @@ use windows::{
     core::{IInspectable, Interface},
 };
 
-const FRAME_POOL_LIMIT: usize = 4;
+const FRAME_POOL_LIMIT: usize = 2;
 const POOL_BUFFERS: i32 = 3;
 
 struct ClosingFrame(Option<windows::Graphics::Capture::Direct3D11CaptureFrame>);

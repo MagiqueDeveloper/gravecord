@@ -6,7 +6,7 @@
 
 use super::motion::{self, Transitions as _};
 use super::tooltip::{Side, Tip};
-use super::{Root, avatar_source, color, editor_style, icon, status_dot, status_label};
+use super::{Root, avatar_source, color, editor_style, icon, status_label};
 use crate::editor::{Editor, EditorEvent};
 use crate::net::Request;
 use crate::parity::Parity;
@@ -570,8 +570,6 @@ impl Root {
         probe: bool,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let (avatar_key, _) = avatar_source(user);
-        let avatar = self.images.get(&avatar_key).cloned();
         if let Some((key, url)) = missing_person_avatar(user, &self.images) {
             self.want_image(key, url, cx);
         }
@@ -769,26 +767,27 @@ impl Root {
                             this.open_full_profile(id, window, cx)
                         }))
                     })
-                    .child({
-                        let picture = self
-                            .live_avatar(user, 32., self.avatar_hovered(&group), cx)
-                            .or_else(|| {
-                                avatar.map(|image| {
-                                    img(image).size(px(32.)).rounded_full().into_any_element()
-                                })
-                            });
-                        let loading_avatar = picture.is_none();
-                        div()
-                            .relative()
-                            .size(px(32.))
-                            .when(loading_avatar, |this| {
-                                this.rounded_full().bg(color("--background-mod-subtle"))
-                            })
-                            .children(picture)
-                            .when(kind == RELATIONSHIP_FRIEND, |this| {
-                                this.child(status_dot(&status, "--background-base-lower"))
-                            })
-                    })
+                    .child(self.decorated_avatar_custom(
+                        user,
+                        super::member_avatars::AvatarOptions {
+                            guild: None,
+                            status: if kind == RELATIONSHIP_FRIEND {
+                                &status
+                            } else {
+                                super::member_avatars::HIDDEN_STATUS
+                            },
+                            size: super::member_avatars::Size::Member,
+                            probe: false,
+                            hovered: self.avatar_hovered(&group),
+                            only_animate_decoration_on_hover: true,
+                            typing: false,
+                            avatar_override: None,
+                            decoration_override: None,
+                            speaking_ring: None,
+                            tile_scope: "friend-row",
+                        },
+                        cx,
+                    ))
                     .child(
                         div()
                             .ml(px(12.))

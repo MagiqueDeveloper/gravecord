@@ -762,11 +762,27 @@ impl Root {
             }
             self.stores.users.insert(me_id, user.clone());
         }
-        if let (Some(guild_id), Some(nick)) = (guild, &pending.nickname)
+        if let Some(guild_id) = guild
             && let Some(mut member) = self.stores.members.get(guild_id, me_id).cloned()
         {
-            member.nick = nick.clone();
-            self.stores.members.upsert(guild_id, member);
+            let mut dirty = false;
+            if let Some(nick) = &pending.nickname {
+                member.nick = nick.clone();
+                dirty = true;
+            }
+            if let Some(decoration) = &pending.avatar_decoration {
+                member.avatar_decoration = decoration.map(|sku_id| {
+                    dc_state::collectibles::AvatarDecoration {
+                        sku_id,
+                        asset: None,
+                        expires_at: None,
+                    }
+                });
+                dirty = true;
+            }
+            if dirty {
+                self.stores.members.upsert(guild_id, member);
+            }
         }
 
         for key in [format!("profile:{me_id}"), format!("{FETCH_PREFIX}profile")] {
@@ -876,6 +892,14 @@ impl Root {
                     expires_at: None,
                 })
             });
+        } else if let Some(guild) = open.guild
+            && let Some(member_deco) = self
+                .stores
+                .members
+                .get(guild, user.id)
+                .and_then(|member| member.avatar_decoration.clone())
+        {
+            user.avatar_decoration = Some(Box::new(member_deco));
         }
         if let Some(plate) = &open.pending.nameplate {
             user.nameplate = plate.map(|sku_id| dc_state::collectibles::Nameplate {
@@ -1682,10 +1706,9 @@ impl Root {
             self.request_image(url.clone(), url);
         }
         if let Some(decoration) = user.avatar_decoration.as_deref() {
-            self.request_image(
-                format!("avatar-decoration:{}", decoration.sku_id),
-                decoration.static_url(),
-            );
+            let side = super::cdn::side_for(144., self.ui_scale.get());
+            self.decoration_static_image_sync(decoration, side);
+            self.decoration_animated_image_sync(decoration, side, true);
         }
     }
 }

@@ -622,7 +622,10 @@ impl Root {
                             let _ = updates.send(Update::ClipSaveKey);
                         }
                     }) {
-                        Ok(hook) => self.clips.engine.hook = Some(hook),
+                        Ok(hook) => {
+                            hook.set_trigger_on_main(true);
+                            self.clips.engine.hook = Some(hook);
+                        }
                         Err(error) => tracing::warn!("clip keybind hook not started: {error}"),
                     }
                 }

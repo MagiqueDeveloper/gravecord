@@ -213,6 +213,11 @@ impl Hook {
         let _ = hide;
     }
 
+    /// Opt in (or out) of requiring a non-modifier press to trigger a modifier+main shortcut.
+    pub fn set_trigger_on_main(&self, enabled: bool) {
+        lock(&self.entry.matcher).set_trigger_on_main(enabled);
+    }
+
     /// The trigger the desktop bound, in its own words (`Ctrl+Alt+M`), once it has; on X11 none.
     pub fn trigger_description(&self) -> Option<String> {
         lock(&self.entry.given).clone()

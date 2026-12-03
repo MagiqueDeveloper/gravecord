@@ -128,6 +128,8 @@ pub struct Piece {
     pub gradient: Option<dc_state::RoleColors>,
     /// WigglyText per-character wave (`style`, `intensity`, `glyph_index`).
     pub wiggle: Option<(u8, f32, usize)>,
+    /// Optional search-match background highlight painted behind the glyphs and beneath selection.
+    pub highlight: Option<Hsla>,
 }
 
 impl Piece {
@@ -148,14 +150,40 @@ pub struct Position {
     pub offset: usize,
 }
 
-fn document_key((message, block): (u64, u32)) -> (u64, u64) {
+pub const PINNED_BLOCK_OFFSET: u32 = 0x1000_0000;
+pub const SEARCH_BLOCK_OFFSET: u32 = 0x2000_0000;
+const CARD_BLOCK_SHIFT: u32 = 14;
+const MAX_SCOPED_CARD: usize = 16_383;
+
+/// Computes a non-overlapping block offset for a card inside a scoped popout or pane (`PINNED_BLOCK_OFFSET` or
+/// `SEARCH_BLOCK_OFFSET`) so adjacent cards stay ordered top-to-bottom and never collide with timeline messages.
+pub fn scoped_block_offset(scope_base: u32, card_index: usize) -> u32 {
+    scope_base + ((card_index.min(MAX_SCOPED_CARD) as u32) << CARD_BLOCK_SHIFT)
+}
+
+/// Identifies the selection surface a block key belongs to: `0` main timeline, `1` pins popout, `2` search pane.
+pub fn block_scope(block: u32) -> u8 {
+    if (PINNED_BLOCK_OFFSET..SEARCH_BLOCK_OFFSET).contains(&block) {
+        1
+    } else if (SEARCH_BLOCK_OFFSET..COMPACT_TIMESTAMP_BLOCK).contains(&block) {
+        2
+    } else {
+        0
+    }
+}
+
+fn document_key((message, block): (u64, u32)) -> (u8, u64, u64) {
+    let scope = block_scope(block);
+    if scope != 0 {
+        return (scope, u64::from(block), message);
+    }
     let index = match block {
         COMPACT_TIMESTAMP_BLOCK => 0,
         AUTHOR_BLOCK => 1,
         TIMESTAMP_BLOCK => 2,
         _ => u64::from(block) + 3,
     };
-    (message, index)
+    (0, message, index)
 }
 
 impl Ord for Position {
@@ -369,10 +397,14 @@ impl Selection {
             return false;
         }
         let has_current = self.blocks.values().any(|block| block.epoch == self.epoch);
+        let anchor_scope = self.anchor.map(|anchor| block_scope(anchor.key.1));
         let mut active: Vec<((u64, u32), &SelectableBlock)> = self
             .blocks
             .iter()
-            .filter(|(_, block)| !has_current || block.epoch == self.epoch)
+            .filter(|(key, block)| {
+                (!has_current || block.epoch == self.epoch)
+                    && anchor_scope.is_none_or(|scope| block_scope(key.1) == scope)
+            })
             .map(|(key, block)| (*key, block))
             .collect();
         if active.is_empty() {
@@ -482,6 +514,10 @@ impl Selection {
     /// The selected bytes of one block of `length` bytes.
     pub fn range_in(&self, key: (u64, u32), length: usize) -> Option<(usize, usize)> {
         let (start, end) = self.range()?;
+        let scope = block_scope(key.1);
+        if scope != block_scope(start.key.1) || scope != block_scope(end.key.1) {
+            return None;
+        }
         if document_key(key) < document_key(start.key) || document_key(key) > document_key(end.key)
         {
             return None;
@@ -489,6 +525,62 @@ impl Selection {
         let from = if key == start.key { start.offset } else { 0 };
         let to = if key == end.key { end.offset } else { length };
         (from < to).then_some((from, to.min(length)))
+    }
+
+    /// Extracts selected text directly from registered `blocks` (used for pins, search results, embeds, and forwarded blocks).
+    pub fn selected_blocks_text(&self) -> String {
+        let Some((start, end)) = self.range() else {
+            return String::new();
+        };
+        let scope = block_scope(start.key.1);
+        if scope != block_scope(end.key.1) {
+            return String::new();
+        }
+        let mut selected: Vec<((u64, u32), String)> = self
+            .blocks
+            .iter()
+            .filter_map(|(&key, block)| {
+                let (from, to) = self.range_in(key, block.text.len())?;
+                let from = floor_char_boundary(&block.text, from);
+                let to = floor_char_boundary(&block.text, to);
+                (from < to).then(|| (key, block.text[from..to].to_owned()))
+            })
+            .collect();
+        selected.sort_by_key(|(key, _)| document_key(*key));
+
+        let mut lines: Vec<String> = Vec::new();
+        let mut header_message: Option<u64> = None;
+        let mut header_parts: Vec<String> = Vec::new();
+        let flush_header =
+            |header_message: &mut Option<u64>, header_parts: &mut Vec<String>, lines: &mut Vec<String>| {
+                if !header_parts.is_empty() {
+                    lines.push(header_parts.join(" "));
+                    header_parts.clear();
+                }
+                *header_message = None;
+            };
+        for ((message_id, block_id), slice) in selected {
+            let is_header = matches!(
+                block_id,
+                COMPACT_TIMESTAMP_BLOCK | AUTHOR_BLOCK | TIMESTAMP_BLOCK
+            );
+            if is_header {
+                if header_message != Some(message_id) {
+                    flush_header(&mut header_message, &mut header_parts, &mut lines);
+                    header_message = Some(message_id);
+                }
+                if !slice.is_empty() {
+                    header_parts.push(slice);
+                }
+            } else {
+                flush_header(&mut header_message, &mut header_parts, &mut lines);
+                if !slice.is_empty() {
+                    lines.push(slice);
+                }
+            }
+        }
+        flush_header(&mut header_message, &mut header_parts, &mut lines);
+        lines.join("\n")
     }
 }
 
@@ -1828,6 +1920,19 @@ impl Element for Inline {
             }
             self.listen(bounds, hitbox, window);
         }
+        {
+            let laid = self.laid.borrow();
+            for fragment in &laid.fragments {
+                if let Some(highlight) = self.pieces[fragment.piece].highlight {
+                    let top = bounds.origin.y + self.line_height * fragment.line as f32;
+                    let left = bounds.origin.x + fragment.x;
+                    window.paint_quad(fill(
+                        Bounds::new(point(left, top), size(fragment.width, self.line_height)),
+                        highlight,
+                    ));
+                }
+            }
+        }
         self.paint_selection(bounds, window);
         let laid = self.laid.borrow();
         // Plain text of different sizes shares a baseline, set by the line's largest text, as inline boxes do.
@@ -2008,7 +2113,7 @@ impl Element for Inline {
                 let sliding = piece.hover.is_some()
                     && crate::ui::motion::hovered(hover_key(piece, fragment))
                     && !crate::ui::motion::reduced();
-                if sliding {
+                if sliding && (window.is_window_active() || cfg!(feature = "capture")) {
                     window.request_animation_frame();
                 }
                 let text = fragment.shaped.text.as_ref();
@@ -2041,7 +2146,9 @@ impl Element for Inline {
                 && !crate::ui::motion::reduced()
                 && let Some(style) = crate::plugins::wiggly_text::WiggleStyle::from_code(code)
             {
-                window.request_animation_frame();
+                if window.is_window_active() || cfg!(feature = "capture") {
+                    window.request_animation_frame();
+                }
                 let time_secs = (crate::ui::motion::now() / 1000.0) as f32;
                 let (dx, dy) =
                     crate::plugins::wiggly_text::glyph_offset(style, amp, time_secs, glyph_idx);
@@ -2968,6 +3075,7 @@ mod tests {
                 hover_underline: false,
                 gradient: None,
                 wiggle: None,
+                highlight: None,
             },
             Piece {
                 text: " ".into(),
@@ -2982,6 +3090,7 @@ mod tests {
                 hover_underline: false,
                 gradient: None,
                 wiggle: None,
+                highlight: None,
             },
         ];
         let bidi = Rc::new(Bidi::new("مرحبا ", true).unwrap());
@@ -3053,6 +3162,89 @@ mod tests {
             Some(Position {
                 key: (10, 0),
                 offset: 5,
+            })
+        );
+    }
+
+    #[test]
+    fn selected_blocks_text_extracts_scoped_cards_top_to_bottom_and_clamps_utf8() {
+        use super::{PINNED_BLOCK_OFFSET, SEARCH_BLOCK_OFFSET, scoped_block_offset};
+        use gpui::{Bounds, point, size};
+        use std::rc::Rc;
+
+        let mut sel = Selection::default();
+        sel.begin_frame();
+        let bounds = |y: f32| Bounds::new(point(px(20.), px(y)), size(px(240.), px(20.)));
+        let chat_key = (500, 0);
+        let pin0_key = (200, scoped_block_offset(PINNED_BLOCK_OFFSET, 0));
+        let pin1_line0 = (900, scoped_block_offset(PINNED_BLOCK_OFFSET, 1));
+        let pin1_line1 = (900, scoped_block_offset(PINNED_BLOCK_OFFSET, 1) + 1);
+        let search_key = (500, scoped_block_offset(SEARCH_BLOCK_OFFSET, 0));
+
+        sel.register_block(chat_key, bounds(100.), px(20.), None, Rc::new("timeline text".to_owned()));
+        sel.register_block(pin0_key, bounds(20.), px(20.), None, Rc::new("Alpha İstanbul".to_owned()));
+        sel.register_block(pin1_line0, bounds(44.), px(20.), None, Rc::new("Second card".to_owned()));
+        sel.register_block(pin1_line1, bounds(64.), px(20.), None, Rc::new("Third line".to_owned()));
+        sel.register_block(search_key, bounds(140.), px(20.), None, Rc::new("search result".to_owned()));
+
+        // Intentionally pick byte offset 7 inside 2-byte UTF-8 'İ' (at byte 6..8) in "Alpha İstanbul".
+        sel.select_range(
+            Position { key: pin0_key, offset: 7 },
+            Position { key: pin1_line1, offset: 5 },
+        );
+
+        assert_eq!(sel.range_in(chat_key, 13), None);
+        assert_eq!(sel.range_in(search_key, 13), None);
+        assert_eq!(
+            sel.selected_blocks_text(),
+            "İstanbul\nSecond card\nThird"
+        );
+    }
+
+    #[test]
+    fn drag_to_point_stays_within_anchor_scope() {
+        use super::{PINNED_BLOCK_OFFSET, scoped_block_offset};
+        use gpui::{Bounds, point, size};
+        use std::rc::Rc;
+
+        let mut sel = Selection::default();
+        sel.begin_frame();
+        let pin0_key = (10, scoped_block_offset(PINNED_BLOCK_OFFSET, 0));
+        let pin1_key = (11, scoped_block_offset(PINNED_BLOCK_OFFSET, 1));
+        let chat_key = (12, 0);
+
+        sel.register_block(
+            pin0_key,
+            Bounds::new(point(px(20.), px(10.)), size(px(120.), px(20.))),
+            px(20.),
+            None,
+            Rc::new("pin one".to_owned()),
+        );
+        sel.register_block(
+            pin1_key,
+            Bounds::new(point(px(20.), px(34.)), size(px(120.), px(20.))),
+            px(20.),
+            None,
+            Rc::new("pin two".to_owned()),
+        );
+        sel.register_block(
+            chat_key,
+            Bounds::new(point(px(20.), px(200.)), size(px(120.), px(20.))),
+            px(20.),
+            None,
+            Rc::new("main chat".to_owned()),
+        );
+
+        sel.begin(Position {
+            key: pin0_key,
+            offset: 0,
+        });
+        assert!(sel.drag_to_point(point(px(80.), px(210.))));
+        assert_eq!(
+            sel.head,
+            Some(Position {
+                key: pin1_key,
+                offset: "pin two".len(),
             })
         );
     }

@@ -276,7 +276,18 @@ impl Root {
             let decorations: Vec<(String, String)> = [self.guild, None]
                 .into_iter()
                 .filter_map(|guild| self.equipped_decoration_in(&known, guild))
-                .map(|deco| (format!("avatar-decoration:{}", deco.sku_id), deco.static_url()))
+                .flat_map(|deco| {
+                    [
+                        (
+                            super::member_avatars::decoration_static_key(deco),
+                            deco.static_url(),
+                        ),
+                        (
+                            super::member_avatars::decoration_animated_key(deco),
+                            deco.animated_url(),
+                        ),
+                    ]
+                })
                 .collect();
             for (key, url) in decorations {
                 self.request_image(key, url);
@@ -1114,6 +1125,7 @@ pub(super) fn status_text(prompt: &str, muted: Rgba) -> impl IntoElement {
             hover_underline: false,
             gradient: None,
             wiggle: None,
+            highlight: None,
         };
     div().w(px(155.)).child(
         crate::inline::inline(

@@ -586,13 +586,19 @@ impl Root {
     }
 
     /// The game's application icon (`getApplicationIconURL`, 40 px), once `/applications/public` and the picture
-    /// have arrived.
+    /// have arrived. Also checks cached `app-icon:{id}` fetched by activity/profile views.
     pub(in crate::ui) fn overlay_game_icon(
         &self,
         id: Option<&str>,
     ) -> Option<std::sync::Arc<gpui::Image>> {
-        let url = game_icon_url(id?, self.fetched.get(&format!("presence-app:{}", id?))?)?;
-        self.images.get(&url).cloned()
+        let id = id?;
+        if let Some(body) = self.fetched.get(&format!("presence-app:{id}"))
+            && let Some(url) = game_icon_url(id, body)
+            && let Some(image) = self.images.get(&url)
+        {
+            return Some(image.clone());
+        }
+        self.images.get(&format!("app-icon:{id}")).cloned()
     }
 
     /// Asks for what [`Self::overlay_game_icon`] reads (the application, then its picture), each once.
@@ -602,11 +608,7 @@ impl Root {
         }
         let key = format!("presence-app:{id}");
         if !self.fetched.contains_key(&key) {
-            self.fetched.insert(key.clone(), Value::Null);
-            let _ = self.requests.send(crate::net::Request::Fetch {
-                key,
-                route: format!("/applications/public?application_ids={id}"),
-            });
+            self.request_presence_apps_batch(&[id.to_owned()]);
             return;
         }
         if let Some(url) = self

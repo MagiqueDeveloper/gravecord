@@ -35,6 +35,10 @@ impl Hook {
         let _ = hide;
     }
 
+    pub fn set_trigger_on_main(&self, enabled: bool) {
+        let _ = enabled;
+    }
+
     pub fn trigger_description(&self) -> Option<String> {
         None
     }

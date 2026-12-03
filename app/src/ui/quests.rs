@@ -645,6 +645,7 @@ impl Root {
                                 method: reqwest::Method::POST,
                                 route: req.route,
                                 body: req.body,
+                                rest_context: None,
                                 context: super::rest_captcha::CaptchaContext::QuestEnroll {
                                     quest_id: qid.to_owned(),
                                 },
@@ -781,6 +782,7 @@ impl Root {
                                 method: reqwest::Method::POST,
                                 route: req.route,
                                 body: req.body,
+                                rest_context: None,
                                 context: super::rest_captcha::CaptchaContext::QuestClaim {
                                     quest_id: qid.to_owned(),
                                 },
@@ -864,6 +866,7 @@ impl Root {
                                 method: reqwest::Method::POST,
                                 route: format!("/quests/creatives/{bounty_id}/claim-reward"),
                                 body: Some(req_body),
+                                rest_context: None,
                                 context: super::rest_captcha::CaptchaContext::QuestBountyClaim {
                                     bounty_id: bounty_id.to_owned(),
                                 },

@@ -273,14 +273,10 @@ impl Root {
         let open = self.profile_editor.as_ref().expect("editor is open");
         let open_guild = open.guild;
         let avatar_image = self.profile_editor_avatar_image(user);
-        let decoration_image = user
-            .avatar_decoration
-            .as_deref()
-            .and_then(|decoration| {
-                self.images
-                    .get(&format!("avatar-decoration:{}", decoration.sku_id))
-            })
-            .cloned();
+        let custom_avatar = (open.avatar_image.is_some()
+            || matches!(open.pending.avatar, Some(None)))
+        .then(|| avatar_image.clone())
+        .flatten();
         let banner = banner_color(open, user);
         let effect = open
             .pending
@@ -315,30 +311,17 @@ impl Root {
                 .on_click(
                     cx.listener(|this, _, _, cx| this.profile_editor_pick(Kind::Nameplate, cx)),
                 );
-        let avatar = |decorated: bool| {
-            let mut stack = div().relative().size(px(72.)).rounded_full();
-            stack = stack.child(
-                div()
-                    .size(px(72.))
-                    .rounded_full()
-                    .overflow_hidden()
-                    .children(
-                        avatar_image
-                            .clone()
-                            .map(|image| img(image).size(px(72.)).rounded_full()),
-                    ),
-            );
-            if decorated {
-                stack = stack.children(decoration_image.clone().map(|image| {
-                    div()
-                        .absolute()
-                        .left(px(-7.2))
-                        .top(px(-7.2))
-                        .child(img(image).size(px(86.4)))
-                }));
-            }
-            stack
-        };
+        let plain_avatar = div().relative().size(px(72.)).rounded_full().child(
+            div()
+                .size(px(72.))
+                .rounded_full()
+                .overflow_hidden()
+                .children(
+                    avatar_image
+                        .clone()
+                        .map(|image| img(image).size(px(72.)).rounded_full()),
+                ),
+        );
         // Module 487233's affordance on the tile of module 930349: `deleteButtonWrapper_HhFoZE` 4px from the top and
         // the end, shown on hover (`resetButton_HhFoZE`: always), an `sm` `overlay-secondary` icon button with the
         // trash (Remove) or retry (Reset to Default) icon and that tooltip.
@@ -385,7 +368,7 @@ impl Root {
             .flex()
             .items_center()
             .justify_center()
-            .child(avatar(false))
+            .child(plain_avatar)
             .children(affordance)
             .on_click(cx.listener(|this, _, _, cx| {
                 this.profile_editor_pick_image(super::upload::Target::Avatar, cx);
@@ -438,11 +421,29 @@ impl Root {
         let decoration_tile = tile("profile-editor-tile-decoration", 100., 100.)
             .group("profile-editor-tile-decoration-group")
             .aria_label(deco_a11y)
+            .on_hover(self.avatar_hover("profile-editor-tile-decoration".to_owned(), cx))
             .flex()
             .items_center()
             .justify_center()
             .child(if user.avatar_decoration.is_some() {
-                avatar(true).into_any_element()
+                self.decorated_avatar_custom(
+                    user,
+                    crate::ui::member_avatars::AvatarOptions {
+                        guild: open_guild,
+                        status: crate::ui::member_avatars::HIDDEN_STATUS,
+                        size: crate::ui::member_avatars::Size::PanelTile,
+                        probe: false,
+                        hovered: self.avatar_hovered("profile-editor-tile-decoration"),
+                        only_animate_decoration_on_hover: true,
+                        typing: false,
+                        avatar_override: custom_avatar,
+                        decoration_override: Some(user.avatar_decoration.as_deref()),
+                        speaking_ring: None,
+                        tile_scope: "pedit-panel",
+                    },
+                    cx,
+                )
+                .into_any_element()
             } else {
                 // `emptyPreview_-9W-th`: the avatar dimmed to gray inside a dotted ring 8px outside it.
                 div()
@@ -1010,12 +1011,18 @@ impl Root {
                     .as_ref()
                     .and_then(|user| user.nameplate.as_ref().map(|plate| plate.sku_id)),
             ),
-            Kind::Decoration => open.pending.avatar_decoration.unwrap_or(
-                self.stores
-                    .current_user
-                    .as_ref()
-                    .and_then(|user| user.avatar_decoration.as_deref().map(|d| d.sku_id)),
-            ),
+            Kind::Decoration => open.pending.avatar_decoration.unwrap_or_else(|| {
+                let me = self.stores.current_user.as_ref()?;
+                let member_deco = open.guild.and_then(|guild_id| {
+                    self.stores
+                        .members
+                        .get(guild_id, me.id)
+                        .and_then(|member| member.avatar_decoration.as_ref())
+                });
+                member_deco
+                    .or(me.avatar_decoration.as_deref())
+                    .map(|d| d.sku_id)
+            }),
             Kind::Effect => open
                 .pending
                 .profile_effect

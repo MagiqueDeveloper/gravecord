@@ -582,6 +582,14 @@ pub enum Request {
         route: String,
         body: Option<Value>,
         captcha: dc_http::CaptchaHeaders,
+        context: Option<Value>,
+    },
+    RestWithContext {
+        key: Option<String>,
+        method: reqwest::Method,
+        route: String,
+        body: Option<Value>,
+        context: Value,
     },
     /// Op 31 `REQUEST_SOUNDBOARD_SOUNDS`: the soundboard sounds of these guilds, answered by `SOUNDBOARD_SOUNDS`
     /// dispatches.
@@ -662,11 +670,11 @@ pub(crate) const MESSAGE_PAGE: u32 = dc_state::message_window::INITIAL_PAGE;
 /// Held while a settings-proto PATCH is in flight.
 /// Pictures downloaded at once. Opening a picker or a shop asks for hundreds together; without a limit they all start
 /// at once and the connections, the memory and the CPU are shared out among them.
-static IMAGE_FETCHES: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(48);
-/// Low-priority background/bulk image fetches share at most 8 slots so chat media retains priority.
-static IMAGE_FETCHES_BG: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(8);
+static IMAGE_FETCHES: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(24);
+/// Low-priority background/bulk image fetches share at most 6 slots so chat media retains priority.
+static IMAGE_FETCHES_BG: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(6);
 /// Dedicated concurrency lane for chrome assets (server icons, badges, role icons) so bulk loads cannot starve them.
-static IMAGE_FETCHES_CHROME: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(8);
+static IMAGE_FETCHES_CHROME: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(6);
 
 type InFlightImageResult = Result<Arc<Vec<u8>>, (String, u16)>;
 type InFlightImageMap =
@@ -700,6 +708,9 @@ pub(crate) fn is_high_priority_image(key: &str) -> bool {
         || key.starts_with("avatar:")
         || key.starts_with("avatar-live:")
         || key.starts_with("avatar-full:")
+        || key.starts_with("avatar-decoration:")
+        || key.starts_with("avatar-decoration-anim:")
+        || key.starts_with("decor:")
         || key.starts_with("userpfp:")
         || key.contains("/avatars/")
         || key.starts_with("rail-image:")
@@ -718,8 +729,8 @@ pub(crate) fn is_chrome_priority_image(key: &str) -> bool {
 /// The longest one picture download may take before it counts as failed.
 /// How long the open channel's page may go unanswered before it is asked again on a new connection
 /// (`Client::get_hedged`). A page answers in a few hundred ms; a connection routed to a dead address hung about 7 s.
-const PAGE_HEDGE_AFTER: std::time::Duration = std::time::Duration::from_secs(2);
-const IMAGE_HEADER_HEDGE: std::time::Duration = std::time::Duration::from_secs(8);
+const PAGE_HEDGE_AFTER: std::time::Duration = std::time::Duration::from_millis(1500);
+const IMAGE_HEADER_HEDGE: std::time::Duration = std::time::Duration::from_secs(2);
 const IMAGE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
 /// Download slots not in use, for the harness's `badge state` line.
 #[cfg(feature = "capture")]
@@ -942,6 +953,7 @@ pub(crate) fn disk_cacheable_raw_image_kind(key: &str, url: &str) -> bool {
         || key.starts_with("guild-live:")
         || key.starts_with("rail-image:")
         || key.starts_with("avatar-decoration:")
+        || key.starts_with("avatar-decoration-anim:")
         || key.starts_with("nameplate:")
         || key.starts_with(crate::ui::profile_effects::ART_PREFIX)
         || key.starts_with("gif:")
@@ -959,6 +971,7 @@ pub(crate) fn disk_cacheable_raw_image_kind(key: &str, url: &str) -> bool {
         || key.starts_with("nitro")
         || key.starts_with("profile-game:")
         || url.contains("/collectibles-shop/")
+        || url.contains("/avatar-decoration-presets/")
         || url.contains("/clan-badges/")
         || url.contains("/app-icons/")
         || url.contains("/app-assets/")
@@ -1080,7 +1093,9 @@ static SETTINGS_PROTO_TURN: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_n
 fn is_settings_write(request: &Request) -> bool {
     matches!(
         request,
-        Request::Rest { method, route, .. } | Request::RestWithCaptcha { method, route, .. }
+        Request::Rest { method, route, .. }
+            | Request::RestWithCaptcha { method, route, .. }
+            | Request::RestWithContext { method, route, .. }
             if *method == reqwest::Method::PATCH && route == "/users/@me/settings-proto/1"
     )
 }
@@ -1395,6 +1410,7 @@ impl Request {
             Request::DmSettings { .. } => "DmSettings",
             Request::Rest { .. } => "Rest",
             Request::RestWithCaptcha { .. } => "RestWithCaptcha",
+            Request::RestWithContext { .. } => "RestWithContext",
             Request::SoundboardSounds { .. } => "SoundboardSounds",
             Request::GuildMembers { .. } => "GuildMembers",
             Request::Download { .. } => "Download",
@@ -1448,7 +1464,9 @@ impl Request {
             | Request::Sprite { .. }
             | Request::EmojiSheet
             | Request::EmojiButtonSprites => Inert::Allow,
-            Request::Rest { method, route, .. } | Request::RestWithCaptcha { method, route, .. } => {
+            Request::Rest { method, route, .. }
+            | Request::RestWithCaptcha { method, route, .. }
+            | Request::RestWithContext { method, route, .. } => {
                 // `POST /channels/{id}/post-data` is how the official forum list reads post previews; it changes nothing.
                 if method == reqwest::Method::GET
                     || (method == reqwest::Method::POST
@@ -1518,7 +1536,9 @@ impl Request {
     /// The method and route for the log line, with every number masked.
     fn inert_route(&self) -> String {
         let (method, route) = match self {
-            Request::Rest { method, route, .. } | Request::RestWithCaptcha { method, route, .. } => {
+            Request::Rest { method, route, .. }
+            | Request::RestWithCaptcha { method, route, .. }
+            | Request::RestWithContext { method, route, .. } => {
                 (method.as_str(), route.as_str())
             }
             Request::RestForm { route, .. } => ("POST", route.as_str()),
@@ -1578,7 +1598,9 @@ pub(crate) fn inert_refuses(request: &Request, updates: &mpsc::UnboundedSender<U
         request.inert_route()
     ));
     let key = match request {
-        Request::Rest { key, .. } | Request::RestWithCaptcha { key, .. } => key.clone(),
+        Request::Rest { key, .. }
+        | Request::RestWithCaptcha { key, .. }
+        | Request::RestWithContext { key, .. } => key.clone(),
         Request::RestForm { key, .. } => Some(key.clone()),
         _ => None,
     };
@@ -2524,6 +2546,7 @@ fn dispatch_rest_request(
     route: String,
     body: Option<Value>,
     captcha: Option<dc_http::CaptchaHeaders>,
+    context: Option<Value>,
 ) {
     let updates = updates.clone();
     if refuses_ring(&method, &route) {
@@ -2553,13 +2576,23 @@ fn dispatch_rest_request(
             None
         };
         let method_name = method.to_string();
-        let outcome = match captcha.as_ref() {
-            Some(headers) => {
+        let outcome = match (captcha.as_ref(), context.as_ref()) {
+            (Some(headers), Some(ctx)) => {
+                client
+                    .request_with_context_and_captcha(method, &route, body.as_ref(), ctx, headers)
+                    .await
+            }
+            (Some(headers), None) => {
                 client
                     .request_with_captcha(method, &route, body.as_ref(), headers)
                     .await
             }
-            None => client.request(method, &route, body.as_ref()).await,
+            (None, Some(ctx)) => {
+                client
+                    .request_with_context(method, &route, body.as_ref(), ctx)
+                    .await
+            }
+            (None, None) => client.request(method, &route, body.as_ref()).await,
         };
         if let (Some(write), Ok(value)) = (settings_write.as_mut(), outcome.as_ref()) {
             write.answer = value["settings"].as_str().map(str::to_owned);
@@ -2576,7 +2609,33 @@ fn dispatch_rest_request(
                 json!({"ok": true, "status": 200, "body": value})
             }
             Err(dc_http::Error::Status { status, body, .. }) => {
-                warn!("{} failed: {status}", dc_http::redact::url(&route));
+                if let Some(code) = body["code"].as_u64() {
+                    warn!(
+                        "{} failed: {status} (code {code})",
+                        dc_http::redact::url(&route)
+                    );
+                } else if body.get("captcha_key").is_some() {
+                    let service = body["captcha_service"].as_str().unwrap_or("unknown");
+                    let has_sitekey = body["captcha_sitekey"]
+                        .as_str()
+                        .is_some_and(|s| !s.is_empty());
+                    warn!(
+                        "{} failed: {status} (captcha service={service} sitekey={has_sitekey})",
+                        dc_http::redact::url(&route)
+                    );
+                } else if let Some(obj) = body.as_object() {
+                    let mut keys: Vec<&str> = obj.keys().map(String::as_str).collect();
+                    keys.sort_unstable();
+                    warn!(
+                        "{} failed: {status} (keys={keys:?})",
+                        dc_http::redact::url(&route)
+                    );
+                } else {
+                    warn!(
+                        "{} failed: {status} (non-object body)",
+                        dc_http::redact::url(&route)
+                    );
+                }
                 json!({"ok": false, "status": status.as_u16(), "body": body})
             }
             Err(error) => {
@@ -2652,6 +2711,7 @@ pub async fn run(token: Token, updates: mpsc::UnboundedSender<Update>, requests:
     let saw_ready = ready_seen.clone();
     tokio::spawn(async move {
         let mut disconnected = false;
+        let mut ever_ready = false;
         while let Some(event) = events.recv().await {
             match event {
                 Event::Dispatch { name, data } => {
@@ -2673,10 +2733,11 @@ pub async fn run(token: Token, updates: mpsc::UnboundedSender<Update>, requests:
                     let connected = matches!(name.as_str(), "READY" | "RESUMED");
                     if connected {
                         saw_ready.store(true, std::sync::atomic::Ordering::SeqCst);
-                        if disconnected {
-                            disconnected = false;
+                        if disconnected && ever_ready {
                             gw_client.reset_pool();
                         }
+                        disconnected = false;
+                        ever_ready = true;
                     }
                     let _ = forward.send(Update::Dispatch { name, data });
                     if connected {
@@ -2810,7 +2871,7 @@ pub async fn run(token: Token, updates: mpsc::UnboundedSender<Update>, requests:
             }
             Request::FetchMessages { spec } => {
                 tokio::spawn(async move {
-                    match client.get(&spec.route()).await {
+                    match client.get_hedged(&spec.route(), PAGE_HEDGE_AFTER).await {
                         Ok(page) => {
                             let _ = updates.send(Update::MessagesLoaded { spec, page });
                         }
@@ -3126,6 +3187,7 @@ pub async fn run(token: Token, updates: mpsc::UnboundedSender<Update>, requests:
                     route,
                     body,
                     None,
+                    None,
                 );
             }
             Request::RestWithCaptcha {
@@ -3134,6 +3196,7 @@ pub async fn run(token: Token, updates: mpsc::UnboundedSender<Update>, requests:
                 route,
                 body,
                 captcha,
+                context,
             } => {
                 dispatch_rest_request(
                     &client,
@@ -3145,6 +3208,27 @@ pub async fn run(token: Token, updates: mpsc::UnboundedSender<Update>, requests:
                     route,
                     body,
                     Some(captcha),
+                    context,
+                );
+            }
+            Request::RestWithContext {
+                key,
+                method,
+                route,
+                body,
+                context,
+            } => {
+                dispatch_rest_request(
+                    &client,
+                    &commands,
+                    &updates,
+                    settings_write,
+                    key,
+                    method,
+                    route,
+                    body,
+                    None,
+                    Some(context),
                 );
             }
             #[cfg(feature = "capture")]
@@ -4284,14 +4368,11 @@ pub async fn run(token: Token, updates: mpsc::UnboundedSender<Update>, requests:
                                 Ok(Ok(fetched)) => Ok(fetched.bytes),
                                 Ok(Err(error)) => {
                                     let status = http_status(&error);
-                                    if status == 0 && dc_http::plain::is_discord_url(&url) {
-                                        client.reset_pool();
-                                    }
                                     Err((error.to_string(), status))
                                 }
                                 Err(_) => {
                                     if dc_http::plain::is_discord_url(&url) {
-                                        client.reset_pool();
+                                        client.reset_host_pool(&url);
                                     }
                                     Err((format!("no answer in {} s", IMAGE_TIMEOUT.as_secs()), 0))
                                 }
@@ -6056,7 +6137,17 @@ Connection: close
         assert!(!super::is_high_priority_image("guild:123"));
         assert!(!super::is_high_priority_image("shop:img:123"));
         assert!(!super::is_high_priority_image("gif:fav:123"));
-        assert!(!super::is_high_priority_image("avatar-decoration:123"));
+        assert!(super::is_high_priority_image("avatar-decoration:123"));
+        assert!(super::is_high_priority_image("avatar-decoration-anim:123"));
+        assert!(super::is_high_priority_image("decor:abc"));
+        assert!(super::disk_cacheable_raw_image_kind(
+            "avatar-decoration-anim:123",
+            "https://cdn.discordapp.com/media/v1/collectibles-shop/123/animated"
+        ));
+        assert!(super::disk_cacheable_raw_image_kind(
+            "avatar-decoration:123",
+            "https://cdn.discordapp.com/avatar-decoration-presets/a_1.png?size=96&passthrough=false"
+        ));
     }
 
     #[cfg(target_os = "macos")]

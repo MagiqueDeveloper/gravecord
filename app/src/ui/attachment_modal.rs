@@ -40,6 +40,7 @@ impl Root {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.sync_channel_attachments();
         let Some(pending) = self.pending_files.get(index) else {
             return;
         };
@@ -99,6 +100,7 @@ impl Root {
     }
 
     fn save_modify_attachment(&mut self, cx: &mut Context<Self>) {
+        self.sync_channel_attachments();
         let Some(open) = self.modify_attachment.take() else {
             return;
         };

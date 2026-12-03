@@ -307,11 +307,11 @@ impl Cache {
         self.clips.keys().map(|(id, _)| *id)
     }
 
-    fn total_bytes(&self) -> usize {
+    pub(super) fn total_bytes(&self) -> usize {
         self.clips.values().map(Clip::bytes).sum()
     }
 
-    fn encoded_bytes(&self) -> usize {
+    pub(super) fn encoded_bytes(&self) -> usize {
         self.arts.values().map(|art| art.bytes).sum()
     }
 

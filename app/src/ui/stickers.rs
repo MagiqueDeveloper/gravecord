@@ -105,6 +105,10 @@ impl Stickers {
         self.staged.take()
     }
 
+    pub(crate) fn set_staged(&mut self, id: Option<Id>) {
+        self.staged = id;
+    }
+
     pub(crate) fn has_staged(&self) -> bool {
         self.staged.is_some()
     }
@@ -745,6 +749,7 @@ impl Root {
         let Some(channel) = self.channel else {
             return;
         };
+        self.sync_channel_attachments();
         let has_text = !self.composer.read(cx).text().trim().is_empty();
         if super::plugin_hooks::sticker_paste::should_stage_only()
             || !self.pending_files.is_empty()

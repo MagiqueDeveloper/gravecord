@@ -21,7 +21,7 @@ use gpui::{
     SharedString, StyledText, TextRun, WeakEntity, Window, WindowControlArea, canvas, div, font,
     img, list, prelude::*, px, rgba, svg,
 };
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::Arc;
@@ -502,10 +502,36 @@ fn kerning() -> FontFeatures {
 /// `Midnight`, as the token sets are named.
 static THEME: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(2);
 
+#[derive(PartialEq)]
+struct AvatarPrepKey {
+    revision: u64,
+    guild: Option<Id>,
+    channel: Option<Id>,
+    profile_user: Option<Id>,
+    full_profile_user: Option<Id>,
+    editor_open: bool,
+    status_open: bool,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct LiveActivitiesKey {
+    data_revision: u64,
+    guild: Option<Id>,
+    channel: Option<Id>,
+    profile_user: Option<Id>,
+    full_profile_user: Option<Id>,
+    profile_editor: bool,
+    status_popout: bool,
+    show_dm_profile: bool,
+    voice_popout_user: Option<Id>,
+    settings_open: bool,
+    live_fetch_rev: u64,
+}
+
 /// The revision each per-render preparation step last ran at.
 #[derive(Default)]
 struct Prepared {
-    avatars: Option<(u64, Option<Id>, Option<Id>)>,
+    avatars: Option<AvatarPrepKey>,
     inventory: Option<(u64, Option<Id>, bool)>,
     rail_dm: Option<u64>,
     badge: Option<u64>,
@@ -518,6 +544,7 @@ struct Prepared {
     gif_favorites: Option<Vec<(String, String)>>,
     /// Whether the pointer was over the window at the last frame.
     window_hovered: Option<bool>,
+    live_activities: Option<LiveActivitiesKey>,
 }
 
 /// Whether a step keyed by `now` has anything new to read since it last ran at `last`.
@@ -860,6 +887,11 @@ pub struct Root {
     video_hub: Rc<RefCell<video_player::VideoHub>>,
     /// When each failed `Request::Fetch` key failed (`fetch_failures`).
     fetch_failures: HashMap<String, std::time::Instant>,
+    /// Requested id chunks for batched `/games` and `/applications/public` fetches.
+    batch_game_ids: HashMap<String, Vec<String>>,
+    batch_app_ids: HashMap<String, Vec<String>>,
+    batch_seq: u64,
+    live_fetch_rev: u64,
     /// Counts the changes the per-render preparation reads: store data (every `update`), the selected place and
     /// local read marks. `Prepared` remembers the count each step last ran at, so a render that follows no change
     /// does not walk the member list or the feed again.
@@ -1532,6 +1564,12 @@ pub struct Root {
     /// Channels whose first message has been loaded: the welcome goes above it.
     /// Width of a message's content column, set each frame: media never grows past it (`max-width: 100%`).
     content_width: f32,
+    /// Temporary media width limit while rendering narrow cards (pinned messages, search results).
+    media_width_override: Cell<Option<f32>>,
+    /// Non-zero block offset while rendering scoped message surfaces (pinned messages, search results).
+    block_offset_override: Cell<u32>,
+    /// Active search terms highlighted inside interactive message spans while rendering search results.
+    search_highlight_words: RefCell<Vec<String>>,
     /// The open profile popout.
     profile: Option<profile::Popout>,
     /// The voice call, from joining until leaving.
@@ -1651,6 +1689,7 @@ pub struct Root {
     forums: HashMap<Id, forums::Forum>,
     /// The areas of the window that are views of their own (`regions.rs`).
     regions: regions::Regions,
+    snowfall_view: Option<Entity<plugin_hooks::snowfall::SnowfallView>>,
     /// Combined rail (72px) + sidebar width in `[264.0, 432.0]` (default `375.0`).
     sidebar_width_combined: f32,
     /// Active drag state for the sidebar resize handle: `(start_x, start_combined_width)`.
@@ -1768,6 +1807,10 @@ impl Root {
             gif_tiles: Default::default(),
             video_hub: Rc::new(RefCell::new(video_player::VideoHub::new())),
             fetch_failures: HashMap::new(),
+            batch_game_ids: HashMap::new(),
+            batch_app_ids: HashMap::new(),
+            batch_seq: 0,
+            live_fetch_rev: 0,
             data_revision: 0,
             prepared: Prepared::default(),
             hovered_media: None,
@@ -2201,6 +2244,9 @@ impl Root {
             tip_pending: None,
             active_menu_slider_drag: None,
             content_width: 793.,
+            media_width_override: Cell::new(None),
+            block_offset_override: Cell::new(0),
+            search_highlight_words: RefCell::new(Vec::new()),
             profile: None,
             call: None,
             pending_call: None,
@@ -2272,6 +2318,7 @@ impl Root {
             splash: splash::Splash::new(),
             forums: HashMap::new(),
             regions: regions::Regions::default(),
+            snowfall_view: None,
             sidebar_width_combined: if crate::storage::is_capture_run() {
                 375.
             } else {
@@ -3757,6 +3804,9 @@ impl Root {
                 if self.detect_lists_fetched(&key, &body) {
                     return;
                 }
+                if crate::net::is_fetch_failure(&body) {
+                    self.live_batch_failed(&key);
+                }
                 if self.fetch_failed(&key, &body, cx) {
                     // Retrying is driven by each key's own request guard (`retry_failed_fetch`).
                     cx.notify();
@@ -3801,10 +3851,15 @@ impl Root {
                     cx.notify();
                     return;
                 }
+                if key.starts_with("presence-app-batch:") {
+                    self.live_application_batch_fetched(&key, &body, cx);
+                    return;
+                }
                 if key.starts_with("presence-app:") {
                     self.live_application_fetched(&body);
                     self.public_application_answered(&key, &body);
                     self.fetched.insert(key, body);
+                    self.live_fetch_rev = self.live_fetch_rev.wrapping_add(1);
                     cx.notify();
                     return;
                 }
@@ -3834,6 +3889,10 @@ impl Root {
                 }
                 if key.starts_with(activity_launch::ACTIVITY_PREFIX) {
                     self.activity_fetched(&key, &body, cx);
+                    return;
+                }
+                if key.starts_with("game-profile-batch:") {
+                    self.game_profile_batch_fetched(&key, &body, cx);
                     return;
                 }
                 if key.starts_with("game-profile:") {
@@ -4211,19 +4270,16 @@ impl Root {
                 if key == stickers::PACKS_KEY {
                     self.sticker_packs_fetched(cx);
                 }
-                // Search results: their authors' avatars.
+                // Search results: their authors' avatars, attachments, embeds, and custom emojis.
                 if key == search::RESULTS_KEY {
-                    let users: Vec<User> = self.fetched[&key]["messages"]
+                    let messages: Vec<Message> = search::results_body(&self.fetched[&key])["messages"]
                         .as_array()
                         .into_iter()
                         .flatten()
                         .filter_map(|group| group.as_array().and_then(|group| group.first()))
-                        .filter_map(|message| User::from_value(&message["author"]))
+                        .filter_map(Message::from_value)
                         .collect();
-                    for user in users {
-                        let (image, url) = avatar_source(&user);
-                        self.request_image(image, url);
-                    }
+                    self.prefetch_pin_assets(&messages);
                 }
                 // Who reacted: their avatars.
                 if key.starts_with(reactions_modal::REACTORS_PREFIX) {
@@ -4927,6 +4983,9 @@ impl Root {
             self.keyboard_dnd = None;
             return true;
         }
+        if self.cancel_rest_captcha_silent() {
+            return true;
+        }
         if self.quests.menus.alert.take().is_some()
             || self.quests.menus.disclosure.take().is_some()
             || self.quests.menus.menu.take().is_some()
@@ -5087,9 +5146,6 @@ impl Root {
             return true;
         }
         if self.event_rsvp_picker.take().is_some() {
-            return true;
-        }
-        if self.cancel_rest_captcha_silent() {
             return true;
         }
         if self.quests.video_modal.is_some() {
@@ -5461,6 +5517,12 @@ impl Root {
         if let Some(me) = self.stores.current_user.clone() {
             let (key, url) = avatar_source(&me);
             self.request_image(key, url);
+            if let Some(deco) = self.equipped_decoration_in(&me, None).cloned() {
+                self.request_image(
+                    member_avatars::decoration_static_key(&deco),
+                    deco.static_url(),
+                );
+            }
         }
         let mut users: Vec<User> = self.stores.current_user.iter().cloned().collect();
         if let Some(dm) = self.current_dm() {
@@ -5555,6 +5617,12 @@ impl Root {
         for user in users {
             let (key, url) = self.guild_avatar_source(&user);
             self.request_image(key, url);
+            if let Some(deco) = self.equipped_decoration(&user).cloned() {
+                self.request_image(
+                    member_avatars::decoration_static_key(&deco),
+                    deco.static_url(),
+                );
+            }
             if let Some(url) = user.tag.as_ref().and_then(dc_state::ServerTag::badge_url) {
                 self.request_image(url.clone(), url);
             }
@@ -5618,6 +5686,12 @@ impl Root {
         for user in users {
             let (key, url) = self.guild_avatar_source(&user);
             self.request_image(key, url);
+            if let Some(deco) = self.equipped_decoration(&user).cloned() {
+                self.request_image(
+                    member_avatars::decoration_static_key(&deco),
+                    deco.static_url(),
+                );
+            }
             if let Some(url) = user.tag.as_ref().and_then(dc_state::ServerTag::badge_url) {
                 self.request_image(url.clone(), url);
             }
@@ -5644,6 +5718,12 @@ impl Root {
         for user in users {
             if let Some(plate) = &user.nameplate {
                 self.request_image(format!("nameplate:{}", plate.sku_id), plate.static_url());
+            }
+            if let Some(deco) = self.equipped_decoration(&user).cloned() {
+                self.request_image(
+                    member_avatars::decoration_static_key(&deco),
+                    deco.static_url(),
+                );
             }
             let (key, url) = self.guild_avatar_source(&user);
             self.request_image(key, url);
@@ -6193,7 +6273,7 @@ impl Root {
                             user,
                             status,
                             first_decoration == Some(user.id),
-                            self.hovered_nameplate == Some(user.id),
+                            self.hovered_nameplate == Some(user.id) || member_selected,
                             cx,
                         ))
                         .child(
@@ -7035,16 +7115,21 @@ impl Root {
 
     /// The selected text across messages, with visible headers and one block per line.
     pub fn selected_text(&self) -> String {
-        use crate::inline::{AUTHOR_BLOCK, COMPACT_TIMESTAMP_BLOCK, TIMESTAMP_BLOCK};
+        use crate::inline::{AUTHOR_BLOCK, COMPACT_TIMESTAMP_BLOCK, TIMESTAMP_BLOCK, block_scope};
         let selection = self.selection.borrow();
         if let Some(stamp) = selection.selected_timestamp() {
             return stamp;
+        }
+        if let Some((start, _)) = selection.range()
+            && block_scope(start.key.1) != 0
+        {
+            return selection.selected_blocks_text();
         }
         let Some(messages) = self
             .channel
             .and_then(|channel| self.stores.messages.get(&channel))
         else {
-            return String::new();
+            return selection.selected_blocks_text();
         };
         let compact = self.compact_messages();
         let mut lines = Vec::new();
@@ -7090,6 +7175,9 @@ impl Root {
                     }
                 }
             }
+        }
+        if lines.is_empty() {
+            return selection.selected_blocks_text();
         }
         lines.join("\n")
     }
@@ -7410,6 +7498,7 @@ impl Root {
     /// nothing of its own. Commands and plugins send through [`Self::send`] directly, as the pinned client's
     /// `sendMessage` skips the rules.
     fn send_typed(&mut self, content: String, cx: &mut Context<Self>) {
+        self.sync_channel_attachments();
         let content = match self.send_rules(&content, cx) {
             Some(instead) => {
                 if instead.is_empty()
@@ -7448,6 +7537,7 @@ impl Root {
         if !self.can_send_here() {
             return;
         }
+        self.sync_channel_attachments();
         let staged = self.sticker_ui.take_staged();
         if content.is_empty() && self.pending_files.is_empty() && staged.is_none() {
             return;
@@ -9796,7 +9886,6 @@ impl Root {
 
     fn user_panel(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let user = self.stores.current_user.clone().unwrap_or_default();
-        let avatar = self.images.get(&avatar_source(&user).0).cloned();
         let in_voice = self.call.as_ref().is_some_and(|call| call.connected);
         // `9FaEzi` "In a call" with the phone glyph while the call is a DM's.
         let dm_call = self.call.as_ref().is_some_and(|call| call.guild == 0);
@@ -9865,28 +9954,34 @@ impl Root {
         };
         // `button_Y-8oZW.enabled:hover`: `--control-secondary-background-hover` and the hovered text colour, over
         // `background-color .2s ease` (718878).
-        let button = move |name: &str| {
-            div()
-                .id("settings-button")
-                .group("settings-button")
-                .size(px(32.))
-                .rounded(px(8.))
-                .flex()
-                .items_center()
-                .justify_center()
-                .hover(move |style| style.bg(button_hover))
-                .transition(
-                    motion::Props::BACKGROUND,
-                    motion::css(200., motion::Ease::Ease),
-                )
-                .child(
-                    icon(name, 20., "--interactive-text-default")
-                        .text_color(button_idle_icon)
-                        .group_hover("settings-button", |style| {
-                            style.text_color(color("--interactive-text-hover"))
-                        }),
-                )
+        let settings_tint = if lottie_icon::hovered("user-panel-settings") {
+            color("--interactive-text-hover")
+        } else {
+            button_idle_icon
         };
+        let settings_button = div()
+            .id("settings-button")
+            .size(px(32.))
+            .rounded(px(8.))
+            .flex()
+            .items_center()
+            .justify_center()
+            .hover(move |style| style.bg(button_hover))
+            .transition(
+                motion::Props::BACKGROUND,
+                motion::css(200., motion::Ease::Ease),
+            )
+            .on_hover(voice_view::lottie_hover(
+                "user-panel-settings".to_owned(),
+                cx,
+            ))
+            .child(lottie_icon::icon(
+                "user-panel-settings",
+                lottie_icon::Anim::Settings,
+                None,
+                20.,
+                settings_tint,
+            ));
         // The mic and headphones buttons sit in an `audioButtonParent_gKpIZP`: while the pointer is anywhere over the
         // pair both take `--background-mod-muted`, the one under it `--interactive-background-selected` and the hovered
         // text colour; when muted (`redGlow_Y-8oZW`) the hovered one is `--opacity-red-24` instead. Open audio
@@ -10082,6 +10177,25 @@ impl Root {
                 let in_call = self.call.is_some();
                 let soundboard_ring = in_call && self.soundboard.user_playing(user.id);
                 let voice_ring = in_call && !self.engine_mute() && self.speaking.contains(&user.id);
+                let speaking_ring = (soundboard_ring || voice_ring).then(|| {
+                    let ring_color = color(if soundboard_ring {
+                        "--brand-500"
+                    } else {
+                        "--status-speaking"
+                    });
+                    let backing_color = color("--background-base-lower");
+                    member_avatars::SpeakingRing {
+                        color: [ring_color.r, ring_color.g, ring_color.b, ring_color.a]
+                            .map(|value| (value * 255.).round() as u8),
+                        backing: [
+                            backing_color.r,
+                            backing_color.g,
+                            backing_color.b,
+                            backing_color.a,
+                        ]
+                        .map(|value| (value * 255.).round() as u8),
+                    }
+                });
                 div()
                     .id("panel-avatar")
                     .relative()
@@ -10105,42 +10219,23 @@ impl Root {
                             )
                     })
                     .on_hover(self.avatar_hover("panel-avatar".to_owned(), cx))
-                    .children(
-                        self.live_avatar(&user, 32., self.avatar_hovered("panel-avatar"), cx)
-                            .or_else(|| {
-                                avatar.map(|image| {
-                                    img(image).size(px(32.)).rounded_full().into_any_element()
-                                })
-                            }),
-                    )
-                    .when(soundboard_ring || voice_ring, |this| {
-                        this.child(
-                            div()
-                                .absolute()
-                                .inset_0()
-                                .child(
-                                    div()
-                                        .absolute()
-                                        .inset_0()
-                                        .rounded_full()
-                                        .border(px(3.))
-                                        .border_color(color("--background-base-lower")),
-                                )
-                                .child(
-                                    div()
-                                        .absolute()
-                                        .inset_0()
-                                        .rounded_full()
-                                        .border(px(2.))
-                                        .border_color(color(if soundboard_ring {
-                                            "--brand-500"
-                                        } else {
-                                            "--status-speaking"
-                                        })),
-                                ),
-                        )
-                    })
-                    .child(status_dot(&self.stores.status, "--background-base-low"))
+                    .child(self.decorated_avatar_custom(
+                        &user,
+                        member_avatars::AvatarOptions {
+                            guild: None,
+                            status: &self.stores.status,
+                            size: member_avatars::Size::Member,
+                            probe: false,
+                            hovered: self.avatar_hovered("panel-avatar"),
+                            only_animate_decoration_on_hover: true,
+                            typing: false,
+                            avatar_override: None,
+                            decoration_override: None,
+                            speaking_ring,
+                            tile_scope: "user-panel",
+                        },
+                        cx,
+                    ))
             })
             .child(
                 div()
@@ -10393,7 +10488,7 @@ impl Root {
                     .child(self.with_tip(
                         "user-settings",
                         Tip::text(dc_intl::tr("User Settings"), Side::Top),
-                        button("settings"),
+                        settings_button,
                         cx,
                     )),
             );
@@ -11374,6 +11469,15 @@ impl Root {
                             .pl(px(8.))
                             .pr(px(6.))
                             .overflow_hidden()
+                            .capture_any_mouse_down(cx.listener(
+                                |this, event: &gpui::MouseDownEvent, window, cx| {
+                                    if event.button == gpui::MouseButton::Left
+                                        && this.search.as_ref().is_some_and(|search| !search.focused)
+                                    {
+                                        this.focus_search(window, cx);
+                                    }
+                                },
+                            ))
                             .child(search.field.clone())
                     }))
                     .when(self.search.is_none(), |this| {
@@ -11859,6 +11963,7 @@ impl Root {
             hover_underline: matches!(span.kind, Kind::Link(_) | Kind::AttachmentLink(_)),
             gradient: role_look.and_then(|(_, colors)| colors),
             wiggle: None,
+            highlight: None,
         }
     }
 
@@ -11917,6 +12022,86 @@ impl Root {
     /// `--chat-text-muted`, after a space in the message's own size. A blocked edit adds `(reverted)` the same way
     /// (module 469759: the edited timestamp of the message's own time). Each mark is its text, tooltip time, and
     /// whether it represents an `(edited)` marker.
+    pub(super) fn split_search_highlight_spans(
+        spans: &[Span],
+        words: &[String],
+    ) -> (Vec<Span>, Vec<bool>) {
+        let (out_spans, _, out_matched) =
+            Self::split_search_highlight_spans_with_decor(spans, &[], words);
+        (out_spans, out_matched)
+    }
+
+    fn split_search_highlight_spans_with_decor(
+        spans: &[Span],
+        decor: &[Option<plugin_hooks::message_colors::SpanDecor>],
+        words: &[String],
+    ) -> (
+        Vec<Span>,
+        Vec<Option<plugin_hooks::message_colors::SpanDecor>>,
+        Vec<bool>,
+    ) {
+        let needles: Vec<&str> = words
+            .iter()
+            .map(String::as_str)
+            .filter(|word| !word.is_empty())
+            .collect();
+        let has_decor = !decor.is_empty();
+        if needles.is_empty() {
+            return (spans.to_vec(), decor.to_vec(), vec![false; spans.len()]);
+        }
+        let mut out_spans = Vec::with_capacity(spans.len());
+        let mut out_decor = Vec::with_capacity(decor.len());
+        let mut out_matched = Vec::with_capacity(spans.len());
+        for (idx, span) in spans.iter().enumerate() {
+            let span_decor = decor.get(idx).cloned().flatten();
+            let split_kind = matches!(
+                span.kind,
+                Kind::Text | Kind::Link(_) | Kind::AttachmentLink(_)
+            );
+            if !span.style.spoiler && split_kind {
+                let ranges = search::match_ranges(&span.text, &needles);
+                if !ranges.is_empty() {
+                    let mut index = 0;
+                    for found in ranges {
+                        if found.start > index {
+                            let mut part = span.clone();
+                            part.text = span.text[index..found.start].to_owned();
+                            out_spans.push(part);
+                            if has_decor {
+                                out_decor.push(span_decor.clone());
+                            }
+                            out_matched.push(false);
+                        }
+                        let mut part = span.clone();
+                        part.text = span.text[found.start..found.end].to_owned();
+                        out_spans.push(part);
+                        if has_decor {
+                            out_decor.push(span_decor.clone());
+                        }
+                        out_matched.push(true);
+                        index = found.end;
+                    }
+                    if index < span.text.len() {
+                        let mut part = span.clone();
+                        part.text = span.text[index..].to_owned();
+                        out_spans.push(part);
+                        if has_decor {
+                            out_decor.push(span_decor);
+                        }
+                        out_matched.push(false);
+                    }
+                    continue;
+                }
+            }
+            out_spans.push(span.clone());
+            if has_decor {
+                out_decor.push(span_decor);
+            }
+            out_matched.push(false);
+        }
+        (out_spans, out_decor, out_matched)
+    }
+
     fn spans_edited(
         &self,
         spans: &[Span],
@@ -11925,6 +12110,15 @@ impl Root {
         marks: &[ContentMark],
     ) -> Inline {
         let (spans, plugin_decor) = plugin_hooks::message_colors::decorate_spans(spans);
+        let words = self.search_highlight_words.borrow();
+        let (spans, plugin_decor, matched) = if words.is_empty() {
+            (spans, plugin_decor, Vec::new())
+        } else {
+            let (split, decor, matched) =
+                Self::split_search_highlight_spans_with_decor(&spans, &plugin_decor, &words);
+            (std::borrow::Cow::Owned(split), decor, matched)
+        };
+        drop(words);
         let spans: &[Span] = &spans;
         // Stylesheet 738015 `.compact_2i8Bfm .messageContent_2i8Bfm .jumboable`: compact mode keeps emojis inline.
         let jumbo = !self.compact_messages() && dc_markdown::is_jumbo(spans);
@@ -11950,6 +12144,9 @@ impl Root {
                 );
                 if let Some(decor) = plugin_decor.get(index).and_then(Option::as_ref) {
                     plugin_hooks::message_colors::apply_piece_decor(&mut piece, Some(decor));
+                }
+                if matched.get(index).copied().unwrap_or(false) && piece.boxed.is_none() {
+                    piece.highlight = Some(hsla_from(search::HIGHLIGHT));
                 }
                 piece
             })
@@ -12394,14 +12591,30 @@ impl Root {
             .official_text
             .get()
             .map_or_else(|| hsla("--text-strong"), Hsla::from);
+        let words = self.search_highlight_words.borrow();
+        let (split_spans, matched) = if words.is_empty() {
+            (Vec::new(), Vec::new())
+        } else {
+            Self::split_search_highlight_spans(spans, &words)
+        };
+        drop(words);
+        let spans: &[Span] = if matched.is_empty() {
+            spans
+        } else {
+            &split_spans
+        };
         let spoilers = Self::spoiler_run_starts(spans);
         let mut pieces: Vec<Piece> = spans
             .iter()
             .zip(&spoilers)
-            .map(|(span, start)| {
+            .enumerate()
+            .map(|(index, (span, start))| {
                 let mut piece =
                     self.piece_with_spoiler(span, *start, key, strong, (size, 700., size * 1.375));
                 piece.font.weight = FontWeight(700.);
+                if matched.get(index).copied().unwrap_or(false) && piece.boxed.is_none() {
+                    piece.highlight = Some(hsla_from(search::HIGHLIGHT));
+                }
                 piece
             })
             .collect();
@@ -12421,12 +12634,29 @@ impl Root {
             .official_text
             .get()
             .map_or_else(|| hsla("--interactive-text-default"), Hsla::from);
+        let words = self.search_highlight_words.borrow();
+        let (split_spans, matched) = if words.is_empty() {
+            (Vec::new(), Vec::new())
+        } else {
+            Self::split_search_highlight_spans(spans, &words)
+        };
+        drop(words);
+        let spans: &[Span] = if matched.is_empty() {
+            spans
+        } else {
+            &split_spans
+        };
         let spoilers = Self::spoiler_run_starts(spans);
         let mut pieces: Vec<Piece> = spans
             .iter()
             .zip(&spoilers)
-            .map(|(span, start)| {
-                self.piece_with_spoiler(span, *start, key, muted, (14., 400., 19.))
+            .enumerate()
+            .map(|(index, (span, start))| {
+                let mut piece = self.piece_with_spoiler(span, *start, key, muted, (14., 400., 19.));
+                if matched.get(index).copied().unwrap_or(false) && piece.boxed.is_none() {
+                    piece.highlight = Some(hsla_from(search::HIGHLIGHT));
+                }
+                piece
             })
             .collect();
         let mut extra_hovers = Vec::new();
@@ -12807,6 +13037,13 @@ impl Root {
         })
     }
 
+    pub(super) fn effective_content_width(&self) -> f32 {
+        self.media_width_override
+            .get()
+            .unwrap_or(self.content_width)
+            .max(1.)
+    }
+
     /// Images in their grid: 2px above, 4px between, natural size up to the official limits, 8px corners.
     fn attachments(&self, message: &Message, cx: &mut Context<Self>) -> Option<AnyElement> {
         if plugin_hooks::hide_media::is_hidden(message.id) {
@@ -12831,7 +13068,7 @@ impl Root {
                     attachment.height.unwrap_or(1),
                 );
                 let (width, height) = (width as f32, height as f32);
-                let shown = width.min(self.content_width.max(1.));
+                let shown = width.min(self.effective_content_width());
                 let (width, height) = (px(shown), px(height * shown / width));
                 if attachment.is_video() {
                     let video = if inline_video {
@@ -12884,7 +13121,7 @@ impl Root {
             .iter()
             .map(|picture| (picture.width.unwrap_or(1), picture.height.unwrap_or(1)))
             .collect();
-        let width = self.content_width.max(1.);
+        let width = self.effective_content_width();
         let cell = |index: usize, size: (f32, f32), cx: &mut Context<Self>| {
             let attachment = pictures[index];
             let tile = self.attachment_tile_obscured(
@@ -13027,9 +13264,25 @@ impl Root {
                     )
                     .when(
                         !copy.content.is_empty() && !self.hides_inline_media_content(&copy),
-                        |this| this.child(self.content_in(&copy, cx)),
+                        |this| {
+                            let prev_offset = self.block_offset_override.get();
+                            if prev_offset != 0 {
+                                self.block_offset_override.set(prev_offset + 500);
+                            }
+                            let rendered = self.content_in(&copy, cx);
+                            self.block_offset_override.set(prev_offset);
+                            this.child(rendered)
+                        },
                     )
-                    .children(self.accessories(&copy, cx))
+                    .children({
+                        let prev_offset = self.block_offset_override.get();
+                        if prev_offset != 0 {
+                            self.block_offset_override.set(prev_offset + 500);
+                        }
+                        let rendered = self.accessories(&copy, cx);
+                        self.block_offset_override.set(prev_offset);
+                        rendered
+                    })
                     // Not in the pinned client: BetterForwards' footer in place of the base's
                     // (`plugin_hooks/better_forwards.rs`).
                     .children(self.better_forwards_footer(message, cx))
@@ -13190,7 +13443,7 @@ impl Root {
             Some(crate::plugins::markdown_tables::Segment::Table(_))
         );
         let mut children: Vec<AnyElement> = Vec::new();
-        let mut block_offset = 0u32;
+        let mut block_offset = self.block_offset_override.get();
         let mut table_idx = 0usize;
         let mut trailing = 0.0f32;
         let mut reverted_alone = None;
@@ -13345,7 +13598,7 @@ impl Root {
             text,
             marker_color,
             blocks,
-            0,
+            self.block_offset_override.get(),
             &marks,
             reverted,
             true,
@@ -13698,6 +13951,7 @@ impl Root {
                         cx,
                     )
                     .relative()
+                    .rounded_r(px(4.))
                     .children(self.flash_layers(id))
                     .when_some(rest, |this, token| this.bg(color(token)))
                     .when(ephemeral && !mentioned, |this| {
@@ -14200,8 +14454,16 @@ impl Root {
                                         self.message_author_trigger(
                                             format!("avatar-{id}"),
                                             message,
-                                            div().size(px(40.)).children(
-                                                self.live_avatar(&message.author, 40., playing, cx)
+                                            div()
+                                                .relative()
+                                                .size(px(40.))
+                                                .children(
+                                                    self.live_avatar(
+                                                        &message.author,
+                                                        40.,
+                                                        playing,
+                                                        cx,
+                                                    )
                                                     .or_else(|| {
                                                         avatar.map(|image| {
                                                             img(image)
@@ -14210,7 +14472,13 @@ impl Root {
                                                                 .into_any_element()
                                                         })
                                                     }),
-                                            ),
+                                                )
+                                                .children(self.chat_avatar_decoration(
+                                                    &message.author,
+                                                    playing,
+                                                    format!("chat-deco-{id}"),
+                                                    cx,
+                                                )),
                                             cx,
                                         ),
                                     ),
@@ -14377,6 +14645,7 @@ impl Root {
                 div()
                     .id(SharedString::from(format!("system-row-{id}")))
                     .relative()
+                    .rounded_r(px(4.))
                     .when(selected, |this| this.bg(over))
                     .when(!motion::reduced() && !hover_locked, |this| {
                         this.hover(move |style| style.bg(over))
@@ -15391,18 +15660,43 @@ impl Root {
                 )
         };
         let tool = |name: &'static str, cx: &mut Context<Self>| tool_sized(name, 20., cx);
+        let tool_lottie = |name: &'static str,
+                           lottie_id: &'static str,
+                           anim: lottie_icon::Anim,
+                           size: f32,
+                           cx: &mut Context<Self>| {
+            let tint = color(if lottie_icon::hovered(lottie_id) {
+                "--interactive-text-active"
+            } else {
+                "--interactive-text-default"
+            });
+            self.header_stop(div().id(name), name, cx)
+                .size(px(32.))
+                .flex_none()
+                .flex()
+                .items_center()
+                .justify_center()
+                .cursor_pointer()
+                .rounded(px(8.))
+                .hover(|style| style.bg(color("--interactive-background-selected")))
+                .rule(motion::Rule::ComposerButton)
+                .on_hover(voice_view::lottie_hover(lottie_id.to_owned(), cx))
+                .child(lottie_icon::icon(lottie_id, anim, None, size, tint))
+        };
         // GIF opens the expression picker on its tab, from the same place as the emoji button.
-        let gif_button = tool("gif", cx).on_click(cx.listener(move |this, _, window, cx| {
-            let composer = this.tip_anchors.borrow().get("composer-box").copied();
-            if let Some(bounds) = composer {
-                this.open_picker_tab(
-                    picker::Tab::Gifs,
-                    gpui::point(bounds.left(), bounds.top() - px(9.)),
-                    window,
-                    cx,
-                );
-            }
-        }));
+        let gif_button = tool_lottie("gif", "composer-gif-lottie", lottie_icon::Anim::Gif, 20., cx)
+            .on_click(cx.listener(move |this, _, window, cx| {
+                lottie_icon::click("composer-gif-lottie");
+                let composer = this.tip_anchors.borrow().get("composer-box").copied();
+                if let Some(bounds) = composer {
+                    this.open_picker_tab(
+                        picker::Tab::Gifs,
+                        gpui::point(bounds.left(), bounds.top() - px(9.)),
+                        window,
+                        cx,
+                    );
+                }
+            }));
         let docked = self.voice_chat_docked();
         // Module 989161 observes the text area's border box and drops the GIF and sticker buttons at 450 or narrower,
         // and always in a DM with a bot (module 177640).
@@ -15439,14 +15733,21 @@ impl Root {
         let gift_icon_btn = self.with_tip(
             "composer-gift",
             tooltip::Tip::text(gift_tip, tooltip::Side::Top),
-            tool("gift", cx)
-                .aria_label(gift_aria)
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    cx.stop_propagation();
-                    this.gift_coachmark = None;
-                    this.gift_menu_open = !this.gift_menu_open;
-                    cx.notify();
-                })),
+            tool_lottie(
+                "gift",
+                "composer-gift-lottie",
+                lottie_icon::Anim::Gift,
+                20.,
+                cx,
+            )
+            .aria_label(gift_aria)
+            .on_click(cx.listener(move |this, _, _, cx| {
+                lottie_icon::click("composer-gift-lottie");
+                cx.stop_propagation();
+                this.gift_coachmark = None;
+                this.gift_menu_open = !this.gift_menu_open;
+                cx.notify();
+            })),
             cx,
         );
         let gift_button = div()
@@ -15740,19 +16041,34 @@ impl Root {
                 cx,
             )
         });
-        let sticker_button =
-            tool("sticker", cx).on_click(cx.listener(move |this, _, window, cx| {
-                let composer = this.tip_anchors.borrow().get("composer-box").copied();
-                if let Some(bounds) = composer {
-                    this.open_picker_tab(
-                        picker::Tab::Stickers,
-                        gpui::point(bounds.left(), bounds.top() - px(9.)),
-                        window,
-                        cx,
-                    );
-                }
-            }));
-        let apps_button = tool("apps", cx).on_click(cx.listener(|this, _, window, cx| {
+        let sticker_button = tool_lottie(
+            "sticker",
+            "composer-sticker-lottie",
+            lottie_icon::Anim::Sticker,
+            20.,
+            cx,
+        )
+        .on_click(cx.listener(move |this, _, window, cx| {
+            lottie_icon::click("composer-sticker-lottie");
+            let composer = this.tip_anchors.borrow().get("composer-box").copied();
+            if let Some(bounds) = composer {
+                this.open_picker_tab(
+                    picker::Tab::Stickers,
+                    gpui::point(bounds.left(), bounds.top() - px(9.)),
+                    window,
+                    cx,
+                );
+            }
+        }));
+        let apps_button = tool_lottie(
+            "apps",
+            "composer-apps-lottie",
+            lottie_icon::Anim::Activity,
+            20.,
+            cx,
+        )
+        .on_click(cx.listener(|this, _, window, cx| {
+            lottie_icon::click("composer-apps-lottie");
             this.open_launcher(window, cx);
         }));
         // The send button (`eu`, module 4025): a 1px separator and a 32px button after the other buttons, drawn when
@@ -16400,6 +16716,7 @@ fn plain_code_piece(code_font: &Font, color: Hsla, text: String) -> Piece {
         hover_underline: false,
         gradient: None,
         wiggle: None,
+        highlight: None,
     }
 }
 
@@ -16715,11 +17032,15 @@ impl Render for Root {
         self.prepare_nameplate_animations(window, cx);
         self.profile_effects_sweep(window, cx);
         self.sticker_player_sweep(window, cx);
-        let avatars = (
-            self.data_revision,
-            self.guild,
-            self.profile.as_ref().map(|profile| profile.user),
-        );
+        let avatars = AvatarPrepKey {
+            revision: self.data_revision,
+            guild: self.guild,
+            channel: self.channel,
+            profile_user: self.profile.as_ref().map(|profile| profile.user),
+            full_profile_user: self.full_profile.as_ref().map(|profile| profile.user),
+            editor_open: self.profile_editor.is_some(),
+            status_open: self.status_popout.is_some(),
+        };
         if changed(&mut self.prepared.avatars, avatars) {
             self.prepare_member_avatars(window, cx);
         }
@@ -16754,7 +17075,25 @@ impl Render for Root {
         self.prepare_guild_guide();
         self.prepare_sidebar_events();
         self.prepare_channel_browser(cx);
-        self.prepare_live_activities(cx);
+        if self.spotify_actions.has_pending() {
+            self.spotify_render_lifecycle();
+        }
+        let live_key = LiveActivitiesKey {
+            data_revision: self.data_revision,
+            guild: self.guild,
+            channel: self.channel,
+            profile_user: self.profile.as_ref().map(|profile| profile.user),
+            full_profile_user: self.full_profile.as_ref().map(|profile| profile.user),
+            profile_editor: self.profile_editor.is_some(),
+            status_popout: self.status_popout.is_some(),
+            show_dm_profile: self.show_dm_profile,
+            voice_popout_user: self.voice_popout_user(),
+            settings_open: self.settings.is_some(),
+            live_fetch_rev: self.live_fetch_rev,
+        };
+        if changed(&mut self.prepared.live_activities, live_key) {
+            self.prepare_live_activities(cx);
+        }
         // Not in the pinned client: StreamingCodecDisabler's filter (`plugin_hooks/streaming_codec_disabler.rs`).
         plugin_hooks::sync_streaming_codecs();
         // Not in the pinned client: USRBG's list, once (`plugin_hooks/usrbg.rs`).
@@ -16942,6 +17281,7 @@ impl Render for Root {
         let soundboard_echo_layer = self.soundboard_echo_layer(cx);
         let locale_error = self.locale_error_layer();
         let app_storefront = self.app_storefront_layer(window, cx);
+        let snowfall = self.snowfall_overlay(cx);
         let element = div()
             .id("root")
             .track_focus(&self.focus)
@@ -17967,14 +18307,23 @@ impl Render for Root {
                 gpui::canvas(
                     |_, _, _| (),
                     move |_, (), window, _| {
-                        window.on_mouse_event(move |_: &MouseDownEvent, phase, window, cx| {
+                        window.on_mouse_event(move |event: &MouseDownEvent, phase, window, cx| {
                             if phase != gpui::DispatchPhase::Capture {
                                 return;
                             }
                             let _ = root.update(cx, |this, _| {
+                                let mut selection_cleared = false;
+                                if event.button != MouseButton::Right
+                                    && !(event.button == MouseButton::Left
+                                        && event.modifiers.shift)
+                                {
+                                    let mut sel = this.selection.borrow_mut();
+                                    selection_cleared = sel.range().is_some();
+                                    sel.clear();
+                                }
                                 let was_keyboard = this.keys.keyboard_mode_is_on();
                                 this.keys.pointer_used();
-                                if was_keyboard {
+                                if was_keyboard || selection_cleared {
                                     window.refresh();
                                 }
                             });
@@ -18131,6 +18480,7 @@ impl Render for Root {
             .children(self.role_popout_layer(cx))
             .children(self.header_popout_layer(window, cx))
             .children(self.voice_hover_layer(cx))
+            .children(self.pins_popout(window, cx))
             .children(self.profile_layer(window, cx))
             .children(self.role_picker_layer(window, cx))
             // Not in the pinned client: PermissionsViewer's member popout (`plugin_hooks/permissions_viewer.rs`).
@@ -18871,7 +19221,6 @@ impl Render for Root {
             .children(self.notify_menu(window, cx))
             .children(self.notify_mute_submenu(window, cx))
             .children(self.unpin_modal(cx))
-            .children(self.pins_popout(window, cx))
             .children(self.forward_modal(window, cx))
             .children(self.full_profile_modal(window, cx))
             .children(self.profile_menu_layer(cx))
@@ -18982,7 +19331,7 @@ impl Render for Root {
             .children(self.custom_folder_icon_modal(cx))
             .children(self.new_plugins_modal(cx))
             .children(self.profile_sets_modal(cx))
-            .children(self.snowfall_overlay(cx))
+            .children(snowfall)
             .children(self.cursor_buddy_overlay(cx))
             .children(self.toast_notifications_layer(cx))
             .children(self.invisible_chat_modals(cx))

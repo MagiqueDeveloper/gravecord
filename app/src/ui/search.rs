@@ -18,7 +18,7 @@ mod inline;
 
 pub(super) const RESULTS_KEY: &str = "search-results";
 /// `rgba(253, 184, 51, 0.3)` behind matched words in the capture.
-const HIGHLIGHT: u32 = 0xfdb8334d;
+pub(super) const HIGHLIGHT: u32 = 0xfdb8334d;
 
 fn first_http_url(content: &str) -> Option<String> {
     content.split_whitespace().find_map(|token| {
@@ -272,7 +272,7 @@ fn decode(text: &str) -> String {
 
 /// The results of either search: a GET's body, or the messages tab of the tabs search's answer (`body.tabs.messages`,
 /// which carries `total_results`, `messages`, `threads` as the GET's body does).
-fn results_body(fetched: &serde_json::Value) -> &serde_json::Value {
+pub(super) fn results_body(fetched: &serde_json::Value) -> &serde_json::Value {
     let body = if fetched.get("ok").is_some() && fetched.get("status").is_some() {
         &fetched["body"]
     } else {
@@ -840,20 +840,63 @@ impl Root {
     fn search_result(
         &self,
         message: &Message,
+        card_index: usize,
         words: &[String],
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let avatar = self.images.get(&avatar_source(&message.author).0).cloned();
+        let avatar = self
+            .images
+            .get(&self.guild_avatar_source(&message.author).0)
+            .cloned();
         let target = message.clone();
         let menu_target = message.clone();
+        let group = SharedString::from(format!("search-card-{}", message.id));
+        let avatar_trigger = self.message_author_trigger(
+            format!("search-avatar-{}", message.id),
+            message,
+            div()
+                .size(px(40.))
+                .rounded_full()
+                .overflow_hidden()
+                .children(avatar.map(|image| img(image).size(px(40.)).rounded_full())),
+            cx,
+        );
+        let author_trigger = self.message_author_trigger(
+            format!("search-author-{}", message.id),
+            message,
+            div()
+                .line_height(px(22.))
+                .font_weight(FontWeight(500.))
+                .text_color(self.guild_author_color(message.author.id, "--text-strong"))
+                .hover(|style| style.underline())
+                .child(self.guild_display_name(&message.author)),
+            cx,
+        );
+        let prev_media_width = self.media_width_override.replace(Some(295.));
+        let prev_block_offset = self.block_offset_override.replace(
+            crate::inline::scoped_block_offset(crate::inline::SEARCH_BLOCK_OFFSET, card_index),
+        );
+        let prev_words = std::mem::replace(&mut *self.search_highlight_words.borrow_mut(), words.to_vec());
+        let body = (!message.content.is_empty() && !self.hides_inline_media_content(message))
+            .then(|| self.content_in(message, cx));
+        let forwarded = self.forwarded_block(message, cx);
+        let accessories = self.accessories(message, cx);
+        *self.search_highlight_words.borrow_mut() = prev_words;
+        self.block_offset_override.set(prev_block_offset);
+        self.media_width_override.set(prev_media_width);
         div()
             .id(SharedString::from(format!("search-result-{}", message.id)))
+            .group(group.clone())
+            .relative()
             // Module 36544 `handleContextMenu`: the result's own menu (module 847342).
-            .on_mouse_down(
+            .on_mouse_up(
                 gpui::MouseButton::Right,
-                cx.listener(move |this, event: &gpui::MouseDownEvent, _, cx| {
+                cx.listener(move |this, event: &gpui::MouseUpEvent, _, cx| {
                     cx.stop_propagation();
                     if this.menu_hit.is_none()
+                        && this.chat_extra.game_mention_hit.is_none()
+                        && this.chat_extra.mention_hit.is_none()
+                        && this.chat_extra.attachment_hit.is_none()
                         && let Some(url) = first_http_url(&menu_target.content)
                     {
                         this.menu_hit = Some((
@@ -872,17 +915,8 @@ impl Root {
             .border_1()
             .border_color(color("--border-subtle"))
             .bg(color("--background-surface-high"))
-            .cursor_pointer()
+            .overflow_hidden()
             .hover(|style| style.bg(color("--background-surface-higher")))
-            .on_click(cx.listener(move |this, _, _, cx| {
-                // Module 36544: `k.A(e, n) && n()`, the check of module 81437 before the route changes.
-                if !this.jump_allowed(&target) {
-                    cx.notify();
-                    return;
-                }
-                this.jump_to_message_in(this.guild, target.channel_id, target.id, true, None);
-                cx.notify();
-            }))
             .child(
                 div()
                     .relative()
@@ -895,19 +929,14 @@ impl Root {
                             .left(px(16.))
                             .top(px(10.))
                             .size(px(40.))
-                            .children(avatar.map(|image| img(image).size(px(40.)).rounded_full())),
+                            .child(avatar_trigger),
                     )
                     .child(
                         div()
                             .h(px(22.))
                             .flex()
                             .items_center()
-                            .child(
-                                div()
-                                    .font_weight(FontWeight(500.))
-                                    .text_color(color("--text-strong"))
-                                    .child(message.author.display_name().to_owned()),
-                            )
+                            .child(author_trigger)
                             .child(
                                 div()
                                     .ml(px(4.))
@@ -920,89 +949,52 @@ impl Root {
                                     )),
                             ),
                     )
-                    .child(self.highlighted(&message.content, words, 16., 400.))
-                    .children(
-                        (!message.is_voice_message())
-                            .then(|| {
-                                let images: Vec<_> = message
-                                    .attachments
-                                    .iter()
-                                    .filter(|attachment| attachment.is_image())
-                                    .take(4)
-                                    .collect();
-                                (!images.is_empty()).then(|| {
-                                    div()
-                                        .mt(px(8.))
-                                        .flex()
-                                        .flex_wrap()
-                                        .gap(px(8.))
-                                        .children(images.into_iter().map(|attachment| {
-                                            let key = format!("attachment:{}", attachment.id);
-                                            let preview_url =
-                                                super::media_image::attachment_preview_url(
-                                                    attachment,
-                                                )
-                                                .unwrap_or_else(|| attachment.url.clone());
-                                            let picture = self.images.get(&key).cloned();
-                                            if picture.is_none() {
-                                                self.want_image(key.clone(), preview_url, cx);
-                                            }
-                                            let full_url = attachment.url.clone();
-                                            let media_key = key.clone();
-                                            let open_key = key;
-                                            let clicked = message.clone();
-                                            div()
-                                                .id(SharedString::from(format!(
-                                                    "search-att-{}-{}",
-                                                    message.id, attachment.id
-                                                )))
-                                                .w(px(120.))
-                                                .h(px(84.))
-                                                .rounded(px(6.))
-                                                .overflow_hidden()
-                                                .bg(color("--background-mod-normal"))
-                                                .cursor_pointer()
-                                                .children(picture.map(|picture| {
-                                                    img(picture)
-                                                        .size_full()
-                                                        .object_fit(gpui::ObjectFit::Cover)
-                                                }))
-                                                .on_mouse_down(
-                                                    gpui::MouseButton::Right,
-                                                    cx.listener(
-                                                        move |this,
-                                                              event: &gpui::MouseDownEvent,
-                                                              _,
-                                                              _| {
-                                                            this.menu_hit = Some((
-                                                                event.position,
-                                                                super::menu::Hit::Media {
-                                                                    url: full_url.clone(),
-                                                                    key: media_key.clone(),
-                                                                },
-                                                            ));
-                                                        },
-                                                    ),
-                                                )
-                                                .on_click(cx.listener(move |this, _, _, cx| {
-                                                    cx.stop_propagation();
-                                                    this.preload_lightbox_item(&clicked, &open_key);
-                                                    this.open_lightbox(&clicked, &open_key, cx);
-                                                }))
-                                        }))
-                                })
-                            })
-                            .flatten(),
-                    )
-                    // A voice message result shows its player under the header, as the message row does.
-                    .children(message.is_voice_message().then(|| {
-                        div().mt(px(8.)).flex().children(
-                            message
-                                .attachments
-                                .iter()
-                                .map(|attachment| self.voice_pill(message, attachment, cx)),
-                        )
-                    })),
+                    .children(body)
+                    .children(forwarded)
+                    .children(accessories),
+            )
+            // `button_36544`: Jump button, top right while hovered, matching Pinned Messages.
+            .child(
+                div()
+                    .absolute()
+                    .top(px(8.))
+                    .right(px(8.))
+                    .invisible()
+                    .group_hover(group, |style| style.visible())
+                    .child(
+                        div()
+                            .id(SharedString::from(format!("search-jump-{}", message.id)))
+                            .h(px(32.))
+                            .px(px(11.))
+                            .rounded(px(8.))
+                            .border_1()
+                            .border_color(color("--control-secondary-border-default"))
+                            .bg(color("--control-secondary-background-default"))
+                            .cursor_pointer()
+                            .flex()
+                            .items_center()
+                            .text_size(px(14.))
+                            .line_height(px(18.))
+                            .font_weight(FontWeight(500.))
+                            .text_color(color("--control-secondary-text-default"))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                cx.stop_propagation();
+                                // Module 36544: `k.A(e, n) && n()`, the check of module 81437 before the route changes.
+                                if !this.jump_allowed(&target) {
+                                    cx.notify();
+                                    return;
+                                }
+                                this.jump_to_message_in(
+                                    this.guild,
+                                    target.channel_id,
+                                    target.id,
+                                    true,
+                                    None,
+                                );
+                                cx.notify();
+                            }))
+                            .child(dc_intl::tr("Jump")),
+                    ),
             )
             .into_any_element()
     }
@@ -1218,7 +1210,10 @@ impl Root {
                     .children(
                         results[index..end]
                             .iter()
-                            .map(|message| self.search_result(message, &words, cx)),
+                            .enumerate()
+                            .map(|(offset, message)| {
+                                self.search_result(message, index + offset, &words, cx)
+                            }),
                     )
                     .into_any_element(),
             );
@@ -1605,5 +1600,57 @@ mod tests {
         assert_eq!(payload["tabs"]["messages"]["sort_by"], "relevance");
         assert_eq!(payload["tabs"]["messages"]["sort_order"], "desc");
         assert_eq!(payload["tabs"]["messages"]["offset"], 25);
+    }
+
+    #[test]
+    fn split_search_highlight_spans_preserves_links_and_skips_spoilers() {
+        use dc_markdown::{Kind, Span, Style};
+
+        let spans = vec![
+            Span {
+                text: "See rust guide".to_owned(),
+                style: Style::default(),
+                kind: Kind::Text,
+            },
+            Span {
+                text: "https://example.com/rust".to_owned(),
+                style: Style::default(),
+                kind: Kind::Link("https://example.com/rust".to_owned()),
+            },
+            Span {
+                text: "secret rust".to_owned(),
+                style: Style {
+                    spoiler: true,
+                    ..Style::default()
+                },
+                kind: Kind::Text,
+            },
+        ];
+        let words = vec!["rust".to_owned()];
+        let (out, matched) = super::super::Root::split_search_highlight_spans(&spans, &words);
+        assert_eq!(out.len(), matched.len());
+
+        let summary: Vec<(&str, bool, bool)> = out
+            .iter()
+            .zip(matched.iter())
+            .map(|(span, &hit)| {
+                (
+                    span.text.as_str(),
+                    hit,
+                    matches!(&span.kind, Kind::Link(url) if url == "https://example.com/rust"),
+                )
+            })
+            .collect();
+        assert_eq!(
+            summary,
+            vec![
+                ("See ", false, false),
+                ("rust", true, false),
+                (" guide", false, false),
+                ("https://example.com/", false, true),
+                ("rust", true, true),
+                ("secret rust", false, false),
+            ]
+        );
     }
 }

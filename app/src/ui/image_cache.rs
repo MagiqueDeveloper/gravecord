@@ -50,6 +50,8 @@ pub(super) struct Tracker<V> {
     budget: usize,
     idle_after: Duration,
     evicted: usize,
+    partial_merges: u32,
+    last_reconcile: Option<Instant>,
 }
 
 impl<V> Tracker<V> {
@@ -61,6 +63,8 @@ impl<V> Tracker<V> {
             budget,
             idle_after,
             evicted: 0,
+            partial_merges: 0,
+            last_reconcile: None,
         }
     }
 
@@ -72,6 +76,7 @@ impl<V> Tracker<V> {
         pictures: impl IntoIterator<Item = (u64, V, usize)>,
         now: Instant,
     ) {
+        self.partial_merges = 0;
         let ids = self.record_pictures(pictures, now);
         if !ids.is_empty() {
             self.on_screen.insert(window, ids);
@@ -87,6 +92,7 @@ impl<V> Tracker<V> {
         pictures: impl IntoIterator<Item = (u64, V, usize)>,
         now: Instant,
     ) {
+        self.partial_merges = self.partial_merges.saturating_add(1);
         let ids = self.record_pictures(pictures, now);
         let kept = self.on_screen.entry(window).or_default();
         for id in kept.iter() {
@@ -95,6 +101,22 @@ impl<V> Tracker<V> {
             }
         }
         kept.extend(ids);
+    }
+
+    /// Whether partial region merges pushed decoded usage high enough (> 1.5x budget) that a single full-region
+    /// repaint should reconcile `on_screen` (at most once every 30s) so scrolled-off images can evict cleanly.
+    pub(super) fn needs_reconcile(&mut self, now: Instant) -> bool {
+        if self.partial_merges == 0 || self.used <= self.budget + self.budget / 2 {
+            return false;
+        }
+        let cooled_down = self
+            .last_reconcile
+            .is_none_or(|at| now.saturating_duration_since(at) >= Duration::from_secs(30));
+        if !cooled_down {
+            return false;
+        }
+        self.last_reconcile = Some(now);
+        true
     }
 
     fn record_pictures(
@@ -193,7 +215,7 @@ thread_local! {
 /// and the picture's atlas texture. Whether a later sweep may still have something to drop.
 pub(super) fn sweep(cx: &mut App) -> bool {
     let now = Instant::now();
-    let (dropped, more) = CACHE.with(|cache| {
+    let (dropped, more, reconcile) = CACHE.with(|cache| {
         let mut cache = cache.borrow_mut();
         for (window, pictures) in gpui::take_painted_images() {
             let items = pictures.into_iter().map(|(image, render)| {
@@ -207,13 +229,17 @@ pub(super) fn sweep(cx: &mut App) -> bool {
             }
         }
         let dropped = cache.evict(now);
-        (dropped, cache.has_unprotected())
+        let reconcile = cache.needs_reconcile(now);
+        (dropped, cache.has_unprotected(), reconcile)
     });
     for (image, render) in dropped {
         cx.drop_image(render, None);
         image.remove_asset(cx);
     }
-    more
+    if reconcile {
+        super::regions::notify_root(cx);
+    }
+    more || reconcile
 }
 
 thread_local! {
@@ -244,6 +270,11 @@ pub(crate) fn start(cx: &mut App) {
 /// Image ids painted in the latest frames of any window; their encoded bytes stay pinned while on screen.
 pub(super) fn protected_ids() -> HashSet<u64> {
     CACHE.with(|cache| cache.borrow().protected_ids())
+}
+
+/// Decoded image bytes currently tracked across all windows.
+pub(super) fn used_bytes() -> usize {
+    CACHE.with(|cache| cache.borrow().used)
 }
 
 /// The pictures kept and their decoded bytes, for the perf harness.
@@ -395,5 +426,20 @@ mod tests {
         dropped.sort();
         assert_eq!(dropped, vec![1, 2]);
         assert_eq!(cache.len(), 1);
+    }
+
+    #[test]
+    fn partial_merge_over_high_watermark_schedules_throttled_reconcile() {
+        let (mut cache, base) = tracker();
+        // Budget 100 -> high watermark is 150.
+        cache.painted(1, [(1, 1, 80)], at(base, 0));
+        cache.painted_merged(1, [(2, 2, 80)], at(base, 1));
+        assert_eq!(cache.used(), 160);
+        assert!(cache.needs_reconcile(at(base, 2)));
+        assert!(!cache.needs_reconcile(at(base, 10)), "cooldown within 30s");
+        assert!(cache.needs_reconcile(at(base, 33)), "cooldown elapsed");
+        // Full paint resets partial merge counter.
+        cache.painted(1, [(1, 1, 80), (2, 2, 80)], at(base, 34));
+        assert!(!cache.needs_reconcile(at(base, 70)));
     }
 }

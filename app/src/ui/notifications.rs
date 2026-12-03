@@ -176,11 +176,17 @@ impl Root {
         let user = self.stores.current_user.as_ref().map(|user| user.id);
         let disabled = !crate::notifications::switch_value("enable_unread_message_badge", user)
             .unwrap_or(true);
-        let requests = dc_state::unread::desktop_requests(&self.stores);
+        let requests = if super::plugin_hooks::hide_friend_request_count() {
+            0
+        } else {
+            dc_state::unread::desktop_requests(&self.stores)
+        };
         let count =
             dc_state::unread::badge_count(counts.high_mentions, requests, counts.unread, disabled);
-        // Not in the pinned client: NoSystemBadge makes `setBadge` do nothing.
-        if !crate::plugin_on!("NoSystemBadge") {
+        // Not in the pinned client: NoSystemBadge makes `setBadge` do nothing; clear any existing badge if toggled on.
+        if crate::plugin_on!("NoSystemBadge") {
+            self.notification_runtime.clear_badge_if_shown();
+        } else {
             self.notification_runtime.badge(count);
         }
         self.refresh_tray(dc_state::unread::tray_unread(

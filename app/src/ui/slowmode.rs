@@ -62,6 +62,7 @@ fn interval_text(seconds: u64) -> String {
 
 impl Root {
     pub(super) fn restore_slowmode_draft(&mut self, cx: &mut Context<Self>) {
+        self.sync_channel_attachments();
         let Some(channel) = self.channel else {
             return;
         };

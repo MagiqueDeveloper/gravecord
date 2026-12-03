@@ -67,7 +67,7 @@ impl Marker {
     }
 }
 
-/// The tray animations.
+/// The tray and chrome icon animations.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum Anim {
     ScreenShare,
@@ -77,6 +77,11 @@ pub(crate) enum Anim {
     Soundboard,
     Activity,
     Disconnect,
+    Settings,
+    Gift,
+    Gif,
+    Sticker,
+    NoiseSuppression,
 }
 
 const SCREEN_SHARE: [Marker; 4] = [
@@ -106,10 +111,20 @@ const DEAFEN: [Marker; 4] = [
 const SOUNDBOARD: [Marker; 1] = [Marker::new("all", 0, 66)];
 const ACTIVITY: [Marker; 2] = [Marker::new("hover", 0, 59), Marker::new("click", 68, 26)];
 const DISCONNECT: [Marker; 1] = [Marker::new("all", 0, 90)];
+const SETTINGS: [Marker; 1] = [Marker::new("all", 0, 66)];
+const GIFT: [Marker; 1] = [Marker::new("all", 0, 66)];
+const GIF: [Marker; 2] = [Marker::new("click", 0, 66), Marker::new("hover", 90, 40)];
+const STICKER: [Marker; 2] = [Marker::new("click", 0, 66), Marker::new("hover", 90, 40)];
+const NOISE_SUPPRESSION: [Marker; 4] = [
+    Marker::new("disable", 0, 70),
+    Marker::new("enable", 100, 70),
+    Marker::new("hover_enabled", 200, 70),
+    Marker::new("hover_disabled", 300, 70),
+];
 
 impl Anim {
     #[cfg(any(test, feature = "capture"))]
-    pub(crate) const ALL: [Anim; 7] = [
+    pub(crate) const ALL: [Anim; 12] = [
         Anim::ScreenShare,
         Anim::Camera,
         Anim::Microphone,
@@ -117,9 +132,14 @@ impl Anim {
         Anim::Soundboard,
         Anim::Activity,
         Anim::Disconnect,
+        Anim::Settings,
+        Anim::Gift,
+        Anim::Gif,
+        Anim::Sticker,
+        Anim::NoiseSuppression,
     ];
 
-    /// The file stem under `app/assets/lottie/call`.
+    /// The file stem under `app/assets/lottie/call` or `app/assets/lottie/icons`.
     #[cfg(any(test, feature = "capture"))]
     pub(crate) fn name(self) -> &'static str {
         match self {
@@ -130,6 +150,11 @@ impl Anim {
             Anim::Soundboard => "soundboard",
             Anim::Activity => "activity",
             Anim::Disconnect => "disconnect",
+            Anim::Settings => "settings",
+            Anim::Gift => "gift",
+            Anim::Gif => "gif",
+            Anim::Sticker => "sticker",
+            Anim::NoiseSuppression => "noise_suppression",
         }
     }
 
@@ -147,6 +172,13 @@ impl Anim {
             Anim::Soundboard => include_str!("../../assets/lottie/call/soundboard.json"),
             Anim::Activity => include_str!("../../assets/lottie/call/activity.json"),
             Anim::Disconnect => include_str!("../../assets/lottie/call/disconnect.json"),
+            Anim::Settings => include_str!("../../assets/lottie/icons/settings.json"),
+            Anim::Gift => include_str!("../../assets/lottie/icons/gift.json"),
+            Anim::Gif => include_str!("../../assets/lottie/icons/gif.json"),
+            Anim::Sticker => include_str!("../../assets/lottie/icons/sticker.json"),
+            Anim::NoiseSuppression => {
+                include_str!("../../assets/lottie/icons/noise_suppression.json")
+            }
         }
     }
 
@@ -160,6 +192,11 @@ impl Anim {
             Anim::Soundboard => &SOUNDBOARD,
             Anim::Activity => &ACTIVITY,
             Anim::Disconnect => &DISCONNECT,
+            Anim::Settings => &SETTINGS,
+            Anim::Gift => &GIFT,
+            Anim::Gif => &GIF,
+            Anim::Sticker => &STICKER,
+            Anim::NoiseSuppression => &NOISE_SUPPRESSION,
         }
     }
 
@@ -174,7 +211,7 @@ impl Anim {
     pub(crate) fn hover_marker(self, state: Option<&str>) -> &'static str {
         match self {
             // 416696 and 446080: `"enable" === e ? "hover_disabled" : "hover_enabled"`.
-            Anim::ScreenShare | Anim::Camera => {
+            Anim::ScreenShare | Anim::Camera | Anim::NoiseSuppression => {
                 if state == Some("enable") {
                     "hover_disabled"
                 } else {
@@ -197,18 +234,17 @@ impl Anim {
                     "hover_deafened"
                 }
             }
-            Anim::Soundboard | Anim::Disconnect => "all",
-            Anim::Activity => "hover",
+            Anim::Soundboard | Anim::Disconnect | Anim::Settings | Anim::Gift => "all",
+            Anim::Activity | Anim::Gif | Anim::Sticker => "hover",
         }
     }
 
-    /// What a click on the tray button plays directly: the activity button plays `click` (168754), the soundboard
-    /// button plays `all` when it opens its picker (533978 `ed`). The toggles play through their state change instead
-    /// (the wrappers' `useEffect(() => () => play(), [state, play])`), and disconnect plays nothing on click.
+    /// What a click on the tray button plays directly: the activity, gif and sticker buttons play `click`,
+    /// the soundboard button plays `all` when it opens its picker, and toggles play through their state change.
     pub(crate) fn click_marker(self) -> Option<&'static str> {
         match self {
-            Anim::Activity => Some("click"),
-            Anim::Soundboard => Some("all"),
+            Anim::Activity | Anim::Gif | Anim::Sticker => Some("click"),
+            Anim::Soundboard | Anim::Gift => Some("all"),
             _ => None,
         }
     }
@@ -329,10 +365,18 @@ struct Art {
 ///   the deafen icon have one).
 /// * A trim path whose start equals its end draws nothing in lottie-web (`TrimModifier`: `s === e` empties the
 ///   paths); rasterlottie draws the untrimmed path instead. See `hide_empty_trims`.
+/// * A solid-color matte layer (`ty: 1`) is rejected by rasterlottie's support checker; rewriting it to an equivalent
+///   shape layer (`ty: 4`) with a filled rectangle of `(sw, sh)` preserves its track-matte coverage.
 fn for_rasterlottie(value: &mut serde_json::Value) {
     use serde_json::Value;
     match value {
         Value::Object(map) => {
+            if map.get("ty").and_then(Value::as_i64) == Some(1)
+                && map.contains_key("sw")
+                && map.contains_key("sh")
+            {
+                solid_layer_to_shape(map);
+            }
             if map.get("ty").and_then(Value::as_i64) == Some(4) {
                 hide_empty_trims(map);
             }
@@ -354,6 +398,62 @@ fn for_rasterlottie(value: &mut serde_json::Value) {
         Value::Array(items) => items.iter_mut().for_each(for_rasterlottie),
         _ => {}
     }
+}
+
+fn parse_solid_hex(hex: Option<&serde_json::Value>) -> [f64; 4] {
+    let Some(raw) = hex.and_then(|v| v.as_str()) else {
+        return [1., 1., 1., 1.];
+    };
+    let clean = raw.trim().trim_start_matches('#');
+    if clean.len() < 6 {
+        return [1., 1., 1., 1.];
+    }
+    let byte = |range: std::ops::Range<usize>| {
+        u8::from_str_radix(&clean[range], 16)
+            .map(|n| f64::from(n) / 255.)
+            .unwrap_or(1.)
+    };
+    [byte(0..2), byte(2..4), byte(4..6), 1.]
+}
+
+fn solid_layer_to_shape(layer: &mut serde_json::Map<String, serde_json::Value>) {
+    use serde_json::{Value, json};
+    let sw = layer.remove("sw").and_then(|v| v.as_f64()).unwrap_or(0.);
+    let sh = layer.remove("sh").and_then(|v| v.as_f64()).unwrap_or(0.);
+    let sc = layer.remove("sc");
+    let color = parse_solid_hex(sc.as_ref());
+    layer.insert("ty".to_owned(), Value::from(4));
+    layer.insert(
+        "shapes".to_owned(),
+        json!([{
+            "ty": "gr",
+            "nm": "Solid",
+            "bm": 0,
+            "it": [
+                {
+                    "ty": "rc",
+                    "d": 1,
+                    "p": { "a": 0, "k": [sw / 2., sh / 2.] },
+                    "s": { "a": 0, "k": [sw, sh] },
+                    "r": { "a": 0, "k": 0 }
+                },
+                {
+                    "ty": "fl",
+                    "c": { "a": 0, "k": color },
+                    "o": { "a": 0, "k": 100 },
+                    "r": 1
+                },
+                {
+                    "ty": "tr",
+                    "p": { "a": 0, "k": [0, 0] },
+                    "a": { "a": 0, "k": [0, 0] },
+                    "s": { "a": 0, "k": [100, 100] },
+                    "r": { "a": 0, "k": 0 },
+                    "o": { "a": 0, "k": 100 }
+                }
+            ]
+        }]),
+    );
 }
 
 /// The value of a scalar property (static, or keyframed in the layer's own frames) at frame `at`, when it is not
@@ -1136,6 +1236,18 @@ mod tests {
         assert_eq!(Anim::Soundboard.hover_marker(None), "all");
         assert_eq!(Anim::Disconnect.hover_marker(None), "all");
         assert_eq!(Anim::Activity.hover_marker(None), "hover");
+        assert_eq!(Anim::Settings.hover_marker(None), "all");
+        assert_eq!(Anim::Gift.hover_marker(None), "all");
+        assert_eq!(Anim::Gif.hover_marker(None), "hover");
+        assert_eq!(Anim::Sticker.hover_marker(None), "hover");
+        assert_eq!(
+            Anim::NoiseSuppression.hover_marker(Some("enable")),
+            "hover_disabled"
+        );
+        assert_eq!(
+            Anim::NoiseSuppression.hover_marker(Some("disable")),
+            "hover_enabled"
+        );
         for anim in Anim::ALL {
             assert!(anim.marker(anim.hover_marker(None)).is_some());
             if let Some(click) = anim.click_marker() {

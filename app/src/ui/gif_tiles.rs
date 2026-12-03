@@ -484,7 +484,7 @@ impl Cache {
         self.frame(key).is_some()
     }
 
-    fn decoded_used(&self) -> usize {
+    pub(super) fn decoded_used(&self) -> usize {
         self.entries.values().map(Tile::bytes).sum()
     }
 

@@ -275,7 +275,7 @@ impl Root {
             None
         };
         let static_layer = if tile_layer.is_none() || anim_t < 0.99 {
-            self.shop_img(static_url).map(|art| {
+            self.shop_img_box(static_url, size.0, size.1).map(|art| {
                 div()
                     .absolute()
                     .inset_0()
@@ -546,7 +546,9 @@ impl Root {
                 let layers: Vec<_> = if effect.is_some() {
                     Vec::new()
                 } else {
-                    urls.iter().filter_map(|url| self.shop_img(url)).collect()
+                    urls.iter()
+                        .filter_map(|url| self.shop_img_box(url, size, size))
+                        .collect()
                 };
                 // Module 395744 on a frame (`role: img`): "Profile Frame Preview: {label}".
                 let frame_label = (product.kind == data::KIND_PROFILE_FRAME)
@@ -574,7 +576,7 @@ impl Root {
                     .into_any_element()
             }
             _ => {
-                let art = self.shop_img(&item_static(&product.sku_id));
+                let art = self.shop_img_box(&item_static(&product.sku_id), size * 0.5, size * 0.5);
                 div()
                     .size_full()
                     .flex()
