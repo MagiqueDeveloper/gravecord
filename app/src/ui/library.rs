@@ -543,6 +543,7 @@ impl Root {
         self.guild = None;
         self.channel = None;
         self.unread_from = None;
+        self.clear_navigation_overlays();
         self.stop_lurking_elsewhere();
         self.library.open = true;
         self.library.tab = tab;

@@ -2,8 +2,9 @@
 //! talks to them through the same command and event channels as the Windows host.
 
 use super::{
-    CAPTCHA_URL, Command, Error, HostEvent, Page, Placement, Px, RELAY_SCRIPT, Rgb, STILL_EVERY,
-    Shown, StillSlot, TRANSPARENT_STYLE_SCRIPT, Waker, WebHost, layout, relay_event,
+    ACTIVITY_RELAY_URL, CAPTCHA_URL, Command, Error, HostEvent, PLAYER_URL, Page, Placement, Px,
+    RELAY_SCRIPT, Rgb, STILL_EVERY, Shown, StillSlot, TRANSPARENT_STYLE_SCRIPT, Waker, WebHost,
+    layout, relay_event,
 };
 use block2::RcBlock;
 use dispatch2::{DispatchQueue, DispatchTime};
@@ -141,7 +142,7 @@ pub(super) fn start(
         .with_allow_link_preview(false)
         .with_new_window_req_handler(|_, _| wry::NewWindowResponse::Deny);
     let mut builder = match &page {
-        Page::Html(..) | Page::Url { .. } => {
+        Page::ActivityRelay { .. } | Page::Framed { .. } | Page::Url { .. } => {
             builder.with_data_store_identifier(profile_store_identifier(data_dir))
         }
         Page::Captcha { .. } | Page::Site(_) => builder.with_incognito(true),
@@ -150,17 +151,16 @@ pub(super) fn start(
         builder = builder.with_background_color((r, g, b, 255));
     }
     let mut local_page = None;
-    let captures_stills = matches!(&page, Page::Url { .. });
+    let captures_stills = matches!(&page, Page::Url { .. } | Page::Framed { .. });
     builder = match page {
-        Page::Html(html, _, _) => {
-            // Discord's Embedded App SDK accepts this origin. A unique path confines IPC to the
-            // supplied relay document, and its iframe sends only the origin as the referrer.
-            let url = format!(
-                "http://localhost:3333/__gravecord/activity/{}",
-                Uuid::new_v4()
-            );
-            local_page = Some((url, html));
+        Page::ActivityRelay { html, .. } => {
+            // Discord's Embedded App SDK accepts this origin, and its iframe sends only the origin as the referrer.
+            local_page = Some((ACTIVITY_RELAY_URL.to_owned(), html));
             builder.with_initialization_script(RELAY_SCRIPT)
+        }
+        Page::Framed { html, .. } => {
+            local_page = Some((PLAYER_URL.to_owned(), html));
+            builder.with_initialization_script(TRANSPARENT_STYLE_SCRIPT)
         }
         Page::Captcha { html, user_agent } => {
             local_page = Some((CAPTCHA_URL.to_owned(), html));

@@ -224,6 +224,7 @@ impl Root {
         self.guild = None;
         self.channel = None;
         self.unread_from = None;
+        self.clear_navigation_overlays();
         self.stop_lurking_elsewhere();
         self.message_requests.open = true;
         self.message_requests.tab = Tab::Requests;

@@ -57,22 +57,38 @@ fn pip_bounds(window: &Window) -> (f32, f32, f32, f32) {
 }
 
 fn user_json(user: &dc_state::User) -> Value {
-    let mut value = json!({
+    json!({
         "id": user.id.to_string(),
         "username": user.username,
         "discriminator": user.discriminator,
         "global_name": user.global_name,
+        "avatar": user.avatar,
         "avatar_decoration_data": null,
         "bot": user.bot,
         "flags": 0,
         "public_flags": 0,
         "premium_type": 0,
-    });
-    // For a page on `postMessage` a missing avatar is left out.
-    if let Some(avatar) = &user.avatar {
-        value["avatar"] = json!(avatar);
+    })
+}
+
+fn percent_decode(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let Ok(hex) = std::str::from_utf8(&bytes[i + 1..i + 3])
+            && let Ok(val) = u8::from_str_radix(hex, 16)
+        {
+            out.push(val);
+            i += 3;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
     }
-    value
+    String::from_utf8(out).unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned())
 }
 
 impl ActivityHost {
@@ -420,11 +436,13 @@ impl Root {
                 "--interactive-icon-default",
             )
             .on_click(cx.listener(move |this, _, _, cx| {
+                this.activities.text_stage_minimized = false;
                 #[cfg(target_os = "macos")]
                 this.open_activity_stage(target_guild, target_channel, cx);
                 #[cfg(not(target_os = "macos"))]
                 {
                     this.activities.pip = false;
+                    this.activities.pip_hidden = false;
                     if target_guild != 0 {
                         this.guild = Some(target_guild);
                     }
@@ -625,6 +643,10 @@ impl Root {
     fn activity_context(&self) -> Option<sdk::Context> {
         let running = self.activities.running.as_ref()?;
         let me = self.stores.current_user.as_ref()?;
+        let guild_id = Some(running.guild).filter(|g| *g != 0);
+        let guild = guild_id.and_then(|gid| self.stores.guild(gid));
+        let channel_id = Some(running.channel).filter(|c| *c != 0);
+
         let participants = running
             .instance
             .participants
@@ -637,8 +659,158 @@ impl Root {
                     .cloned()
                     .or_else(|| Some(me.clone()).filter(|me| me.id == id))
             })
-            .map(|user| user_json(&user))
+            .map(|user| {
+                let mut val = user_json(&user);
+                let nick = guild_id
+                    .and_then(|gid| self.stores.members.get(gid, user.id))
+                    .and_then(|m| m.nick.as_deref());
+                val["nickname"] = json!(nick);
+                val
+            })
             .collect();
+
+        let channel = channel_id.and_then(|cid| {
+            if let Some(g) = guild {
+                if let Some(ch) = g.channels.iter().find(|c| c.id == cid) {
+                    return Some(json!({
+                        "id": ch.id.to_string(),
+                        "guild_id": g.id.to_string(),
+                        "name": ch.name,
+                        "type": ch.kind.as_u64(),
+                        "topic": ch.topic,
+                        "bitrate": ch.bitrate,
+                        "user_limit": ch.user_limit,
+                        "position": ch.position,
+                        "voice_states": [],
+                        "messages": [],
+                    }));
+                }
+                if let Some(thread) = g.threads.iter().find(|t| t.id == cid) {
+                    return Some(json!({
+                        "id": thread.id.to_string(),
+                        "guild_id": g.id.to_string(),
+                        "name": thread.name,
+                        "type": thread.kind,
+                        "topic": null,
+                        "bitrate": 0,
+                        "user_limit": 0,
+                        "position": 0,
+                        "voice_states": [],
+                        "messages": [],
+                    }));
+                }
+            }
+            self.stores
+                .private_channels
+                .iter()
+                .find(|c| c.id == cid)
+                .map(|dm| {
+                    json!({
+                        "id": dm.id.to_string(),
+                        "guild_id": null,
+                        "name": dm.name,
+                        "type": dm.kind,
+                        "topic": null,
+                        "bitrate": 0,
+                        "user_limit": 0,
+                        "position": 0,
+                        "voice_states": [],
+                        "messages": [],
+                    })
+                })
+        });
+
+        let guild_json = guild.map(|g| {
+            let icon_url = g
+                .icon
+                .as_ref()
+                .map(|h| format!("https://cdn.discordapp.com/icons/{}/{h}.webp", g.id));
+            json!({
+                "id": g.id.to_string(),
+                "name": g.name,
+                "icon_url": icon_url,
+                "members": [],
+            })
+        });
+
+        let guild_channels = guild
+            .map(|g| {
+                g.channels
+                    .iter()
+                    .map(|c| {
+                        json!({
+                            "id": c.id.to_string(),
+                            "name": c.name,
+                            "type": c.kind.as_u64(),
+                        })
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        let channel_permissions = match (guild, self.stores.me()) {
+            (Some(g), Some(me_perms)) => {
+                let perm_ch = channel_id.and_then(|cid| {
+                    g.channels.iter().find(|c| c.id == cid).or_else(|| {
+                        g.threads
+                            .iter()
+                            .find(|t| t.id == cid)
+                            .and_then(|t| g.channels.iter().find(|c| c.id == t.parent_id))
+                    })
+                });
+                let bits = match perm_ch {
+                    Some(ch) => dc_state::permissions::channel_permissions(g, ch, me_perms),
+                    None => dc_state::permissions::guild_permissions(g, me_perms),
+                };
+                bits.to_string()
+            }
+            _ => "0".to_owned(),
+        };
+
+        let current_guild_member = guild_id.map(|gid| {
+            self.stores
+                .members
+                .get(gid, me.id)
+                .map(dc_state::members::Member::to_cache_value)
+                .unwrap_or_else(|| {
+                    let roles: Vec<String> = guild
+                        .map(|g| g.my_roles.iter().map(dc_state::Id::to_string).collect())
+                        .unwrap_or_default();
+                    json!({
+                        "user": user_json(me),
+                        "roles": roles,
+                        "nick": null,
+                        "avatar": null,
+                    })
+                })
+        });
+
+        let guild_members = guild_id
+            .map(|gid| {
+                self.stores
+                    .members
+                    .of(gid)
+                    .iter()
+                    .take(250)
+                    .map(dc_state::members::Member::to_cache_value)
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        let relationships = self
+            .stores
+            .relationships
+            .iter()
+            .map(|(&uid, &kind)| {
+                json!({
+                    "id": uid.to_string(),
+                    "type": kind,
+                    "nickname": self.stores.friend_nickname(uid),
+                    "user": self.stores.users.get(&uid).map(user_json),
+                })
+            })
+            .collect();
+
         Some(sdk::Context {
             application_id: running.application_id.clone(),
             origin: super::activity_launch::activity_origin(&running.application_id),
@@ -652,16 +824,22 @@ impl Root {
             api_endpoint: "//discord.com/api".to_owned(),
             custom_id: None,
             referrer_id: None,
+            channel,
+            guild: guild_json,
+            guild_channels,
+            channel_permissions,
+            current_guild_member,
+            guild_members,
+            relationships,
         })
     }
 
-    /// Whether one of the app's own overlays is up (the surface would cover it). The picture-in-picture window sits
-    /// above the consent modal, as in the official frame, so that one does not hide it.
-    fn overlay_open(&self, pip: bool) -> bool {
+    /// Whether one of the app's own overlays is up (the surface would cover it).
+    fn overlay_open(&self, _pip: bool) -> bool {
         self.vv.menu.is_some()
             || self.activity_shelf.is_some()
             || self.activities.dialog_open()
-            || (self.oauth_open() && !pip)
+            || self.oauth_open()
             || self.voice_dialog_open()
             || self.quick_switcher.is_some()
     }
@@ -950,7 +1128,7 @@ impl Root {
                         .split('&')
                         .filter_map(|pair| pair.split_once('='))
                         .filter(|(name, _)| *name != "discord_proxy_ticket")
-                        .map(|(name, value)| (name.to_owned(), json!(value)))
+                        .map(|(name, value)| (name.to_owned(), json!(percent_decode(value))))
                         .collect();
                     let hello = Bridge::hello(&host.ctx, &Value::Object(query));
                     let origin = host.ctx.origin.clone();
@@ -1005,7 +1183,7 @@ impl Root {
                     );
                 }
                 Action::Unhandled(command) => {
-                    tracing::debug!(
+                    tracing::warn!(
                         command,
                         "activity asked for something this client does not do"
                     );
@@ -1220,6 +1398,60 @@ impl Root {
                     cx,
                 );
             }
+            Ask::GetEntitlements { nonce, cmd } => {
+                host.pending.insert(nonce.clone(), (cmd, None));
+                let Some(app) = self
+                    .activities
+                    .running
+                    .as_ref()
+                    .map(|r| r.application_id.clone())
+                else {
+                    return;
+                };
+                let _ = self.requests.send(Request::Fetch {
+                    key: format!("{ACTIVITY_PREFIX}ask:{nonce}"),
+                    route: format!("/applications/{app}/entitlements?exclude_ended=true"),
+                });
+            }
+            Ask::GetSkus { nonce, cmd } => {
+                host.pending.insert(nonce.clone(), (cmd, None));
+                let Some(app) = self
+                    .activities
+                    .running
+                    .as_ref()
+                    .map(|r| r.application_id.clone())
+                else {
+                    return;
+                };
+                let _ = self.requests.send(Request::Fetch {
+                    key: format!("{ACTIVITY_PREFIX}ask:{nonce}"),
+                    route: format!("/applications/{app}/skus"),
+                });
+            }
+            Ask::OpenInviteDialog { nonce } => {
+                let (app_id, app_name) = self
+                    .activities
+                    .running
+                    .as_ref()
+                    .map(|r| (r.application_id.clone(), r.name.clone()))
+                    .unwrap_or_else(|| ("0".to_owned(), "Activity".to_owned()));
+                let is_private = self
+                    .stores
+                    .me()
+                    .and_then(|u| self.stores.presences.get(&u.id))
+                    .is_some_and(|s| s == "invisible");
+                self.open_activity_invite_modal(
+                    app_id.clone(),
+                    app_name,
+                    format!("party-{app_id}"),
+                    is_private,
+                    cx,
+                );
+                if let Some(host) = self.activities.host.as_mut() {
+                    let action = host.bridge.answer("OPEN_INVITE_DIALOG", &nonce, Ok(Value::Null));
+                    self.activity_actions(vec![action], cx);
+                }
+            }
         }
     }
 
@@ -1286,6 +1518,28 @@ impl Root {
                         "scopes": data["scopes"],
                     }))
                 }
+            }
+            "GET_ENTITLEMENTS" | "GET_ENTITLEMENTS_EMBEDDED" => {
+                let list = if ok {
+                    data.as_array()
+                        .cloned()
+                        .or_else(|| data["entitlements"].as_array().cloned())
+                        .unwrap_or_default()
+                } else {
+                    Vec::new()
+                };
+                Ok(json!({ "entitlements": list }))
+            }
+            "GET_SKUS" | "GET_SKUS_EMBEDDED" => {
+                let list = if ok {
+                    data.as_array()
+                        .cloned()
+                        .or_else(|| data["skus"].as_array().cloned())
+                        .unwrap_or_default()
+                } else {
+                    Vec::new()
+                };
+                Ok(json!({ "skus": list }))
             }
             _ => match data["ticket"].as_str() {
                 Some(ticket) if ok => {
@@ -1455,6 +1709,134 @@ pub(crate) fn pip_activity_title<'a>(
 }
 
 impl Root {
+    /// Renders the inline Activity stage panel when an activity is running in the currently viewed text/DM channel.
+    pub(super) fn text_activity_stage(&mut self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let running = self.activities.running.as_ref()?;
+        let current_channel = self.channel?;
+        if running.channel != current_channel
+            || self.activities.text_stage_minimized
+            || self.activities.pip_hidden
+            || self.call.as_ref().is_some_and(|c| c.channel == running.channel)
+        {
+            return None;
+        }
+        let app_name = if running.name.is_empty() {
+            self.activities
+                .names
+                .get(&running.application_id)
+                .cloned()
+                .unwrap_or_else(|| "Activity".to_owned())
+        } else {
+            running.name.clone()
+        };
+        self.activities.stage_seen = true;
+        let stage_inner: AnyElement = if running.url.is_some() {
+            div()
+                .relative()
+                .size_full()
+                .child(self.anchor_probe("activity-stage"))
+                .child(self.web_frames.probe(STAGE_ANCHOR.to_owned(), None))
+                .into_any_element()
+        } else {
+            div()
+                .size_full()
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(super::voice_view::spinner())
+                .into_any_element()
+        };
+        Some(
+            div()
+                .id("text-activity-stage")
+                .flex_none()
+                .mx(px(16.))
+                .mt(px(8.))
+                .mb(px(8.))
+                .h(px(420.))
+                .rounded(px(10.))
+                .border_1()
+                .border_color(color("--border-subtle"))
+                .bg(color("--black"))
+                .overflow_hidden()
+                .flex()
+                .flex_col()
+                .child(
+                    div()
+                        .h(px(40.))
+                        .flex_none()
+                        .px(px(12.))
+                        .bg(color("--background-surface-high"))
+                        .border_b_1()
+                        .border_color(color("--border-subtle"))
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(8.))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(8.))
+                                .min_w_0()
+                                .child(icon("activity_game", 16., "--icon-subtle"))
+                                .child(
+                                    div()
+                                        .truncate()
+                                        .text_size(px(14.))
+                                        .font_weight(FontWeight(600.))
+                                        .text_color(color("--text-strong"))
+                                        .child(app_name),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(6.))
+                                .child(
+                                    div()
+                                        .id("text-activity-minimize")
+                                        .size(px(28.))
+                                        .rounded(px(6.))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .cursor_pointer()
+                                        .hover(|s| s.bg(color("--interactive-background-hover")))
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.activities.text_stage_minimized = true;
+                                            cx.notify();
+                                        }))
+                                        .child(icon("minimize", 16., "--interactive-icon-default")),
+                                )
+                                .child(
+                                    div()
+                                        .id("text-activity-leave")
+                                        .size(px(28.))
+                                        .rounded(px(6.))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .cursor_pointer()
+                                        .hover(|s| s.bg(color("--interactive-background-hover")))
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.leave_activity_by_hand(cx);
+                                            cx.notify();
+                                        }))
+                                        .child(icon(
+                                            "activity_leave",
+                                            16.,
+                                            "--interactive-icon-default",
+                                        )),
+                                ),
+                        ),
+                )
+                .child(div().flex_1().min_h(px(0.)).w_full().child(stage_inner))
+                .into_any_element(),
+        )
+    }
+
     /// Module 12830 (`VoiceChannelAppSurface`, CSS `649914`): renders the 16:9 embedded app stage
     /// over `--black` with all 7 lifecycle states (`Launched`, `RenderingElsewhere`, `NoApplication`,
     /// `DoesNotSupportSurface`, `Error`, `AwaitingLaunch`/`Loading`).

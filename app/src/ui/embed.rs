@@ -1180,10 +1180,18 @@ impl Root {
                     .into_any_element(),
             );
         }
-        let player_src = super::provider_player::player_url(
-            &video.url,
-            embed.provider.as_deref().unwrap_or_default(),
-        );
+        let provider = embed.provider.as_deref().unwrap_or_default();
+        let player_source = match embed.url.as_deref() {
+            Some(page)
+                if provider == "YouTube"
+                    && dc_webhost::youtube::embed_url(&video.url).is_none()
+                    && dc_webhost::youtube::embed_url(page).is_some() =>
+            {
+                page
+            }
+            _ => video.url.as_str(),
+        };
+        let player_src = super::provider_player::player_url(player_source, provider);
         let play_icon = || {
             gpui::svg()
                 .path("icons/clips_play.svg")

@@ -822,10 +822,7 @@ impl Root {
                 .find(|known| known.id == message.channel_id)
         });
         let subtitle = match channel {
-            Some(channel) => format!(
-                "Hey, just double checking that you want to pin this message to #{} for posterity and greatness?",
-                channel.name
-            ),
+            Some(channel) => dc_intl::t!("3IRluI", channelName = channel.name.as_str()),
             None => dc_intl::tr("Hey, just double checking that you want to pin this message to the current channel for posterity and greatness?").to_owned(),
         };
         let target = (message.channel_id, message.id);

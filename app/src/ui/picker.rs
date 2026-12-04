@@ -809,6 +809,7 @@ impl Root {
         }
         let search = cx.new(|cx| {
             let mut editor = Editor::new(editor_style(), cx);
+            editor.set_reports_all_edits(true);
             editor.set_placeholder(
                 match target {
                     Target::Composer

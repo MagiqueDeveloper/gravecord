@@ -47,6 +47,20 @@ pub struct Context {
     pub api_endpoint: String,
     pub custom_id: Option<String>,
     pub referrer_id: Option<String>,
+    /// Current channel metadata for `GET_CHANNEL`.
+    pub channel: Option<Value>,
+    /// Current guild metadata for `GET_GUILD`.
+    pub guild: Option<Value>,
+    /// Channels in the current guild for `GET_CHANNELS`.
+    pub guild_channels: Vec<Value>,
+    /// Serialized channel permission bitmask string for `GET_CHANNEL_PERMISSIONS`.
+    pub channel_permissions: String,
+    /// Current user's guild member object for `GET_CURRENT_USER_GUILD_MEMBER`.
+    pub current_guild_member: Option<Value>,
+    /// Known guild member objects for `GET_GUILD_MEMBER`.
+    pub guild_members: Vec<Value>,
+    /// Relationships list for `GET_RELATIONSHIPS`.
+    pub relationships: Vec<Value>,
 }
 
 /// A command that cannot be answered from local state.
@@ -74,6 +88,12 @@ pub enum Ask {
     ShareContent { nonce: String, args: Value },
     /// `OPEN_SHARE_MOMENT_DIALOG` (module 190930): open the Activity Share Moment modal for a Discord CDN media URL.
     ShareMoment { nonce: String, media_url: String },
+    /// `GET_ENTITLEMENTS` / `GET_ENTITLEMENTS_EMBEDDED`.
+    GetEntitlements { nonce: String, cmd: String },
+    /// `GET_SKUS` / `GET_SKUS_EMBEDDED`.
+    GetSkus { nonce: String, cmd: String },
+    /// `OPEN_INVITE_DIALOG`.
+    OpenInviteDialog { nonce: String },
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -118,8 +138,13 @@ fn dispatch(evt: &str, data: Value) -> Value {
 const EVENTS: &[(&str, bool)] = &[
     ("ACTIVITY_LAYOUT_MODE_UPDATE", false),
     ("ACTIVITY_PIP_MODE_UPDATE", false),
+    ("ORIENTATION_UPDATE", false),
+    ("THERMAL_STATE_UPDATE", false),
     ("ACTIVITY_INSTANCE_PARTICIPANTS_UPDATE", true),
-    ("THERMAL_STATE_UPDATE", true),
+    ("CURRENT_USER_UPDATE", true),
+    ("CURRENT_GUILD_MEMBER_UPDATE", true),
+    ("RELATIONSHIP_UPDATE", true),
+    ("ENTITLEMENT_CREATE", true),
 ];
 
 impl Bridge {
@@ -415,6 +440,136 @@ impl Bridge {
                 }
                 post(reply(cmd, nonce, json!({"participants": ctx.participants})))
             }
+            "GET_CHANNEL" => {
+                if let Some(denied) = need_auth(self) {
+                    return denied;
+                }
+                let requested = args["channel_id"].as_str().or(ctx.channel_id.as_deref());
+                let Some(wanted_id) = requested else {
+                    return post(error(
+                        cmd,
+                        nonce,
+                        code::INVALID_PAYLOAD,
+                        "No channel_id provided",
+                    ));
+                };
+                if let Some(channel) = ctx
+                    .channel
+                    .as_ref()
+                    .filter(|c| c["id"].as_str() == Some(wanted_id))
+                {
+                    post(reply(cmd, nonce, channel.clone()))
+                } else if let Some(found) = ctx
+                    .guild_channels
+                    .iter()
+                    .find(|c| c["id"].as_str() == Some(wanted_id))
+                {
+                    post(reply(cmd, nonce, found.clone()))
+                } else {
+                    post(reply(
+                        cmd,
+                        nonce,
+                        json!({
+                            "id": wanted_id,
+                            "guild_id": ctx.guild_id,
+                            "type": 0,
+                            "voice_states": [],
+                            "messages": [],
+                        }),
+                    ))
+                }
+            }
+            "GET_CHANNEL_PERMISSIONS" => {
+                if let Some(denied) = need_auth(self) {
+                    return denied;
+                }
+                let perms = if ctx.channel_permissions.is_empty() {
+                    "0"
+                } else {
+                    ctx.channel_permissions.as_str()
+                };
+                post(reply(cmd, nonce, json!({ "permissions": perms })))
+            }
+            "GET_GUILD" => {
+                if let Some(denied) = need_auth(self) {
+                    return denied;
+                }
+                post(reply(cmd, nonce, ctx.guild.clone().unwrap_or(Value::Null)))
+            }
+            "GET_CHANNELS" => {
+                if let Some(denied) = need_auth(self) {
+                    return denied;
+                }
+                post(reply(cmd, nonce, json!({ "channels": ctx.guild_channels })))
+            }
+            "GET_CURRENT_USER_GUILD_MEMBER" => {
+                if let Some(denied) = need_auth(self) {
+                    return denied;
+                }
+                post(reply(
+                    cmd,
+                    nonce,
+                    ctx.current_guild_member.clone().unwrap_or(Value::Null),
+                ))
+            }
+            "GET_GUILD_MEMBER" => {
+                if let Some(denied) = need_auth(self) {
+                    return denied;
+                }
+                let user_id = args["user_id"]
+                    .as_str()
+                    .or_else(|| args["id"].as_str())
+                    .unwrap_or_default();
+                let found = ctx
+                    .guild_members
+                    .iter()
+                    .find(|m| m["user"]["id"].as_str() == Some(user_id))
+                    .cloned()
+                    .or_else(|| {
+                        ctx.current_guild_member
+                            .as_ref()
+                            .filter(|_| ctx.user["id"].as_str() == Some(user_id))
+                            .cloned()
+                    })
+                    .unwrap_or(Value::Null);
+                post(reply(cmd, nonce, found))
+            }
+            "GET_RELATIONSHIPS" => {
+                if let Some(denied) = need_auth(self) {
+                    return denied;
+                }
+                post(reply(
+                    cmd,
+                    nonce,
+                    json!({ "relationships": ctx.relationships }),
+                ))
+            }
+            "GET_ENTITLEMENTS" | "GET_ENTITLEMENTS_EMBEDDED" => {
+                if let Some(denied) = need_auth(self) {
+                    return denied;
+                }
+                vec![Action::Ask(Ask::GetEntitlements {
+                    nonce: nonce.to_owned(),
+                    cmd: cmd.to_owned(),
+                })]
+            }
+            "GET_SKUS" | "GET_SKUS_EMBEDDED" => {
+                if let Some(denied) = need_auth(self) {
+                    return denied;
+                }
+                vec![Action::Ask(Ask::GetSkus {
+                    nonce: nonce.to_owned(),
+                    cmd: cmd.to_owned(),
+                })]
+            }
+            "OPEN_INVITE_DIALOG" => {
+                if let Some(denied) = need_auth(self) {
+                    return denied;
+                }
+                vec![Action::Ask(Ask::OpenInviteDialog {
+                    nonce: nonce.to_owned(),
+                })]
+            }
             // The activity's presence is accepted and answered as the official client answers; this client does not
             // publish it.
             "SET_ACTIVITY" => post(reply(cmd, nonce, args["activity"].clone())),
@@ -524,6 +679,17 @@ impl Bridge {
                         "ACTIVITY_INSTANCE_PARTICIPANTS_UPDATE" => out.push(Action::Post(
                             dispatch(evt, json!({"participants": ctx.participants})),
                         )),
+                        "THERMAL_STATE_UPDATE" => out.push(Action::Post(dispatch(
+                            evt,
+                            json!({"thermal_state": 0}),
+                        ))),
+                        "ORIENTATION_UPDATE" => out.push(Action::Post(dispatch(
+                            evt,
+                            json!({"orientation": 1}),
+                        ))),
+                        "CURRENT_USER_UPDATE" => {
+                            out.push(Action::Post(dispatch(evt, ctx.user.clone())))
+                        }
                         _ => {}
                     }
                 } else {
@@ -979,5 +1145,68 @@ mod tests {
             json!({"url": "https://example.com"}),
         );
         assert!(matches!(&out[0], Action::Ask(Ask::OpenExternalLink { .. })));
+    }
+
+    #[test]
+    fn authenticated_activity_sdk_commands_and_subscriptions_succeed() {
+        let (mut bridge, mut ctx) = shaken();
+        ctx.channel = Some(json!({"id": "55", "guild_id": "44", "name": "general", "type": 0}));
+        ctx.channel_permissions = "1024".into();
+        ctx.current_guild_member = Some(json!({"user": {"id": "9"}, "nick": "MeNick"}));
+        ctx.relationships = vec![json!({"type": 1, "user": {"id": "77", "username": "pal"}})];
+
+        bridge.answer(
+            "AUTHENTICATE",
+            "auth1",
+            Ok(json!({"scopes": ["identify", "guilds.members.read", "relationships.read"]})),
+        );
+
+        let out = command(&mut bridge, &ctx, "GET_CHANNEL", json!({"channel_id": "55"}));
+        let Action::Post(ch) = &out[0] else { panic!() };
+        assert_eq!(ch[1]["data"]["name"], "general");
+
+        let out = command(&mut bridge, &ctx, "GET_CHANNEL_PERMISSIONS", json!({}));
+        let Action::Post(perms) = &out[0] else { panic!() };
+        assert_eq!(perms[1]["data"]["permissions"], "1024");
+
+        let out = command(
+            &mut bridge,
+            &ctx,
+            "GET_CURRENT_USER_GUILD_MEMBER",
+            json!({}),
+        );
+        let Action::Post(member) = &out[0] else { panic!() };
+        assert_eq!(member[1]["data"]["nick"], "MeNick");
+
+        let out = command(&mut bridge, &ctx, "GET_RELATIONSHIPS", json!({}));
+        let Action::Post(rels) = &out[0] else { panic!() };
+        assert_eq!(rels[1]["data"]["relationships"][0]["user"]["id"], "77");
+
+        let out = command(&mut bridge, &ctx, "GET_ENTITLEMENTS_EMBEDDED", json!({}));
+        assert!(matches!(
+            &out[0],
+            Action::Ask(Ask::GetEntitlements { cmd, .. }) if cmd == "GET_ENTITLEMENTS_EMBEDDED"
+        ));
+
+        let out = command(&mut bridge, &ctx, "GET_SKUS_EMBEDDED", json!({}));
+        assert!(matches!(
+            &out[0],
+            Action::Ask(Ask::GetSkus { cmd, .. }) if cmd == "GET_SKUS_EMBEDDED"
+        ));
+
+        let out = command_evt(&mut bridge, &ctx, "SUBSCRIBE", "THERMAL_STATE_UPDATE");
+        let Action::Post(therm) = &out[1] else { panic!() };
+        assert_eq!(therm[1]["data"]["thermal_state"], 0);
+
+        let out = command_evt(&mut bridge, &ctx, "SUBSCRIBE", "ORIENTATION_UPDATE");
+        let Action::Post(orient) = &out[1] else { panic!() };
+        assert_eq!(orient[1]["data"]["orientation"], 1);
+
+        let out = command_evt(&mut bridge, &ctx, "SUBSCRIBE", "CURRENT_USER_UPDATE");
+        let Action::Post(user_evt) = &out[1] else { panic!() };
+        assert_eq!(user_evt[1]["data"]["id"], "9");
+
+        let out = command_evt(&mut bridge, &ctx, "SUBSCRIBE", "RELATIONSHIP_UPDATE");
+        assert_eq!(out.len(), 1);
     }
 }

@@ -15,7 +15,7 @@
 //! message (`968060`, default text `ZkOo1U`, 190 characters) and the Select gift rows (`813267`). Opened from a server
 //! channel or the Nitro page there is no recipient, which the captures do not cover: the cards stay inert there.
 
-use super::nitro::{BASIC_FEATURES, NITRO_FEATURES, oklab, rgb};
+use super::nitro::{oklab, rgb};
 use super::{Root, color, icon};
 use crate::editor::{Editor, EditorEvent};
 use crate::parity::Parity;
@@ -1878,11 +1878,7 @@ impl Root {
         let plan_sku = if nitro { sku::TIER_2 } else { sku::TIER_0 };
         let monthly = self.plan_price_for(plan_sku, false, gift);
         let yearly = self.plan_price_for(plan_sku, true, gift);
-        let features: &[(&str, &str)] = if nitro {
-            &NITRO_FEATURES
-        } else {
-            &BASIC_FEATURES
-        };
+        let features = super::settings::nitro_page::plan_features(nitro);
         // Module 156601: until the store holds the SKU's plans (`isLoadedForSKUs`) each price line is a pulsing
         // ellipsis spinner, with no unit after it.
         let loaded = self.nitro.plans.iter().any(|plan| plan.sku_id == plan_sku);
@@ -2074,7 +2070,7 @@ impl Root {
                         .flex()
                         .flex_col()
                         .gap(px(8.))
-                        .children(features.iter().map(|(glyph, line)| {
+                        .children(features.into_iter().map(|(glyph, line)| {
                             div()
                                 .flex()
                                 .gap(px(10.))
@@ -2083,7 +2079,7 @@ impl Root {
                                 .min_h(px(20.))
                                 .child(div().child(icon(glyph, 18., "--text-default")))
                                 .child(div().flex_1().min_w(px(0.)).child(Self::nitro_text(
-                                    *line,
+                                    line,
                                     16.,
                                     20.,
                                     400.,
@@ -2505,8 +2501,10 @@ impl Root {
             .and_then(|(year, month)| savings_percent(month.amount, year.amount))
             // `IAybsG` "save {discount}", drawn upper case by the badge's `text-transform`.
             .map(|percent| {
-                dc_intl::format("IAybsG", &[("discount", format!("{percent}%").into())])
-                    .to_uppercase()
+                dc_intl::uppercase(&dc_intl::format(
+                    "IAybsG",
+                    &[("discount", format!("{percent}%").into())],
+                ))
             });
 
         // Build searchable friends + 1:1 DMs list for direct gifting.
@@ -4706,9 +4704,9 @@ impl Root {
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.close_purchase();
                         if is_nitro {
-                            this.shop.open = true;
+                            this.open_shop(cx);
                         } else {
-                            this.nitro_open = true;
+                            this.open_nitro(cx);
                         }
                         cx.notify();
                     })),

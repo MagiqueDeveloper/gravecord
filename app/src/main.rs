@@ -40,6 +40,7 @@ mod parity;
 mod perf;
 mod plugins;
 mod provenance;
+mod relaunch;
 mod release_key;
 mod rive;
 mod rpc;
@@ -529,6 +530,8 @@ fn run() -> Result<()> {
         }
         return Ok(());
     }
+    // A copy started by Reload waits for the old one to release the single instance.
+    relaunch::wait_for_predecessor();
     let (mut instance, instance_error) = match instance::claim() {
         Ok(instance::Launch::Forwarded) => return Ok(()),
         Ok(instance::Launch::Unresponsive) => {
@@ -657,6 +660,10 @@ fn run() -> Result<()> {
             }
             // Chromium draws this UI with grayscale antialiasing.
             cx.set_text_rendering_mode(TextRenderingMode::Grayscale);
+            // gpui's hide on typing is process-wide: it calls `SetCursor(NULL)` and every window of the process answers
+            // `WM_SETCURSOR` with no cursor until one of them sees the mouse move again. The pointer is never hidden here
+            // for typing or a keyboard shortcut.
+            cx.set_cursor_hide_mode(gpui::CursorHideMode::Never);
             // Keeps the decoded pictures within their budget (`ui/image_cache.rs`).
             ui::image_cache::start(cx);
             // Core faces (`gg sans` and `gg mono`) finish reading and register beside window creation and shell build,

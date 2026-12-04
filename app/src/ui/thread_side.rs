@@ -294,6 +294,51 @@ impl Root {
         cx.notify();
     }
 
+    pub(super) fn open_thread_full_view(&mut self, id: Id, cx: &mut Context<Self>) {
+        let is_forum_post = self
+            .guild_of_channel(id)
+            .or(self.guild)
+            .and_then(|g| self.stores.guild(g))
+            .and_then(|guild| {
+                let thread = guild.threads.iter().find(|t| t.id == id)?;
+                guild.channels.iter().find(|c| c.id == thread.parent_id)
+            })
+            .is_some_and(dc_state::Channel::is_forum);
+        if is_forum_post {
+            self.open_forum_post_full_view(id, cx);
+            return;
+        }
+        if let Some(guild) = self.guild_of_channel(id).or(self.guild) {
+            self.select(guild, Some(id));
+        }
+        self.thread_side = None;
+        cx.notify();
+    }
+
+    pub(super) fn open_thread_in_split_view(&mut self, id: Id, cx: &mut Context<Self>) {
+        let found = self.guild_of_channel(id).or(self.guild).and_then(|g| {
+            let guild = self.stores.guild(g)?;
+            let thread = guild.threads.iter().find(|t| t.id == id)?;
+            let is_forum = guild
+                .channels
+                .iter()
+                .find(|c| c.id == thread.parent_id)
+                .is_some_and(dc_state::Channel::is_forum);
+            Some((g, thread.parent_id, is_forum))
+        });
+        let Some((guild, parent_id, is_forum)) = found else {
+            return;
+        };
+        if is_forum {
+            self.open_forum_post_split_view(id, cx);
+            return;
+        }
+        if self.channel != Some(parent_id) {
+            self.select(guild, Some(parent_id));
+        }
+        self.open_thread_side(id, cx);
+    }
+
     /// Runs `f` with the thread's channel and rows standing in for the chat's, and the message width of the panel.
     fn with_thread_rows<R>(&mut self, f: impl FnOnce(&mut Self) -> R) -> Option<R> {
         let side = self.thread_side.as_mut()?;
@@ -372,6 +417,7 @@ impl Root {
             gpui::div()
                 .id(id)
                 .group(id)
+                .relative()
                 .size(px(32.))
                 .flex_none()
                 .flex()
@@ -396,6 +442,7 @@ impl Root {
             .child(icon("threads_title", 20., "--channels-default"))
             .child(
                 gpui::div()
+                    .id("thread-side-title")
                     .ml(px(9.))
                     .flex_1()
                     .min_w(px(0.))
@@ -404,6 +451,24 @@ impl Root {
                     .line_height(px(24.))
                     .font_weight(FontWeight(500.))
                     .text_color(color("--text-strong"))
+                    .cursor_pointer()
+                    .hover(|style| style.underline())
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.open_thread_full_view(thread, cx);
+                    }))
+                    .on_mouse_up(
+                        gpui::MouseButton::Right,
+                        cx.listener(move |this, event: &gpui::MouseUpEvent, _, cx| {
+                            this.context.thread_surface =
+                                super::context_menu::ThreadMenuSurface::Toolbar;
+                            this.open_context_menu(
+                                super::context_menu::Target::Thread(thread),
+                                event.position,
+                                cx,
+                            );
+                            cx.stop_propagation();
+                        }),
+                    )
                     .child(name.clone()),
             )
             .child(
@@ -411,8 +476,47 @@ impl Root {
                     .pl(px(8.))
                     .flex()
                     .gap(px(8.))
-                    .child(tool("thread-side-notifications", "bell"))
-                    .child(tool("thread-side-more", "more_horizontal"))
+                    .child({
+                        let slashed = self.thread_bell_slashed(thread);
+                        self.with_tip(
+                            "thread-side-notifications",
+                            super::tooltip::Tip::text(
+                                dc_intl::tr("Notification Settings"),
+                                super::tooltip::Side::Bottom,
+                            ),
+                            tool(
+                                "thread-side-notifications",
+                                if slashed { "bell_muted" } else { "bell" },
+                            )
+                            .child(self.anchor_probe("thread-side-notifications")),
+                            cx,
+                        )
+                        .on_click(cx.listener(
+                            move |this, event: &gpui::ClickEvent, _, cx| {
+                                this.tip = None;
+                                this.toggle_thread_notify_menu(
+                                    thread,
+                                    "thread-side-notifications",
+                                    event.modifiers().shift,
+                                    cx,
+                                );
+                            },
+                        ))
+                    })
+                    .child(
+                        tool("thread-side-more", "more_horizontal").on_click(cx.listener(
+                            move |this, event: &gpui::ClickEvent, _, cx| {
+                                this.tip = None;
+                                this.context.thread_surface =
+                                    super::context_menu::ThreadMenuSurface::Toolbar;
+                                this.open_context_menu(
+                                    super::context_menu::Target::Thread(thread),
+                                    event.position(),
+                                    cx,
+                                );
+                            },
+                        )),
+                    )
                     .child(
                         tool("thread-side-close", "modal_close")
                             .on_click(cx.listener(|this, _, _, cx| this.close_thread_side(cx))),

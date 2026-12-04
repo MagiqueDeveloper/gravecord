@@ -139,9 +139,9 @@ impl Root {
                 // `N()`: the one member (or DM recipient) whose username starts with the name, with the typed
                 // discriminator ("0" for a unique username), and it must match exactly.
                 let wanted = discriminator.as_deref().unwrap_or("0");
-                let users: Vec<_> = self
-                    .mention_candidates()
-                    .into_iter()
+                let candidates = self.mention_candidates();
+                let users: Vec<_> = candidates
+                    .iter()
                     .map(|(user, _)| user)
                     .filter(|user| {
                         let own = if user.discriminator.is_empty() {

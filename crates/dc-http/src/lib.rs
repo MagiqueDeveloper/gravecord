@@ -29,6 +29,7 @@ pub struct CaptchaHeaders {
     pub key: String,
     pub rqtoken: Option<String>,
     pub session_id: Option<String>,
+    pub super_properties_override: Option<String>,
 }
 
 impl std::fmt::Debug for CaptchaHeaders {
@@ -123,6 +124,17 @@ pub fn spends_money(method: &Method, route: &str) -> bool {
         || path.starts_with("/billing/")
         || path.starts_with("/users/@me/billing/invoices")
         || (path.starts_with("/guilds/") && path.ends_with("/premium/subscriptions"))
+}
+
+fn single_shot(method: &Method, route: &str) -> bool {
+    if spends_money(method, route) {
+        return true;
+    }
+    if *method == Method::GET {
+        return false;
+    }
+    let path = route.split('?').next().unwrap_or(route);
+    path.starts_with("/quests/") && (path.ends_with("/claim-reward") || path.ends_with("/enroll"))
 }
 
 /// A route as the debug log writes it: the path only. Queries can carry what the user typed (a search) or a
@@ -223,6 +235,9 @@ pub struct Client {
     limited_access: Option<Arc<dyn Fn() + Send + Sync>>,
     /// Where routes are sent; a test points it at a local server.
     api_base: String,
+    /// Snapshot of the `x-super-properties` header sent when a route returned a 400 CAPTCHA challenge, so the
+    /// retry sends the exact same client properties even if solving the CAPTCHA shifted window focus.
+    captcha_super_properties: std::sync::Mutex<std::collections::HashMap<String, String>>,
 }
 
 #[derive(Clone, Copy)]
@@ -753,6 +768,7 @@ impl Client {
             unauthorized: None,
             limited_access: None,
             api_base: pin::API_BASE.to_owned(),
+            captcha_super_properties: std::sync::Mutex::new(std::collections::HashMap::new()),
         })
     }
 
@@ -1136,8 +1152,9 @@ impl Client {
         method: Method,
         url: &str,
         authorization: Option<String>,
+        super_properties: Option<&str>,
     ) -> wreq::RequestBuilder {
-        self.api_request_on(&self.http(), method, url, authorization)
+        self.api_request_on(&self.http(), method, url, authorization, super_properties)
     }
 
     fn api_request_on(
@@ -1146,17 +1163,18 @@ impl Client {
         method: Method,
         url: &str,
         authorization: Option<String>,
+        super_properties: Option<&str>,
     ) -> wreq::RequestBuilder {
+        let super_props = super_properties
+            .map(str::to_owned)
+            .unwrap_or_else(|| self.identity.super_properties_header(focused()));
         let mut request = client
             .request(method.clone(), url)
             .header(
                 "authorization",
                 authorization.unwrap_or_else(|| self.authorization()),
             )
-            .header(
-                "x-super-properties",
-                self.identity.super_properties_header(focused()),
-            )
+            .header("x-super-properties", super_props)
             .header("referer", referer());
         if let Some(installation) = installation_id() {
             request = request.header("x-installation-id", installation);
@@ -1170,6 +1188,27 @@ impl Client {
         request
     }
 
+    fn resolve_super_properties(&self, route: &str, captcha: Option<&CaptchaHeaders>) -> String {
+        let diag = diagnostic_route(route);
+        if let Some(captcha) = captcha {
+            if let Some(override_props) = captcha.super_properties_override.as_deref() {
+                return override_props.to_owned();
+            }
+            if let Some(saved) = self
+                .captcha_super_properties
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(diag)
+                .cloned()
+            {
+                return saved;
+            }
+            return self.identity.super_properties_header(true);
+        }
+        self.identity.super_properties_header(focused())
+    }
+
+    #[allow(clippy::too_many_arguments)]
     async fn send_on(
         &self,
         client: Option<&wreq::Client>,
@@ -1178,18 +1217,19 @@ impl Client {
         body: Option<&Value>,
         context: Option<&str>,
         captcha: Option<&CaptchaHeaders>,
+        super_properties: Option<&str>,
     ) -> Result<wreq::Response, Error> {
         let (route, reason) = split_audit_reason(route);
         let url = format!("{}{route}", self.api_base);
         let url = dc_proto::replay::rewrite(&url).into_owned();
         let mut request = if let Some(client) = client {
-            self.api_request_on(client, method.clone(), &url, None)
-        } else if spends_money(method, &route) {
+            self.api_request_on(client, method.clone(), &url, None, super_properties)
+        } else if single_shot(method, &route) || captcha.is_some() {
             // A pool of its own with wreq's protocol-NACK retries turned off: the request goes out once.
             let once = pool_with(&self.identity, wreq::retry::Policy::never())?;
-            self.api_request_on(&once, method.clone(), &url, None)
+            self.api_request_on(&once, method.clone(), &url, None, super_properties)
         } else {
-            self.api_request(method.clone(), &url, None)
+            self.api_request(method.clone(), &url, None, super_properties)
         };
         if let Some(captcha) = captcha {
             request = request.header("x-captcha-key", &captcha.key);
@@ -1224,7 +1264,7 @@ impl Client {
         context: Option<&str>,
         captcha: Option<&CaptchaHeaders>,
     ) -> Result<wreq::Response, Error> {
-        self.send_with_connect_recovery(method, route, body, context, captcha)
+        self.send_with_connect_recovery(method, route, body, context, captcha, None)
             .await
     }
 
@@ -1235,10 +1275,11 @@ impl Client {
         body: Option<&Value>,
         context: Option<&str>,
         captcha: Option<&CaptchaHeaders>,
+        super_properties: Option<&str>,
     ) -> Result<wreq::Response, Error> {
-        if spends_money(method, route) {
+        if single_shot(method, route) || captcha.is_some() {
             return self
-                .send_on(None, method, route, body, context, captcha)
+                .send_on(None, method, route, body, context, captcha, super_properties)
                 .await;
         }
         let url = format!("{}{route}", self.api_base);
@@ -1260,8 +1301,16 @@ impl Client {
                     COLD_API_HEDGE_AFTER,
                     &label,
                     |http| async move {
-                        self.send_on(Some(&http), method, route, body, context, captcha)
-                            .await
+                        self.send_on(
+                            Some(&http),
+                            method,
+                            route,
+                            body,
+                            context,
+                            captcha,
+                            super_properties,
+                        )
+                        .await
                     },
                     is_connect_or_timeout_transport,
                     never_http_reply,
@@ -1269,7 +1318,15 @@ impl Client {
                 .await;
         }
         match self
-            .send_on(Some(&primary), method, route, body, context, captcha)
+            .send_on(
+                Some(&primary),
+                method,
+                route,
+                body,
+                context,
+                captcha,
+                super_properties,
+            )
             .await
         {
             Ok(response) => {
@@ -1290,7 +1347,15 @@ impl Client {
                     return Err(error);
                 };
                 match self
-                    .send_on(Some(&hedge), method, route, body, context, captcha)
+                    .send_on(
+                        Some(&hedge),
+                        method,
+                        route,
+                        body,
+                        context,
+                        captcha,
+                        super_properties,
+                    )
                     .await
                 {
                     Ok(response) => {
@@ -1398,26 +1463,46 @@ impl Client {
         captcha: Option<&CaptchaHeaders>,
     ) -> Result<Value, Error> {
         let diagnostic = diagnostic_route(route);
+        let super_props = self.resolve_super_properties(route, captcha);
         let mut last_retry_after = None;
         for attempt in 0..=MAX_RATE_LIMIT_RETRIES {
             let asked = std::time::Instant::now();
             let response = match client {
                 Some(client) => {
-                    self.send_on(Some(client), &method, route, body, context, captcha)
-                        .await?
+                    self.send_on(
+                        Some(client),
+                        &method,
+                        route,
+                        body,
+                        context,
+                        captcha,
+                        Some(&super_props),
+                    )
+                    .await?
                 }
                 None => {
-                    self.send_with_connect_recovery(&method, route, body, context, captcha)
-                        .await?
+                    self.send_with_connect_recovery(
+                        &method,
+                        route,
+                        body,
+                        context,
+                        captcha,
+                        Some(&super_props),
+                    )
+                    .await?
                 }
             };
             let status = response.status();
+            let has_set_cookie = response.headers().contains_key(reqwest::header::SET_COOKIE);
             let content_type = content_type(response.headers());
             debug!("{method} {}: {status}", log_path(route));
+            if has_set_cookie {
+                chromium::sync_kept_cookies();
+            }
             if status == StatusCode::TOO_MANY_REQUESTS {
                 let body: Value = response.json().await.unwrap_or(Value::Null);
-                if spends_money(&method, route) {
-                    // A purchase is never sent a second time; the caller gets the wait.
+                if single_shot(&method, route) || captcha.is_some() {
+                    // A purchase, quest claim/enroll, or solved CAPTCHA token is never sent a second time.
                     return Err(Error::RateLimited {
                         route: diagnostic.to_owned(),
                         retry_after: body["retry_after"].as_f64(),
@@ -1461,7 +1546,17 @@ impl Client {
                 serde_json::from_str(&text).unwrap_or(Value::Null)
             };
             if status.is_success() {
+                self.captcha_super_properties
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(diagnostic);
                 return Ok(value);
+            }
+            if status == StatusCode::BAD_REQUEST && value.get("captcha_key").is_some() {
+                self.captcha_super_properties
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(diagnostic.to_owned(), super_props);
             }
             self.note_status(status, &value);
             return Err(Error::Status {
@@ -1482,7 +1577,7 @@ impl Client {
         let url = format!("{}{route}", self.api_base);
         let url = dc_proto::replay::rewrite(&url).into_owned();
         let response = self
-            .api_request(Method::GET, &url, Some(format!("Bearer {bearer}")))
+            .api_request(Method::GET, &url, Some(format!("Bearer {bearer}")), None)
             .send()
             .await?;
         let status = response.status();
@@ -1515,7 +1610,7 @@ impl Client {
                 body = body.text(name.clone(), value.clone());
             }
             let mut request = self
-                .api_request(Method::POST, &url, None)
+                .api_request(Method::POST, &url, None, None)
                 .multipart(body.part(form.file_field.clone(), file));
             for (name, value) in &form.headers {
                 request = request.header(name.as_str(), value.as_str());
@@ -1575,7 +1670,7 @@ impl Client {
             body = body.part(name.clone(), part);
         }
         let response = self
-            .api_request(Method::POST, &url, None)
+            .api_request(Method::POST, &url, None, None)
             .multipart(body)
             .send()
             .await?;
@@ -3023,6 +3118,7 @@ mod tests {
             key: "SECRET_CAPTCHA_TOKEN".to_owned(),
             rqtoken: Some("SECRET_RQTOKEN".to_owned()),
             session_id: Some("SECRET_SESSION".to_owned()),
+            super_properties_override: None,
         };
         assert_eq!(format!("{captcha:?}"), "CaptchaHeaders(<redacted>)");
 
@@ -3078,6 +3174,7 @@ mod tests {
             key: "SECRET_CAPTCHA_TOKEN".to_owned(),
             rqtoken: Some("SECRET_RQTOKEN".to_owned()),
             session_id: Some("SECRET_SESSION".to_owned()),
+            super_properties_override: None,
         };
         let context = serde_json::json!({ "load_id": "ld_1" });
         let expected_context = context_properties(&context).to_ascii_lowercase();
@@ -3276,5 +3373,67 @@ mod tests {
             .expect("warm waiter must wake immediately on mark_ok")
             .unwrap();
         assert!(waited_res.is_none());
+    }
+
+    #[test]
+    fn single_shot_applies_to_quest_enroll_and_claim_routes() {
+        assert!(single_shot(&Method::POST, "/quests/123456/claim-reward"));
+        assert!(single_shot(&Method::POST, "/quests/123456/enroll"));
+        assert!(single_shot(
+            &Method::POST,
+            "/quests/123456/claim-reward?platform=0"
+        ));
+        assert!(!single_shot(&Method::GET, "/quests/@me"));
+        assert!(!single_shot(&Method::POST, "/channels/123/messages"));
+    }
+
+    #[test]
+    fn resolve_super_properties_replays_saved_and_override_headers() {
+        let client = Client::new(Token::new("fixture"), Identity::new()).unwrap();
+        let focused_props = client.identity.super_properties_header(true);
+        let unfocused_props = client.identity.super_properties_header(false);
+        assert_ne!(focused_props, unfocused_props);
+
+        client
+            .captcha_super_properties
+            .lock()
+            .unwrap()
+            .insert("/quests/999/claim-reward".to_owned(), unfocused_props.clone());
+
+        let plain_captcha = CaptchaHeaders {
+            key: "tok".to_owned(),
+            rqtoken: None,
+            session_id: None,
+            super_properties_override: None,
+        };
+        assert_eq!(
+            client.resolve_super_properties("/quests/999/claim-reward", Some(&plain_captcha)),
+            unfocused_props
+        );
+
+        let override_captcha = CaptchaHeaders {
+            key: "tok".to_owned(),
+            rqtoken: None,
+            session_id: None,
+            super_properties_override: Some("custom-props".to_owned()),
+        };
+        assert_eq!(
+            client.resolve_super_properties("/quests/999/claim-reward", Some(&override_captcha)),
+            "custom-props"
+        );
+    }
+
+    #[test]
+    fn sync_kept_cookies_mirrors_cf_uid_pairs_between_discord_origins() {
+        let jar = chromium::cookies();
+        jar.add("__dcfduid=test_dcfd; Path=/; Secure; HttpOnly", "https://discord.com/");
+        jar.add("__sdcfduid=test_sdcfd; Path=/; Secure; HttpOnly", "https://discordapp.com/");
+        chromium::sync_kept_cookies();
+        let com_names = chromium::cookie_names("https://discord.com/");
+        let app_names = chromium::cookie_names("https://discordapp.com/");
+        assert!(com_names.iter().any(|n| n == "__dcfduid"));
+        assert!(com_names.iter().any(|n| n == "__sdcfduid"));
+        assert!(app_names.iter().any(|n| n == "__dcfduid"));
+        assert!(app_names.iter().any(|n| n == "__sdcfduid"));
     }
 }

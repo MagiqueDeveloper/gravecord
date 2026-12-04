@@ -579,6 +579,100 @@ mod guard {
         ),
     ];
 
+    /// `format!` templates that read as an en-US message taking values and still compose it in English: (file,
+    /// template). Each is a site to move to `t!`; the list only shrinks.
+    pub(super) const COMPOSED_IN_ENGLISH: &[(&str, &str)] = &[
+        ("ui.rs", "Linked to {name}"),
+        ("ui.rs", "{name}'s Wishlist"),
+        (
+            "ui/settings/account_dialogs.rs",
+            "To finish, we sent a verification email to: {}",
+        ),
+        ("ui/settings/account_panels.rs", "{n} {unit}{} ago"),
+        ("ui/settings/account_panels.rs", "Last used {ago}"),
+        ("ui/settings/clips.rs", "save {outcome}"),
+        (
+            "ui/settings/connection_dialogs.rs",
+            "Connect your {name} Account",
+        ),
+        (
+            "ui/settings/connection_dialogs.rs",
+            "Verify your {name} account and show it off on your profile!",
+        ),
+        ("ui/settings/privacy.rs", "{grouped} member"),
+        ("ui/settings/privacy.rs", "{grouped} members"),
+        ("ui/settings/privacy.rs", "{count} servers"),
+        ("ui/settings/server_boost_page.rs", "{boosts} Boosts"),
+        ("ui/settings/server_boost_page.rs", "Cooldown until {date}"),
+        ("ui/settings/voice.rs", "{a} and {b}"),
+        ("ui/settings/voice.rs", "{a}, {b}, and {c}"),
+        ("ui/settings/voice.rs", "{a} and more"),
+        ("ui/settings/voice.rs", "{a}, {b}, and more"),
+        ("ui/settings/voice.rs", "{a}, {b}, {c}, and more"),
+        ("ui/settings/voice/extra.rs", "Error: {NO_AUDIO_INPUT_CODE}"),
+        ("ui/settings/voice/extra.rs", "Error: {code}"),
+        ("ui/settings/voice/extra.rs", "Don't suggest {name} again"),
+    ];
+
+    /// The skeleton of a `format!` template: its words with each run of `{...}` arguments as one
+    /// `dc_intl::TEMPLATE_HOLE`, `{{` and `}}` as braces.
+    pub(super) fn template_skeleton(template: &str) -> String {
+        let mut out = String::new();
+        let mut chars = template.chars().peekable();
+        while let Some(ch) = chars.next() {
+            match ch {
+                '{' if chars.peek() == Some(&'{') => {
+                    chars.next();
+                    out.push('{');
+                }
+                '}' if chars.peek() == Some(&'}') => {
+                    chars.next();
+                    out.push('}');
+                }
+                '{' => {
+                    for inner in chars.by_ref() {
+                        if inner == '}' {
+                            break;
+                        }
+                    }
+                    if !out.ends_with(dc_intl::TEMPLATE_HOLE) {
+                        out.push(dc_intl::TEMPLATE_HOLE);
+                    }
+                }
+                other => out.push(other),
+            }
+        }
+        out
+    }
+
+    /// The `format!` templates of `file` that compose an en-US message taking values in English, with its key.
+    pub(super) fn composed(file: &str, source: &str) -> Vec<String> {
+        let tests = tests_start(source);
+        literals(source)
+            .into_iter()
+            .filter(|literal| literal.start < tests)
+            .filter(|literal| source[..literal.start].trim_end().ends_with("format!("))
+            .filter(|literal| {
+                !COMPOSED_IN_ENGLISH
+                    .iter()
+                    .any(|(known, text)| *known == file && *text == literal.text)
+            })
+            .filter_map(|literal| {
+                let skeleton = template_skeleton(&literal.text);
+                // Words, not punctuation around values (`#{}`, `{} ({})`).
+                let worded = skeleton
+                    .split(|ch: char| !ch.is_alphabetic())
+                    .any(|word| word.chars().count() >= 3);
+                if !worded || !skeleton.contains(dc_intl::TEMPLATE_HOLE) {
+                    return None;
+                }
+                let key = dc_intl::template_key(&skeleton)?;
+                let line = source[..literal.start].matches('\n').count() + 1;
+                Some(format!("{file}:{line}: {:?} is {key}", literal.text))
+            })
+            .collect()
+    }
+
     /// Functions whose literals are lookup keys (sidebar labels the navigation matches) or are translated where they
     /// are drawn (the message menu's items go through `tr` in `menu_row`).
     const KEY_FUNCTIONS: &[&str] = &[
@@ -936,6 +1030,51 @@ mod tests {
         assert!(
             found.is_empty(),
             "untranslated messages (wrap them in dc_intl::tr, or list them in guard::ALLOWED): {found:#?}"
+        );
+    }
+
+    /// A `format!` template that reads as a message taking values is a message composed in English: it fails here
+    /// unless it is a known site in `COMPOSED_IN_ENGLISH`, which only shrinks.
+    #[test]
+    fn adopted_files_compose_no_message_in_english() {
+        let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut found = Vec::new();
+        for file in super::guard::ADOPTED {
+            let source = std::fs::read_to_string(src.join(file))
+                .unwrap_or_else(|error| panic!("{file}: {error}"));
+            found.extend(super::guard::composed(file, &source));
+        }
+        assert!(
+            found.is_empty(),
+            "messages composed in English (format them with dc_intl::t! and their key): {found:#?}"
+        );
+        // A fixed site leaves the list.
+        for (file, text) in super::guard::COMPOSED_IN_ENGLISH {
+            let source = std::fs::read_to_string(src.join(file))
+                .unwrap_or_else(|error| panic!("{file}: {error}"));
+            assert!(
+                source.contains(text),
+                "{file}: {text:?} is gone, drop it from COMPOSED_IN_ENGLISH"
+            );
+        }
+    }
+
+    #[test]
+    fn the_composition_guard_reads_words_around_values() {
+        let source = concat!(
+            "fn view() {\n",
+            "    let a = format!(\"Cooldown until {date}\");\n",
+            "    let b = format!(\"#{}\", name);\n",
+            "    let c = format!(\"{CDN}{path}\");\n",
+            "    let d = dc_intl::t!(\"YJlswH\", date = when);\n",
+            "}\n",
+        );
+        let found = super::guard::composed("example.rs", source);
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert!(found[0].starts_with("example.rs:2: \"Cooldown until {date}\""));
+        assert_eq!(
+            super::guard::template_skeleton("{{x}} {a}{b} left"),
+            format!("{{x}} {} left", dc_intl::TEMPLATE_HOLE)
         );
     }
 

@@ -32,6 +32,8 @@ pub(crate) struct Frame {
     pub data: Vec<u8>,
     /// When the stream handed the picture over: its RTP timestamp.
     pub at: Instant,
+    /// Linux PipeWire capture delivers SDR BGRA frames.
+    pub hdr: bool,
 }
 
 /// What the worker may try when a source stops delivering.
@@ -118,6 +120,9 @@ pub(crate) struct Capture {
 }
 
 impl Capture {
+    pub(crate) fn hdr_capable(&self) -> bool {
+        false
+    }
     /// Shows the desktop's picker for `source` (a window for [`SourceId::Window`], a screen for
     /// [`SourceId::Display`]) and starts reading what was chosen. `want` is asked before each picture is copied, so a
     /// picture the consumer would drop costs no copy; `deliver` runs on GStreamer's streaming thread. `cancel` closes
@@ -285,6 +290,7 @@ fn copy(sample: &gst::Sample, at: Instant) -> Option<Frame> {
         height,
         data,
         at,
+        hdr: false,
     })
 }
 

@@ -1005,7 +1005,8 @@ impl Root {
                     .line_height(px(20.))
                     .font_weight(FontWeight(500.))
                     .text_color(gpui::rgb(0x000000))
-                    .child("Boost This Server"),
+                    .whitespace_nowrap()
+                    .child(dc_intl::t("oPAx73")),
             )
             .on_click(cx.listener(|this, _, _, cx| this.boost_page_boost(cx)))
     }

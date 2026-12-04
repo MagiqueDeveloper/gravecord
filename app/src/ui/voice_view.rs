@@ -88,6 +88,13 @@ pub(super) fn toggle_call_setting(key: &str) {
     storage::set(key, serde_json::json!(!call_setting(key)));
 }
 
+/// Whether Full Screen outlives the call's mode (module 540462 `componentDidUpdate` and `canFullscreen`): only the video
+/// mode has it. `ChannelRTCStore.getMode` (module 628983) keeps a guild's voice or stage channel in video mode; a DM call
+/// is in video mode while someone has a camera or a stream on, and falls back to voice when the last one ends.
+fn fullscreen_holds(guild: Id, video: bool) -> bool {
+    guild != 0 || video
+}
+
 /// The glyph of the call bar's Full Screen button: `FullscreenExitIcon` while the call is full screen,
 /// `FullscreenEnterIcon` otherwise (module 423562).
 fn fullscreen_glyph(fullscreen: bool) -> &'static str {
@@ -1343,6 +1350,17 @@ impl Root {
                 .iter()
                 .any(|person| person.video)
                 || self.call.as_ref().is_some_and(|call| call.camera);
+        }
+        if !fullscreen_holds(guild, self.dmc.video) {
+            // `componentDidUpdate` of module 540462: the mode went from video to voice (the last stream or camera
+            // of a DM call ended), so the document leaves fullscreen and the layout goes back to the one before.
+            self.vv.fullscreen = false;
+            self.vv.menu = None;
+            if window.is_fullscreen() {
+                window.toggle_fullscreen();
+            }
+            cx.notify();
+            return None;
         }
         let body = self
             .stage_fullscreen_body(guild, channel, width, cx)
@@ -5547,6 +5565,17 @@ mod tests {
             let path = format!("{}/assets/icons/{name}.svg", env!("CARGO_MANIFEST_DIR"));
             assert!(std::path::Path::new(&path).exists(), "{path}");
         }
+    }
+
+    #[test]
+    fn a_dm_call_leaves_full_screen_when_its_last_stream_or_camera_ends() {
+        // A DM call with a stream or camera on is in video mode and keeps Full Screen.
+        assert!(fullscreen_holds(0, true));
+        // The sharer left and nobody has video: the mode is voice, Full Screen ends.
+        assert!(!fullscreen_holds(0, false));
+        // A server's voice channel is always in video mode: the grid stays full screen with its bars.
+        assert!(fullscreen_holds(42, false));
+        assert!(fullscreen_holds(42, true));
     }
 
     #[test]

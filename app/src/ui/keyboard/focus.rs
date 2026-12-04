@@ -242,6 +242,36 @@ pub(super) fn keep_undrawn_composer_focus(
         && layer_count == 0
 }
 
+/// Whether a full-window / page-replacing view hides the chat column on the active route (`Root::render`).
+#[allow(clippy::too_many_arguments)]
+pub(super) fn composer_page_blocked(
+    fullscreen: bool,
+    discover: bool,
+    nitro_open: bool,
+    quests: bool,
+    shop: bool,
+    guild_guide_open: bool,
+    channel_browser_open: bool,
+    screening_pending: bool,
+    lurking: bool,
+    member_view_active: bool,
+    voice_view: bool,
+    guild: Option<Id>,
+    channel: Option<Id>,
+) -> bool {
+    fullscreen
+        || discover
+        || (guild.is_none() && channel.is_none() && nitro_open)
+        || quests
+        || shop
+        || (guild.is_some() && guild_guide_open)
+        || (guild.is_some() && channel_browser_open)
+        || screening_pending
+        || lurking
+        || member_view_active
+        || voice_view
+}
+
 /// Fullscreen call or inline video overlays occlude and/or unmount the chat column, so the composer cannot be reached.
 pub(super) fn composer_blocked_by_fullscreen(
     call_fullscreen: bool,
@@ -381,7 +411,7 @@ impl Root {
                 // Report Issue: its first step has no field, so a letter typed there must not reach
                 // the composer behind it.
                 self.report_issue.is_some(),
-                self.report.is_some(),
+                self.report_modal_visible(),
                 self.member_action.is_some(),
                 self.group_edit.is_some(),
                 self.group_leave.is_some(),
@@ -407,7 +437,7 @@ impl Root {
                 self.modify_attachment.is_some(),
                 self.view_reactions.is_some(),
                 self.badge_modal.is_some(),
-                self.app_storefront.is_some(),
+                self.app_storefront_visible(),
                 self.frames_announcement,
                 self.spotify_actions.premium_dialog,
                 self.polls.modal_open(),
@@ -423,7 +453,7 @@ impl Root {
                 self.favorite_nickname.is_some(),
                 self.reorder_hint.is_some(),
                 self.add_friend.is_some(),
-                self.profile_menu.is_some(),
+                self.profile_menu_can_render(),
                 self.remediation.is_some(),
                 self.file_menu.is_some(),
                 self.audio_menu.is_some(),
@@ -473,23 +503,33 @@ impl Root {
         let Some(channel) = self.channel else {
             return false;
         };
-        if composer_blocked_by_fullscreen(
-            self.vv.fullscreen,
-            self.call.is_some(),
-            self.video_hub.borrow().fullscreen.is_some(),
-        ) || self.discover_active()
-            || self.nitro_open
-            || self.quests_active()
-            || self.shop_active()
-            || self.guild_guide_open
-            || self.channel_browser_open
-            || self.screening_pending()
-            || !self.can_send_here()
-            || self.activity_text_stage_open()
-            || self.is_lurking_current_guild()
-            || self.member_view.is_some()
-            || self.voice_view_open()
-        {
+        // The fork's own routes: a channel it cannot send in, and the macOS text Activity stage.
+        if !self.can_send_here() || self.activity_text_stage_open() {
+            return false;
+        }
+        let member_view_active = self
+            .member_view
+            .as_ref()
+            .is_some_and(|view| Some(view.guild) == self.guild);
+        if composer_page_blocked(
+            composer_blocked_by_fullscreen(
+                self.vv.fullscreen,
+                self.call.is_some(),
+                self.video_hub.borrow().fullscreen.is_some(),
+            ),
+            self.discover_active(),
+            self.nitro_open,
+            self.quests_active(),
+            self.shop_active(),
+            self.guild_guide_open,
+            self.channel_browser_open,
+            self.screening_pending(),
+            self.is_lurking_current_guild(),
+            member_view_active,
+            self.voice_view_open(),
+            self.guild,
+            self.channel,
+        ) {
             return false;
         }
         if self
@@ -503,6 +543,23 @@ impl Root {
             .and_then(|dm| self.stores.dm_recipient(dm))
             .is_some_and(|user| self.is_blocked(user.id));
         !blocked_dm && channel != 0
+    }
+
+    /// Drops orphaned modal or popout state that cannot paint on the active route so `modal_open` never blurs the
+    /// composer invisibly.
+    fn prune_unrenderable_modals(&mut self) {
+        self.drop_unseen_call_popups();
+        if self.thread_modal && self.current_guild().is_none() {
+            self.thread_modal = false;
+        }
+        if self.modify_attachment.is_some() && !self.modify_attachment_valid() {
+            self.modify_attachment = None;
+        }
+        self.prune_poll_voters();
+        self.prune_game_shop_popover();
+        if self.profile_menu.is_some() && !self.profile_menu_can_render() {
+            self.profile_menu = None;
+        }
     }
 
     pub(in crate::ui) fn focus_composer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -552,6 +609,7 @@ impl Root {
     /// Called at the start of every frame, before the tree is built: moves focus where the rules above say after
     /// whatever the last input changed.
     pub(in crate::ui) fn sync_focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.prune_unrenderable_modals();
         // A click on a menu row focuses the row; when that click closed the menu (or replaced it with a dialog) the
         // row is no longer drawn, and a focus handle that is not drawn receives no keys, Escape included.
         if menu_row_focus_is_gone(
@@ -764,7 +822,7 @@ impl Root {
     }
 
     fn post_sidebar_open(&self, window: &Window) -> bool {
-        self.open_post_forum().is_some() && self.forum_split_fits(window)
+        self.forum_post_in_split(window)
     }
 
     fn composer_reachable_or_voice(&self) -> bool {
@@ -1378,5 +1436,54 @@ mod tests {
         // and watch_undrawn_focus does not spin window.refresh().
         assert!(blurs_composer(&Anchor::Composer, false, false));
         assert!(!keep_undrawn_composer_focus(true, false, true, false, 0));
+    }
+
+    #[test]
+    fn stale_guild_and_nitro_flags_do_not_block_visible_dm_composer() {
+        assert!(!composer_page_blocked(
+            false,
+            false,
+            true,
+            false,
+            false,
+            true,
+            true,
+            false,
+            false,
+            false,
+            false,
+            None,
+            Some(99),
+        ));
+        assert!(composer_page_blocked(
+            false,
+            false,
+            false,
+            false,
+            false,
+            true,
+            false,
+            false,
+            false,
+            false,
+            false,
+            Some(1),
+            Some(99),
+        ));
+        assert!(composer_page_blocked(
+            false,
+            false,
+            false,
+            false,
+            false,
+            false,
+            false,
+            false,
+            false,
+            true,
+            false,
+            None,
+            Some(99),
+        ));
     }
 }

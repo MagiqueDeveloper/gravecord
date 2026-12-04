@@ -321,6 +321,7 @@ impl Root {
         self.channel_browser_open = false;
         self.discover.open = false;
         self.quests.open = false;
+        self.clear_navigation_overlays();
         self.shop_enter(cx);
     }
 

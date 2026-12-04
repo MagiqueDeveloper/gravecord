@@ -12,6 +12,7 @@ use std::{
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub(super) enum Size {
+    Small24,
     Member,
     Chat,
     PanelTile,
@@ -22,8 +23,9 @@ pub(super) enum Size {
 
 impl Size {
     fn geometry(self) -> Geometry {
-        // Module 778712 size table (`SIZE_32`, `SIZE_40`, `SIZE_72`, `SIZE_80`, `SIZE_96`, `SIZE_120`).
+        // Module 778712 size table (`SIZE_24`, `SIZE_32`, `SIZE_40`, `SIZE_72`, `SIZE_80`, `SIZE_96`, `SIZE_120`).
         let (base, status, stroke, offset) = match self {
+            Self::Small24 => (24., 8., 3., 0.),
             Self::Member => (32., 10., 3., 0.),
             Self::Chat => (40., 12., 4., 0.),
             Self::PanelTile => (72., 16., 6., 4.),
@@ -87,12 +89,15 @@ impl Status {
             _ => Self::Online,
         }
     }
+    /// Module 935154 `A`: the raw colours `GREEN_NEW_38`, `YELLOW_NEW_30`, `RED_NEW_46` and `NEUTRAL_34`, the same in
+    /// every theme (the dumps' status rects are `#45a366`, `#ffc04e`, `#da3e44` and `#84858d`), not the themed
+    /// `--icon-status-*` tokens, which are lighter.
     fn token(self) -> &'static str {
         match self {
-            Self::Online | Self::Mobile | Self::Typing => "--icon-status-online",
-            Self::Idle => "--icon-status-idle",
-            Self::Dnd => "--icon-status-dnd",
-            Self::Offline | Self::Hidden => "--icon-status-offline",
+            Self::Online | Self::Mobile | Self::Typing => "--green-new-38",
+            Self::Idle => "--yellow-new-30",
+            Self::Dnd => "--red-new-46",
+            Self::Offline | Self::Hidden => "--neutral-34",
             // `PLATFORM_TWITCH` of module 935154 `A`.
             Self::Streaming => "--platform-twitch",
         }
@@ -797,7 +802,7 @@ impl Root {
                 _ => None,
             })
             .collect();
-        if self.active_now_visible() {
+        if self.active_now_visible() || self.active_now.menu.is_some() {
             members.extend(self.active_now.avatars.iter().filter_map(|id| {
                 let user = self.stores.users.get(id)?;
                 Some((*id, self.equipped_decoration(user).cloned()))
@@ -807,6 +812,11 @@ impl Root {
             .iter()
             .map(|(user, _)| (*user, Size::Member))
             .collect();
+        if self.active_now_visible() || self.active_now.menu.is_some() {
+            for &id in &self.active_now.avatars {
+                users.insert((id, Size::Small24));
+            }
+        }
         if let Some(me) = self.stores.current_user.as_ref() {
             users.insert((me.id, Size::Member));
             members.push((me.id, self.equipped_decoration_in(me, None).cloned()));
@@ -934,6 +944,31 @@ impl Root {
                 decoration_override: None,
                 speaking_ring: None,
                 tile_scope: "member",
+            },
+            cx,
+        )
+    }
+
+    pub(super) fn member_avatar_small(
+        &self,
+        user: &User,
+        status: &str,
+        cx: &mut Context<Self>,
+    ) -> gpui::Div {
+        self.decorated_avatar_custom(
+            user,
+            AvatarOptions {
+                guild: self.guild,
+                status,
+                size: Size::Small24,
+                probe: false,
+                hovered: false,
+                only_animate_decoration_on_hover: true,
+                typing: false,
+                avatar_override: None,
+                decoration_override: Some(None),
+                speaking_ring: None,
+                tile_scope: "member-small",
             },
             cx,
         )
@@ -1685,6 +1720,42 @@ mod tests {
         assert_eq!(status_mask(5., 5., Status::Hidden, 0.1), 0.);
         assert!(Status::parse(HIDDEN_STATUS, true) == Status::Hidden);
         assert_eq!(status_mask(2.5, 2.5, Status::Idle, 0.1), 0.);
+    }
+
+    #[test]
+    fn status_dots_take_the_raw_status_colours_in_every_theme() {
+        // The fills of the `svg-mask-status-*` rects in the pinned DOM dumps.
+        let expected = [
+            (Status::Online, 0x45a366ff),
+            (Status::Mobile, 0x45a366ff),
+            (Status::Idle, 0xffc04eff),
+            (Status::Dnd, 0xda3e44ff),
+            (Status::Offline, 0x84858dff),
+        ];
+        for theme in [
+            dc_tokens::Theme::Dark,
+            dc_tokens::Theme::Darker,
+            dc_tokens::Theme::Midnight,
+            dc_tokens::Theme::Light,
+        ] {
+            for (status, rgba) in expected {
+                assert_eq!(theme.get(status.token()), Some(rgba), "{theme:?}");
+            }
+        }
+        // The composed dot is the tint itself, unblended: (27, 24) of the 32px avatar, above the dnd bar.
+        let avatar = RgbaImage::from_pixel(32, 32, Rgba([20, 20, 20, 255]));
+        let rendered = compose(
+            &avatar,
+            None,
+            Spec {
+                size: Size::Member,
+                pixels: 384,
+                status: Status::Dnd,
+                tint: [0xda, 0x3e, 0x44, 0xff],
+                ring: None,
+            },
+        );
+        assert_eq!(rendered.get_pixel(301, 271).0, [0xda, 0x3e, 0x44, 0xff]);
     }
 
     #[test]

@@ -160,6 +160,9 @@ pub(super) struct Frame {
     pub(super) height: u32,
     pub(super) data: Vec<u8>,
     pub(super) at: Instant,
+    /// Whether this frame came from an HDR source and was tonemapped to SDR BGRA. ScreenCaptureKit here hands
+    /// over SDR pixels, so it stays false.
+    pub(super) hdr: bool,
 }
 
 unsafe fn read_video(
@@ -178,6 +181,7 @@ unsafe fn read_video(
         height: h,
         data,
         at,
+        hdr: false,
     })
 }
 

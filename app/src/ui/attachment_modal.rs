@@ -121,6 +121,22 @@ impl Root {
             .collect()
     }
 
+    pub(super) fn on_pending_file_removed(&mut self, removed: usize) {
+        if let Some(open) = self.modify_attachment.as_mut() {
+            if open.index == removed {
+                self.modify_attachment = None;
+            } else if open.index > removed {
+                open.index -= 1;
+            }
+        }
+    }
+
+    pub(super) fn modify_attachment_valid(&self) -> bool {
+        self.modify_attachment
+            .as_ref()
+            .is_some_and(|open| open.index < self.pending_files.len())
+    }
+
     pub(super) fn modify_attachment_modal(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let open = self.modify_attachment.as_ref()?;
         let pending = self.pending_files.get(open.index)?;

@@ -1053,6 +1053,12 @@ impl Root {
             .text_color(color(text))
     }
 
+    pub(in crate::ui) fn report_modal_visible(&self) -> bool {
+        self.report
+            .as_ref()
+            .is_some_and(|open| open.menu.is_some())
+    }
+
     pub(super) fn report_modal(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let open = self.report.as_ref()?;
         let menu = open.menu.as_ref()?;

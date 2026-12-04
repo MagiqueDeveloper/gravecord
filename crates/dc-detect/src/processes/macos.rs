@@ -28,6 +28,7 @@ pub fn running_processes() -> std::io::Result<Vec<Process>> {
                     pid,
                     name,
                     path,
+                    cmdline: None,
                     elevated: false,
                 })
             })

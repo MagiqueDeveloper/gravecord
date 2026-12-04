@@ -297,6 +297,7 @@ impl Root {
             };
             let mut editor = Editor::new(style, cx);
             editor.set_placeholder(dc_intl::format("0ZQw/X", &[("name", name.clone().into())]));
+            editor.set_ellipsis_placeholder(true);
             editor
         });
         let events = cx.subscribe(&editor, move |this, _, event: &EditorEvent, cx| {
@@ -531,8 +532,6 @@ impl Root {
             )
             .into_any_element()
         } else {
-            let platform = self.platform_icons(id, super::plugin_hooks::PlatformPlace::Profile, cx);
-            let has_platform = platform.is_some();
             let has_pronouns = pronouns.is_some();
             let has_tag = user.tag.is_some() && !super::plugin_hooks::declutter::hides_clan_tag();
             div()
@@ -575,7 +574,7 @@ impl Root {
                         .flex()
                         .flex_wrap()
                         .items_center()
-                        .gap_x(px(if has_pronouns || has_platform || has_tag {
+                        .gap_x(px(if has_pronouns || has_tag {
                             6.
                         } else {
                             9.33
@@ -611,10 +610,6 @@ impl Root {
                                 line.into_any_element()
                             }
                         })
-                        .when_some(platform, |row, icons| {
-                            row.child(div().mx(px(1.)).flex_none().size(px(4.)).rounded_full().bg(default))
-                                .child(icons)
-                        })
                         .when_some(pronouns, |this, pronouns| {
                             let tip = super::tooltip::Tip::text(
                                 dc_intl::t!("GI2A8C"),
@@ -625,9 +620,9 @@ impl Root {
                                 .id(gpui::SharedString::from(format!("popout-pronouns-{id}")))
                                 .mr(px(2.))
                                 .child(pronouns);
-                            this.when(!has_platform, |row| {
-                                row.child(div().mx(px(1.)).flex_none().size(px(4.)).rounded_full().bg(default))
-                            })
+                            this.child(
+                                div().mx(px(1.)).flex_none().size(px(4.)).rounded_full().bg(default)
+                            )
                             .child(self.with_tip(
                                 format!("popout-pronouns-tip-{id}"),
                                 tip,
@@ -719,6 +714,7 @@ impl Root {
                     cx,
                 ))
             })
+            .children(self.game_collection("popout", id, &palette, cx))
             .children(self.live_activity_cards(
                 id,
                 super::live_activity::Surface::Popout,
@@ -726,7 +722,7 @@ impl Root {
                 subtle,
                 cx,
             ))
-            .children(self.popout_voice_card(id, cx))
+            .children(self.profile_voice_card(id, &palette, false, cx))
             .when(bot, |this| {
                 this.children(self.profile_commands_section(id, &palette, cx))
                     .children(self.bot_roles_section(id, &palette, cx))
@@ -758,11 +754,18 @@ impl Root {
                                 .pl(px(15.))
                                 .flex()
                                 .items_center()
-                                .child(div().flex_1().min_w(px(0.)).child(message.editor.clone()))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .overflow_hidden()
+                                        .child(message.editor.clone()),
+                                )
                                 .child({
                                     let field = message.editor.clone();
                                     div()
                                         .id("popout-emoji")
+                                        .flex_none()
                                         .size(px(32.))
                                         .mr(px(4.))
                                         .flex()

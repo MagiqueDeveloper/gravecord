@@ -630,6 +630,31 @@ A portable copy is the folder with `gravecord.exe` next to its `app\assets` fold
 one in `gravecord-dist` next to the setup (see [Building from source](#building-from-source)). Releases carry only the
 setup file, so for now the portable folder is something you build yourself. A portable copy does not update itself.
 
+### Linux
+
+Linux is experimental. Releases carry three files for x86_64, each listed in `SHA256SUMS`; check them with
+`sha256sum -c SHA256SUMS --ignore-missing`.
+
+- **AppImage** (`gravecord-<version>-x86_64.AppImage`), for any distribution. Make it executable and run it:
+
+  ```bash
+  chmod +x gravecord-*-x86_64.AppImage
+  ./gravecord-*-x86_64.AppImage
+  ```
+
+  It carries its own libraries, so it needs only a graphics driver with Vulkan (or OpenGL). Without FUSE it starts
+  through user namespaces or by extracting itself. It updates itself like the Windows installer does: Settings >
+  Updates checks the release, and the title bar's **Update Ready!** button swaps the file in place, downloading only
+  the parts that changed. AppImage managers such as Gear Lever can update it through its `.zsync` file as well.
+- **Arch package** (`gravecord-<version>-1-x86_64.pkg.tar.zst`): `sudo pacman -U gravecord-*.pkg.tar.zst`. Pacman
+  updates it, not the app.
+- **Tarball** (`gravecord-<version>-x86_64-linux.tar.gz`): unpack it and run `./install.sh` to add gravecord to your
+  application menu and make it open `discord://` links. It needs a recent distribution (glibc 2.39 or newer). It does
+  not update itself.
+
+Settings and sign-in live in `~/.config/gravecord`. The sign-in token goes to the Secret Service (GNOME Keyring,
+KWallet) when one is running.
+
 ## Automatic updates
 
 Only an installed copy updates itself: the install folder holds the setup's `install.manifest`. Portable folders and
@@ -716,8 +741,9 @@ for macOS integration including Launch Services links, media permissions and sta
 **Linux (experimental, [#2](https://github.com/LoreanXavier/gravecord/issues/2))**
 
 The workspace builds on x86_64 Linux and the app has run there under X11; Wayland and Vulkan rendering, which gpui
-supports, are not tested yet. Screen sharing, the camera,
-the tray, system-wide keybinds, the overlay, game clips and web content (Activities, embedded players) are not
+supports, are not tested on real desktops yet. The tray, system-wide keybinds, screen sharing and the camera are
+implemented. Sharing system audio,
+the overlay, game clips and web content (Activities, embedded players) are not
 available there yet. On Ubuntu 24.04:
 
 ```bash
@@ -729,7 +755,8 @@ cargo build --release -p gravecord
 
 `rust-toolchain.toml` names the Windows toolchain, so `RUSTUP_TOOLCHAIN=1.98.1` picks the same Rust release for
 Linux. `cargo xtask package-linux` writes a tarball (the binary, `app/assets`, a desktop entry and `install.sh`)
-to `gravecord-dist/linux`; `--arch` adds an Arch package and `--appimage` a self-updating AppImage (see
+to `gravecord-dist/linux`; `--arch` adds an Arch package, `--appimage` a self-updating AppImage and `--release` both,
+with a `SHA256SUMS` file for everything it made (see
 [docs/installer.md](docs/installer.md#linux)). `packaging/arch/PKGBUILD` also builds from source with makepkg. The sign-in token is kept in the Secret Service (GNOME Keyring, KWallet); without one it
 is kept in a file only the user can read.
 

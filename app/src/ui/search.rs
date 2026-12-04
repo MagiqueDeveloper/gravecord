@@ -15,6 +15,8 @@ use gpui::{
 };
 
 mod inline;
+mod prefill;
+pub(crate) mod tokens;
 
 pub(super) const RESULTS_KEY: &str = "search-results";
 /// `rgba(253, 184, 51, 0.3)` behind matched words in the capture.
@@ -155,20 +157,40 @@ pub(crate) fn plain_words(query: &str) -> Vec<String> {
         .collect()
 }
 
+/// The words of a query, with a quoted `in:` value (a thread or a group named with spaces) kept as one word.
+fn split_words(query: &str) -> Vec<String> {
+    let mut words = Vec::new();
+    let mut rest = query.trim_start();
+    while !rest.is_empty() {
+        let mut len = rest.find(char::is_whitespace).unwrap_or(rest.len());
+        let mut word = rest[..len].to_owned();
+        if let Some(value) = rest.strip_prefix("in:") {
+            let after = value.trim_start();
+            if let Some(end) = tokens::quoted_end(after) {
+                word = format!("in:{}", &after[..end]);
+                len = rest.len() - after.len() + end;
+            }
+        }
+        words.push(word);
+        rest = rest[len..].trim_start();
+    }
+    words
+}
+
 /// `from:name in:channel has:link mentions:name` and the rest as `content`.
 pub(crate) fn operators(query: &str) -> (Vec<(&'static str, String)>, String) {
     let mut found = Vec::new();
     let mut content = Vec::new();
-    let mut words = query.split_whitespace().peekable();
+    let mut words = split_words(query).into_iter().peekable();
     while let Some(word) = words.next() {
         let joined;
-        let word = if matches!(word, "from:" | "mentions:" | "in:" | "has:")
+        let word = if matches!(word.as_str(), "from:" | "mentions:" | "in:" | "has:")
             && words.peek().is_some_and(|next| !next.contains(':'))
         {
             joined = format!("{word}{}", words.next().unwrap());
             joined.as_str()
         } else {
-            word
+            word.as_str()
         };
         match word.split_once(':') {
             Some(("from", value)) if !value.is_empty() => found.push(("from", value.to_owned())),
@@ -176,7 +198,13 @@ pub(crate) fn operators(query: &str) -> (Vec<(&'static str, String)>, String) {
                 found.push(("mentions", value.to_owned()))
             }
             Some(("in", value)) if !value.is_empty() => {
-                found.push(("in", value.trim_start_matches('#').to_owned()))
+                let value = value.trim_start_matches('#');
+                let value = if value.starts_with('"') {
+                    tokens::unquote(value)
+                } else {
+                    value.to_owned()
+                };
+                found.push(("in", value))
             }
             Some(("has", value)) if !value.is_empty() => found.push(("has", value.to_owned())),
             Some((key, value)) if !value.is_empty() => match key.to_lowercase().as_str() {
@@ -348,7 +376,7 @@ impl Root {
             field.set_ellipsis_placeholder(true);
             field.set_reports_all_edits(true);
             field.set_single_line(true);
-            field.set_token_ranges(inline::token_ranges);
+            field.set_token_fallback(tokens::lenient);
             field
         });
         let events = cx.subscribe_in(&field, window, |this, editor, event: &EditorEvent, window, cx| {
@@ -362,6 +390,7 @@ impl Root {
                 }
                 EditorEvent::Cancel => this.clear_search(cx),
                 EditorEvent::Edited => {
+                    this.refresh_search_tokens(editor, cx);
                     if let Some(search) = this.search.as_mut() {
                         search.focused = true;
                         search.selected_option = 0;
@@ -451,6 +480,7 @@ impl Root {
         }
         let placeholder = self.search_placeholder();
         field.update(cx, |editor, _| editor.set_placeholder(placeholder));
+        self.refresh_search_tokens(&field, cx);
         field
     }
 
@@ -1587,6 +1617,25 @@ mod tests {
         assert_eq!(found.len(), 3);
         assert_eq!(found[1], ("in", "general".to_owned()));
         assert_eq!(plain_words("from:x Fixture"), vec!["fixture".to_owned()]);
+    }
+
+    #[test]
+    fn the_ctrl_f_filter_is_read_back_as_the_channel_it_names() {
+        for (scope, name) in [
+            (super::tokens::Scope::Channel("general"), "general"),
+            (super::tokens::Scope::Thread("my thread"), "my thread"),
+            (super::tokens::Scope::Group("a, b"), "a, b"),
+            (super::tokens::Scope::Dm("lorean"), "lorean"),
+            (super::tokens::Scope::Thread("say \"hi\""), "say \"hi\""),
+        ] {
+            let query = format!("{}hello world", super::tokens::prefill(scope));
+            let (found, content) = operators(&query);
+            assert_eq!(found, vec![("in", name.to_owned())], "{query}");
+            assert_eq!(content, "hello world");
+        }
+        let (found, content) = operators("in: \"my thread\" from:x");
+        assert_eq!(found[0], ("in", "my thread".to_owned()));
+        assert_eq!((found.len(), content.as_str()), (2, ""));
     }
 
     #[test]

@@ -11,7 +11,7 @@ use crate::{
     playout::CallPlayout,
     rtc_stats::{
         InboundAudioStats, InboundUserStats, InboundVideoStats, OutboundAudioStats, OutboundStats,
-        OutboundVideoStats, StreamStats, TransportStats,
+        OutboundVideoStats, ScreenshareStats, StreamStats, TransportStats,
     },
     rtp::{self, Mode, Transport},
     session::{
@@ -312,6 +312,19 @@ impl Capture {
             Self::Synthetic(..) => false,
             #[cfg(feature = "sim")]
             Self::Sim(_) => false,
+        }
+    }
+
+    fn screenshare_stats(&self) -> Option<ScreenshareStats> {
+        match self {
+            Self::Screen(worker) => Some(ScreenshareStats {
+                screenshare_frames: worker.captured(),
+                hdr_frames: worker.hdr_frames(),
+                hdr_capable: worker.hdr_capable(),
+            }),
+            Self::Synthetic(..) => None,
+            #[cfg(feature = "sim")]
+            Self::Sim(_) => None,
         }
     }
     /// The owner's own tile shows what the encoder takes, every picture, as the native engine's local video sink does
@@ -1519,6 +1532,7 @@ pub(crate) async fn run(
                         paused: controls.borrow().paused,
                         outbound_loss_rate,
                         soundshare_failed: capture.as_ref().is_some_and(Capture::soundshare_failed),
+                        screenshare: capture.as_ref().and_then(Capture::screenshare_stats),
                         transport: TransportStats {
                             hostname: Some(diag_host.clone()),
                             local_address: udp

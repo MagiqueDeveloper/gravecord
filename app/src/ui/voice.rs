@@ -140,11 +140,41 @@ fn after_move_wait(
 }
 
 /// The first character of the source's name in capitals (`text-transform: uppercase`), or a question mark.
-fn source_letter(name: &str) -> String {
-    name.chars()
+/// `A` of module 277680: the stream row's title is the stream's `sourceName` (the window's title, or the screen's name
+/// as the Go Live modal showed it), Go Live (`FeUKeA`) without one. The icon takes it without ASCII punctuation.
+fn stream_titles(source_name: Option<&str>) -> (String, String) {
+    let title = match source_name {
+        Some(name) if !name.is_empty() => name.to_owned(),
+        _ => dc_intl::t("FeUKeA").to_owned(),
+    };
+    let sanitized = title
+        .chars()
+        .filter(|c| !c.is_ascii_punctuation())
+        .collect();
+    (title, sanitized)
+}
+
+/// The letter on the icon without a picture (module 118277: `t[0] ?? "?"`), as written, not capitalised.
+fn source_letter(sanitized: &str) -> String {
+    sanitized
+        .chars()
         .next()
-        .map(|c| c.to_uppercase().to_string())
+        .map(String::from)
         .unwrap_or_else(|| "?".to_owned())
+}
+
+/// `H` of module 483364 (`useStreamQualityIndicator`): the line under the stream row's title, `1440p 60 FPS`, left out
+/// for 720p below 60 FPS. The `2026-05-frontier-tuning` mask (507756) is off in its default config.
+fn stream_quality_line(resolution: dc_media::screen::Resolution, fps: u32) -> Option<String> {
+    if resolution == dc_media::screen::Resolution::P720 && fps != 60 {
+        return None;
+    }
+    // `zr` of module 753070: "Source" for the source's own size, else `{resolution}p`; `Bs` of 650338: `{fps}FPS`.
+    let resolution = match resolution.height() {
+        0 => dc_intl::t("XjXqzh").to_owned(),
+        height => dc_intl::t!("TEOC0I", resolution = height),
+    };
+    Some(format!("{resolution} {}", dc_intl::t!("Qb44XH", fps = fps)))
 }
 
 /// What a call does once the reconnect backoff ran out (`reconnect` of `RTCConnection`, module 921747): connect
@@ -1467,7 +1497,11 @@ impl Root {
             .as_ref()
             .filter(|_| self.panel_running_game().is_none())
             .map(|info| {
-                let name = info.name.clone().unwrap_or_default();
+                // Module 483364 `nk`: the title over the quality line, the icon of module 118277 at the left.
+                let (name, sanitized) = stream_titles(info.name.as_deref());
+                let quality = self
+                    .own_started()
+                    .and_then(|started| stream_quality_line(started.quality.0, started.quality.1));
                 let stop = self.with_tip(
                     "voice-stream-stop-tip",
                     Tip::text(dc_intl::tr("Stop Streaming"), Side::Top),
@@ -1492,7 +1526,8 @@ impl Root {
                     .relative()
                     .size(px(32.))
                     .flex_none()
-                    // `icon_Yjv1d0`: the source's icon, or its first letter on a colour taken from the name.
+                    // `icon_Yjv1d0`: the source's icon, or the first letter of the title without punctuation on a
+                    // colour hashed from that same text (module 118277).
                     .child(match info.icon.clone() {
                         Some(image) => img(image).size(px(32.)).rounded(px(4.)).into_any_element(),
                         None => div()
@@ -1501,12 +1536,12 @@ impl Root {
                             .flex()
                             .items_start()
                             .justify_center()
-                            .bg(gpui::rgb(source_color(&name)))
+                            .bg(gpui::rgb(source_color(&sanitized)))
                             .text_size(px(16.))
                             .line_height(px(34.))
                             .font_weight(FontWeight::BOLD)
                             .text_color(color("--white"))
-                            .child(source_letter(&name))
+                            .child(source_letter(&sanitized))
                             .into_any_element(),
                     })
                     // `svg-mask-status-screenshare`: the badge's corner is cut out of the icon.
@@ -1553,15 +1588,43 @@ impl Root {
                     .border_color(color("--background-mod-subtle"))
                     .child(icon_cell)
                     .child(
+                        // `info_8eCwJY`: a column, the title then `perksDemoContainer_8eCwJY` (1px down, the 12px
+                        // `PREMIUM_TIER_2` wheel, 2px, `footnote/semibold` in `--premium-nitro-pink-text`).
                         div()
                             .flex_1()
                             .min_w(px(0.))
-                            .truncate()
-                            .text_size(px(16.))
-                            .line_height(px(18.))
-                            .font_weight(FontWeight(500.))
-                            .text_color(color("--text-strong"))
-                            .child(name),
+                            .flex()
+                            .flex_col()
+                            .child(
+                                div()
+                                    .truncate()
+                                    .text_size(px(16.))
+                                    .line_height(px(18.))
+                                    .font_weight(FontWeight(500.))
+                                    .text_color(color("--text-strong"))
+                                    .child(name),
+                            )
+                            .children(quality.map(|quality| {
+                                div()
+                                    .mt(px(1.))
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .child(
+                                        img(super::go_live::nitro_ribbon_icon())
+                                            .flex_none()
+                                            .size(px(12.)),
+                                    )
+                                    .child(
+                                        div()
+                                            .ml(px(2.))
+                                            .text_size(px(10.))
+                                            .line_height(px(12.))
+                                            .font_weight(FontWeight(600.))
+                                            .text_color(color("--premium-nitro-pink-text"))
+                                            .child(quality),
+                                    )
+                            })),
                     )
                     .child(stop)
             });
@@ -1604,6 +1667,8 @@ impl Root {
                                                 .id("voice-status")
                                                 .group("voice-status")
                                                 .relative()
+                                                // `labelWrapper_4LJE6I`: `overflow: hidden`.
+                                                .overflow_hidden()
                                                 .h(px(20.))
                                                 .cursor_pointer()
                                                 .text_size(px(16.))
@@ -1616,8 +1681,14 @@ impl Root {
                                                         cx,
                                                     );
                                                 }))
+                                                // `.default_Dq3ch1, .hovered_Dq3ch1`: `display: block; width: 100%;
+                                                // white-space: nowrap; overflow: hidden; text-overflow: ellipsis`,
+                                                // so a long state ("Ses Bağlantısı Kuruldu") ends in an ellipsis
+                                                // instead of wrapping onto the channel line.
                                                 .child(
                                                     div()
+                                                        .w_full()
+                                                        .truncate()
                                                         .group_hover("voice-status", |style| {
                                                             style.opacity(0.)
                                                         })
@@ -1628,6 +1699,8 @@ impl Root {
                                                         .absolute()
                                                         .top_0()
                                                         .left_0()
+                                                        .w_full()
+                                                        .truncate()
                                                         .opacity(0.)
                                                         .group_hover("voice-status", |style| {
                                                             style.opacity(1.)
@@ -1644,6 +1717,9 @@ impl Root {
                                             div()
                                                 .id("voice-panel-channel")
                                                 .cursor_pointer()
+                                                // `channel_9U6LUN` around a `body-xs/medium` text with
+                                                // `lineClamp: 1`: one line, cut with an ellipsis.
+                                                .truncate()
                                                 .text_size(px(12.))
                                                 .line_height(px(16.))
                                                 .text_color(color("--text-subtle"))
@@ -1835,7 +1911,11 @@ impl Root {
             let name = scope
                 .and_then(|id| self.stores.members.get(id, state.user_id))
                 .and_then(|member| member.nick.clone())
-                .unwrap_or_else(|| self.voice_user_identity(scope, state.user_id).display_name().to_owned());
+                .unwrap_or_else(|| {
+                    self.voice_user_identity(scope, state.user_id)
+                        .display_name()
+                        .to_owned()
+                });
             (name.to_lowercase(), state.user_id)
         });
         members.into_iter()
@@ -1891,6 +1971,8 @@ impl Root {
                 div()
                     .id(gpui::SharedString::from(format!("{prefix}-{member}")))
                     .group(row_group.clone())
+                    .ml(px(if popout { 0. } else { 32. }))
+                    .mr(px(if popout { 0. } else { 9. }))
                     .on_mouse_up(
                         gpui::MouseButton::Right,
                         cx.listener(move |this, event: &gpui::MouseUpEvent, _, cx| {
@@ -1945,17 +2027,13 @@ impl Root {
                             },
                             |_, _, _, _| {},
                         )
-                        // The row element ends 9px before the sidebar's edge (capture: row 108 to 366).
                         .absolute()
-                        .top_0()
-                        .left_0()
-                        .bottom_0()
-                        .right(px(9.))
+                        .inset_0()
                     })
                     .flex_none()
                     .h(px(32.))
-                    .pl(px(if popout { 0. } else { 44. }))
-                    .pr(px(if popout { 0. } else { 17. }))
+                    .pl(px(if popout { 0. } else { 12. }))
+                    .pr(px(if popout { 0. } else { 8. }))
                     .flex()
                     .items_center()
                     .gap(px(8.))
@@ -2171,5 +2249,45 @@ mod session_tests {
         assert!(!taken_elsewhere("a", "b", (7, 70), (8, Some(80))));
         // The other device leaving voice is not a move into our call.
         assert!(!taken_elsewhere("a", "b", (7, 70), (7, None)));
+    }
+}
+
+#[cfg(test)]
+mod stream_row_tests {
+    use super::{source_color, source_letter, stream_quality_line, stream_titles};
+    use dc_media::screen::Resolution;
+
+    #[test]
+    fn the_icon_colour_hashes_the_title_into_the_six_colours_of_module_118277() {
+        // "Tüm Ekran" is the yellow one; the official client names a lone monitor "Ekran 1", which is purple.
+        assert_eq!(source_color("Tüm Ekran"), 0xf1c40f);
+        assert_eq!(source_color("Ekran 1"), 0x9b59b6);
+        assert_eq!(source_color("Screen 1"), 1752220);
+        // The hash runs over the title without punctuation.
+        let (title, sanitized) = stream_titles(Some("General | gravecord fixture - Discord"));
+        assert_eq!(title, "General | gravecord fixture - Discord");
+        assert_eq!(sanitized, "General  gravecord fixture  Discord");
+        assert_eq!(source_color(&sanitized), 0xf1c40f);
+    }
+
+    #[test]
+    fn the_title_falls_back_to_go_live_and_the_letter_keeps_its_case() {
+        assert_eq!(stream_titles(None).0, dc_intl::t("FeUKeA"));
+        assert_eq!(stream_titles(Some("")).0, dc_intl::t("FeUKeA"));
+        assert_eq!(source_letter("ekran 1"), "e");
+        assert_eq!(source_letter(""), "?");
+        let (_, sanitized) = stream_titles(Some("(1) YouTube"));
+        assert_eq!(source_letter(&sanitized), "1");
+    }
+
+    #[test]
+    fn the_quality_line_is_left_out_for_720p_below_60_fps() {
+        assert_eq!(stream_quality_line(Resolution::P720, 30), None);
+        assert_eq!(stream_quality_line(Resolution::P720, 15), None);
+        let line = stream_quality_line(Resolution::P1440, 60).expect("1440p 60");
+        assert!(line.contains("1440") && line.contains("60"), "{line}");
+        assert!(stream_quality_line(Resolution::P720, 60).is_some());
+        let source = stream_quality_line(Resolution::Source, 30).expect("source 30");
+        assert!(source.starts_with(dc_intl::t("XjXqzh")), "{source}");
     }
 }

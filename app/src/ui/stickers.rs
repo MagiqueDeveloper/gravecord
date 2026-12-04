@@ -758,10 +758,7 @@ impl Root {
         {
             self.sticker_ui.staged = Some(id);
         } else {
-            let reply = self
-                .replying
-                .take()
-                .map(|message| (self.guild, message.id, self.reply_ping));
+            let reply = self.take_picker_reply(channel);
             self.start_local_sticker(channel, reply, id);
             // `STICKER_TRACK_USAGE`.
             self.stores.stickers.track(&[id], super::picker::now_ms());

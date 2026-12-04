@@ -447,6 +447,8 @@ pub struct QuestConfig {
     pub game_publisher: String,
     /// `config.application.id`, when present.
     pub application_id: Option<String>,
+    /// `config.application.linked_applications` / `linked_games` IDs, when present.
+    pub linked_applications: Vec<String>,
     /// `config.task_config_v2.join_operator` (`"or"` / `"and"`), when present.
     pub task_join_operator: Option<String>,
     /// The keys of `task_config_v2.tasks`.
@@ -511,6 +513,23 @@ impl QuestConfig {
             .map(|list| list.iter().filter_map(Value::as_u64).collect())
             .unwrap_or_default();
         let platforms = reward_platforms.len();
+        let mut linked_applications = Vec::new();
+        for key in ["linked_applications", "linked_games"] {
+            if let Some(items) = value["application"][key].as_array() {
+                for item in items {
+                    let id = item
+                        .as_str()
+                        .or_else(|| item["id"].as_str())
+                        .or_else(|| item["application_id"].as_str())
+                        .filter(|s| !s.is_empty());
+                    if let Some(id) = id
+                        && !linked_applications.iter().any(|existing: &String| existing == id)
+                    {
+                        linked_applications.push(id.to_owned());
+                    }
+                }
+            }
+        }
         Self {
             starts_at: text(&value["starts_at"]),
             expires_at: text(&value["expires_at"]),
@@ -518,6 +537,7 @@ impl QuestConfig {
             game_title: text(&value["messages"]["game_title"]),
             game_publisher: text(&value["messages"]["game_publisher"]),
             application_id: opt_text(&value["application"]["id"]),
+            linked_applications,
             task_join_operator: opt_text(&task_cfg["join_operator"])
                 .or_else(|| opt_text(&value["task_config"]["join_operator"])),
             tasks: task_details.keys().cloned().collect(),
@@ -574,9 +594,13 @@ impl QuestConfig {
         self.features.contains(&flag)
     }
 
-    /// Reward platform code sent on `POST /quests/{id}/claim-reward`: Desktop (`0`) when
-    /// allowed, else Console (`4`) when allowed, else the first listed reward platform.
+    /// Reward platform code sent on `POST /quests/{id}/claim-reward`:
+    /// Orbs (459624), Collectibles (651663), and Reward Codes (639852) always send `0` (CROSS_PLATFORM);
+    /// only In-Game rewards (529398 / 417404) use desktop/console platform codes.
     pub fn claim_platform(&self) -> u64 {
+        if !self.rewards.is_empty() && !self.has_reward(reward::IN_GAME) {
+            return 0;
+        }
         if self.reward_platforms.contains(&0) {
             0
         } else if self.reward_platforms.contains(&4) {
@@ -837,16 +861,23 @@ impl Quest {
     }
 
     fn task_application_ids(&self, task_key: &str) -> Vec<String> {
-        if let Some(apps) = self
+        let mut out = if let Some(apps) = self
             .config
             .task_details
             .get(task_key)
             .map(|t| &t.applications)
             .filter(|apps| !apps.is_empty())
         {
-            return apps.clone();
+            apps.clone()
+        } else {
+            self.config.application_id.iter().cloned().collect()
+        };
+        for linked in &self.config.linked_applications {
+            if !out.iter().any(|existing| existing == linked) {
+                out.push(linked.clone());
+            }
         }
-        self.config.application_id.iter().cloned().collect()
+        out
     }
 
     /// `pU` of module 792620 / 378187: desktop application IDs eligible for `PLAY_ON_DESKTOP`.
@@ -1630,6 +1661,13 @@ impl Decision {
             }
             _ => &Value::Null,
         };
+        let opt_str = |v: &Value| v.as_str().filter(|s| !s.is_empty()).map(str::to_owned);
+        let metadata_sealed = opt_str(&value["metadata_sealed"])
+            .or_else(|| opt_str(&value["config"]["metadata_sealed"]))
+            .or_else(|| opt_str(&value["creative"]["metadata_sealed"]));
+        let traffic_metadata_sealed = opt_str(&value["traffic_metadata_sealed"])
+            .or_else(|| opt_str(&value["config"]["traffic_metadata_sealed"]))
+            .or_else(|| opt_str(&value["creative"]["traffic_metadata_sealed"]));
         let quest = config["id"].as_str().and_then(|id| {
             let status = &value["user_status"];
             let status = (status["quest_id"].as_str() == Some(id)).then(|| status.clone());
@@ -1637,6 +1675,8 @@ impl Decision {
                 "id": id,
                 "config": config,
                 "user_status": status,
+                "metadata_sealed": metadata_sealed,
+                "traffic_metadata_sealed": traffic_metadata_sealed,
             }))
         });
         Self {
@@ -2497,5 +2537,94 @@ mod tests {
         hidden.config.features.push(feature::DO_NOT_DISPLAY);
         assert!(hidden.is_do_not_display());
         assert!(!hidden.allows_quest_bar());
+    }
+
+    #[test]
+    fn claim_platform_returns_zero_for_orbs_collectible_and_reward_code_and_platform_for_in_game() {
+        let make = |reward_type: u64, platforms: Value| -> Quest {
+            Quest::from_value(&json!({
+                "id": "q_plat",
+                "config": {
+                    "config_version": 2,
+                    "starts_at": "2026-01-01T00:00:00Z",
+                    "expires_at": "2099-01-01T00:00:00Z",
+                    "rewards_config": {
+                        "rewards": [{"type": reward_type, "name": "Reward"}],
+                        "platforms": platforms
+                    }
+                }
+            }))
+            .unwrap()
+        };
+
+        assert_eq!(make(reward::VIRTUAL_CURRENCY, json!([4])).config.claim_platform(), 0);
+        assert_eq!(make(reward::COLLECTIBLE, json!([1, 4])).config.claim_platform(), 0);
+        assert_eq!(make(reward::REWARD_CODE, json!([4])).config.claim_platform(), 0);
+        assert_eq!(make(reward::IN_GAME, json!([4])).config.claim_platform(), 4);
+        assert_eq!(make(reward::IN_GAME, json!([2])).config.claim_platform(), 2);
+    }
+
+    #[test]
+    fn decision_from_value_preserves_sealed_metadata() {
+        let decision = Decision::from_value(&json!({
+            "creative": {
+                "creative_type": 1,
+                "metadata_sealed": "creative-meta",
+                "traffic_metadata_sealed": "creative-traffic",
+                "creative_content": {
+                    "id": "dec_1",
+                    "config_version": 2,
+                    "starts_at": "2026-01-01T00:00:00Z",
+                    "expires_at": "2099-01-01T00:00:00Z",
+                    "messages": {"quest_name": "BarQuest", "game_title": "BarGame", "game_publisher": "Pub"},
+                    "task_config_v2": {"tasks": {}},
+                    "rewards_config": {"rewards": [], "platforms": [0]}
+                }
+            },
+            "user_status": {
+                "quest_id": "dec_1",
+                "enrolled_at": null
+            },
+            "response_ttl_seconds": 300
+        }));
+        let q = decision.quest.expect("decision quest parsed");
+        assert_eq!(q.metadata_sealed.as_deref(), Some("creative-meta"));
+        assert_eq!(
+            q.traffic_metadata_sealed.as_deref(),
+            Some("creative-traffic")
+        );
+        assert_eq!(decision.ttl_seconds, Some(300));
+    }
+
+    #[test]
+    fn quest_config_parses_linked_applications() {
+        let q = Quest::from_value(&json!({
+            "id": "q_linked",
+            "config": {
+                "config_version": 2,
+                "starts_at": "2026-01-01T00:00:00Z",
+                "expires_at": "2099-01-01T00:00:00Z",
+                "application": {
+                    "id": "main_app",
+                    "linked_applications": [{"id": "linked_1"}, "linked_2"],
+                    "linked_games": [{"id": "linked_2"}, {"application_id": "linked_3"}]
+                },
+                "task_config_v2": {
+                    "tasks": {
+                        "PLAY_ON_DESKTOP": {"type": "PLAY_ON_DESKTOP", "target": 900}
+                    }
+                },
+                "rewards_config": {"rewards": [], "platforms": [0]}
+            }
+        }))
+        .unwrap();
+        assert_eq!(
+            q.config.linked_applications,
+            vec!["linked_1", "linked_2", "linked_3"]
+        );
+        assert_eq!(
+            q.play_on_desktop_application_ids(),
+            vec!["main_app", "linked_1", "linked_2", "linked_3"]
+        );
     }
 }

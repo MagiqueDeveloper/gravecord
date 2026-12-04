@@ -12,7 +12,7 @@
 //! run on a thread of its own (`Deep`).
 use std::sync::{
     Arc,
-    atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering},
+    atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering},
     mpsc,
 };
 use std::time::{Duration, Instant};
@@ -265,6 +265,9 @@ const DEEP_DEFAULT_DELAY: usize = 1440;
 /// How long the worker waits for a frame back: the model takes a few milliseconds of its 20.
 const DEEP_WAIT: Duration = Duration::from_millis(15);
 
+/// Frames DeepFilterNet did not hand back in time, process-wide (the call's debug log and the level lab).
+pub(crate) static DEEP_FALLBACKS: AtomicU64 = AtomicU64::new(0);
+
 impl Deep {
     fn start() -> Option<Self> {
         let (send, frames) = mpsc::sync_channel::<ToDeep>(4);
@@ -362,6 +365,7 @@ impl Deep {
         if let Some(enhanced) = self.enhance(captured) {
             self.use_enhanced(frame, enhanced);
         } else {
+            DEEP_FALLBACKS.fetch_add(1, Ordering::Relaxed);
             self.using_fallback = true;
             // Release to bypass gradually (0.5 dB per 20 ms) if the overload lasts.
             let start = self.fallback_gain;
@@ -434,7 +438,7 @@ pub(crate) struct Processor {
     settings: Option<Settings>,
 }
 
-fn webrtc(config: Config) -> AudioProcessing {
+pub(crate) fn webrtc(config: Config) -> AudioProcessing {
     AudioProcessing::builder()
         .config(config)
         .capture_config(StreamConfig::new(48_000, 1))
@@ -442,18 +446,20 @@ fn webrtc(config: Config) -> AudioProcessing {
         .build()
 }
 
-/// A denoiser changes the level that AGC measures. Start filtered speech at unity and let AGC
-/// track it slowly, so a quiet stretch does not store up a large boost for the next syllable.
-/// The unfiltered path keeps the desktop client's AGC2 parameters (754712 `eQ`).
-fn gain_config(filtered: bool) -> Config {
+/// The desktop client's AGC2 parameters (754712 `eQ`), which its `nn()` applies whenever automatic gain control
+/// is on, whatever noise suppression is chosen. AGC2 raises its gain only after a run of frames its voice detector
+/// is confident are speech (sonora-agc2 `AdaptiveDigitalGainController`), so a pause after a denoiser does not build
+/// up a boost; a slower, lower-capped AGC behind the denoiser left speech 10-12 dB quieter than the desktop client
+/// for the first seconds of a call.
+pub(crate) fn gain_config() -> Config {
     Config {
         gain_controller2: Some(GainController2 {
             input_volume_controller: false,
             adaptive_digital: Some(AdaptiveDigital {
                 headroom_db: 5.0,
-                max_gain_db: if filtered { 24.0 } else { 50.0 },
-                initial_gain_db: if filtered { 0.0 } else { 15.0 },
-                max_gain_change_db_per_second: if filtered { 3.0 } else { 6.0 },
+                max_gain_db: 50.0,
+                initial_gain_db: 15.0,
+                max_gain_change_db_per_second: 6.0,
                 max_output_noise_level_dbfs: -50.0,
             }),
             fixed_digital: FixedDigital { gain_db: 0.0 },
@@ -522,19 +528,8 @@ impl Processor {
         }
         if !settings.agc {
             self.gain = None;
-        } else {
-            let filtered = settings.suppression != Suppression::None;
-            match &mut self.gain {
-                Some(gain)
-                    if self
-                        .settings
-                        .is_some_and(|old| (old.suppression != Suppression::None) != filtered) =>
-                {
-                    gain.apply_config(gain_config(filtered));
-                }
-                None => self.gain = Some(webrtc(gain_config(filtered))),
-                _ => {}
-            }
+        } else if self.gain.is_none() {
+            self.gain = Some(webrtc(gain_config()));
         }
         if !settings.room_echo {
             self.room = None;
@@ -651,6 +646,41 @@ mod tests {
     }
 
     use super::*;
+
+    /// The desktop client's AGC2 (754712 `eQ`): adaptive digital only, 5 dB headroom, up to 50 dB of gain starting
+    /// at 15 dB and moving at most 6 dB a second, noise held under -50 dBFS, no fixed gain.
+    #[test]
+    fn gain_control_follows_the_desktop_clients_agc2() {
+        let gain = gain_config().gain_controller2.unwrap();
+        assert!(!gain.input_volume_controller, "enableAnalog: false");
+        let adaptive = gain.adaptive_digital.unwrap();
+        assert_eq!(adaptive.headroom_db, 5.0);
+        assert_eq!(adaptive.max_gain_db, 50.0);
+        assert_eq!(adaptive.initial_gain_db, 15.0);
+        assert_eq!(adaptive.max_gain_change_db_per_second, 6.0);
+        assert_eq!(adaptive.max_output_noise_level_dbfs, -50.0);
+        assert_eq!(gain.fixed_digital.gain_db, 0.0);
+    }
+
+    /// Every suppression choice gets the same gain control, and turning AGC off drops it.
+    #[test]
+    fn every_suppression_choice_gets_the_same_gain_control() {
+        for suppression in [
+            Suppression::None,
+            Suppression::Standard,
+            Suppression::DeepFilterNet,
+        ] {
+            let prefs = ProcessingPrefs::new();
+            prefs.set_suppression(suppression);
+            prefs.set_automatic_gain_control(true);
+            let mut processor = Processor::new();
+            processor.follow(&prefs);
+            assert!(processor.gain.is_some(), "{suppression:?}");
+            prefs.set_automatic_gain_control(false);
+            processor.follow(&prefs);
+            assert!(processor.gain.is_none(), "{suppression:?}");
+        }
+    }
 
     #[test]
     fn a_late_denoiser_keeps_the_last_level_and_recovers_without_a_step() {

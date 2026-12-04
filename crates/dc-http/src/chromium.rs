@@ -234,10 +234,48 @@ pub fn cookies() -> Arc<wreq::cookie::Jar> {
 
 /// Discord's own long-lived cookies, which the browser keeps between launches (Cloudflare's are for one visit).
 const KEPT_COOKIES: [&str; 2] = ["__dcfduid", "__sdcfduid"];
-/// The page whose cookies are kept.
+/// The pages whose Discord cookies are kept and synchronized across browser/API origins.
 const COOKIE_ORIGIN: &str = "https://discord.com/";
+const API_COOKIE_ORIGIN: &str = "https://discordapp.com/";
 
 static COOKIE_FILE: OnceLock<std::path::PathBuf> = OnceLock::new();
+
+fn mirror_kept_cookies(jar: &wreq::cookie::Jar) -> Vec<String> {
+    let mut kept = std::collections::BTreeMap::<String, String>::new();
+    for origin in [COOKIE_ORIGIN, API_COOKIE_ORIGIN] {
+        for cookie in jar.matches(origin) {
+            if KEPT_COOKIES.contains(&cookie.name()) {
+                kept.entry(cookie.name().to_owned())
+                    .or_insert_with(|| cookie.to_string());
+            }
+        }
+    }
+    for origin in [COOKIE_ORIGIN, API_COOKIE_ORIGIN] {
+        for cookie_str in kept.values() {
+            jar.add(cookie_str.clone(), origin);
+        }
+    }
+    kept.into_values().collect()
+}
+
+/// Synchronizes kept Discord cookies between `discord.com` and `discordapp.com` and saves them to disk.
+pub fn sync_kept_cookies() {
+    let jar = cookies();
+    let kept = mirror_kept_cookies(&jar);
+    if kept.is_empty() {
+        return;
+    }
+    let Some(path) = COOKIE_FILE.get() else {
+        return;
+    };
+    let Ok(text) = serde_json::to_string(&kept) else {
+        return;
+    };
+    let partial = path.with_extension("partial");
+    if std::fs::write(&partial, text).is_ok() {
+        let _ = std::fs::rename(&partial, path);
+    }
+}
 
 /// Keeps Discord's own cookies in `path` from now on, and puts back the ones kept there by an earlier launch, as the
 /// browser's profile does for the login page. Only the first call counts.
@@ -250,7 +288,8 @@ pub fn keep_cookies_in(path: std::path::PathBuf) {
     {
         let jar = cookies();
         for cookie in kept {
-            jar.add(cookie, COOKIE_ORIGIN);
+            jar.add(cookie.clone(), COOKIE_ORIGIN);
+            jar.add(cookie, API_COOKIE_ORIGIN);
         }
     }
     let _ = COOKIE_FILE.set(path);
@@ -258,24 +297,7 @@ pub fn keep_cookies_in(path: std::path::PathBuf) {
 
 /// Writes Discord's own cookies to the file [`keep_cookies_in`] named, replacing it whole. Nothing when none is named.
 pub fn save_cookies() {
-    let Some(path) = COOKIE_FILE.get() else {
-        return;
-    };
-    let kept: Vec<String> = cookies()
-        .matches(COOKIE_ORIGIN)
-        .filter(|cookie| KEPT_COOKIES.contains(&cookie.name()))
-        .map(|cookie| cookie.to_string())
-        .collect();
-    if kept.is_empty() {
-        return;
-    }
-    let Ok(text) = serde_json::to_string(&kept) else {
-        return;
-    };
-    let partial = path.with_extension("partial");
-    if std::fs::write(&partial, text).is_ok() {
-        let _ = std::fs::rename(&partial, path);
-    }
+    sync_kept_cookies();
 }
 
 /// The names of the cookies a request to `url` carries, for the debug log (never their values).

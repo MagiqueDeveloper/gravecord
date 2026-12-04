@@ -1839,7 +1839,18 @@ impl Root {
             .py(px(8.))
             .flex()
             .flex_col()
-            .child(super::render::label_block(label, badge, description).mb(px(8.)))
+            .child(
+                super::render::label_block(
+                    label,
+                    badge,
+                    if key == super::controls::ZOOM {
+                        super::render::zoom_description()
+                    } else {
+                        description
+                    },
+                )
+                .mb(px(8.)),
+            )
             .child(
                 div()
                     .relative()

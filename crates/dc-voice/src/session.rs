@@ -9,8 +9,7 @@
 //! and app-facing events in place of Serein's `Status`.
 use crate::prefs;
 use crate::{
-    DisconnectReason, Event, Frame, RtcState,
-    activity::{self, LOCAL_THRESHOLD_DB},
+    DisconnectReason, Event, Frame, RtcState, activity,
     audio::Audio,
     capture::{Captured, SendPacer, Step},
     clock,
@@ -1198,7 +1197,7 @@ pub(crate) async fn run(
                     send_pacer.tick(&capture, enabled && !muted, now.into_std(), &mut send_steps)
                 };
                 local_activity = if (enabled || waiting) && !muted {
-                    activity::hold_at(latest.as_ref().map_or(0.0, activity::energy), local_activity, LOCAL_THRESHOLD_DB)
+                    activity::local_hold(latest.as_ref(), prefs().processing.push_to_talk(), local_activity)
                 } else {
                     0
                 };

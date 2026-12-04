@@ -99,7 +99,7 @@ pub(super) fn check(
             // upsell below.
             return Err(UploadError::Plain {
                 title: dc_intl::tr("Your files are too powerful"),
-                help: format!("Max file size is {}, please.", file_size(limit)),
+                help: dc_intl::t!("fxEKdS", maxSize = file_size(limit)),
             });
         }
         return Err(UploadError::Upsell { max: limit });
@@ -107,16 +107,13 @@ pub(super) fn check(
     if sizes.iter().sum::<u64>() > MESSAGE_LIMIT {
         return Err(UploadError::Plain {
             title: dc_intl::tr("Your files are too powerful"),
-            help: format!(
-                "Total message size must be less than {}",
-                file_size(MESSAGE_LIMIT)
-            ),
+            help: dc_intl::t!("tUOJdH", maxSize = file_size(MESSAGE_LIMIT)),
         });
     }
     if existing + sizes.len() > MAX_FILES {
         return Err(UploadError::Plain {
             title: dc_intl::tr("Too many uploads!"),
-            help: format!("You can only upload {MAX_FILES} files at a time!"),
+            help: dc_intl::t!("qqyp/e", limit = MAX_FILES),
         });
     }
     Ok(())
@@ -224,10 +221,10 @@ impl Root {
     /// `R` of module 16407 in the premium upsell dialog (module 831318, `premium_upsell.rs`): "Uh oh, this file
     /// exceeds the size limit.", the limits, View All Nitro Perks and Get Nitro.
     fn upload_upsell(&self, max: u64, cx: &mut Context<Self>) -> AnyElement {
-        let subtitle: SharedString = format!(
-            "The max file size is {}. Upgrade to Discord Nitro to upload files up to {}.",
-            compact_size(max),
-            compact_size(NITRO_LIMIT)
+        let subtitle: SharedString = dc_intl::t!(
+            "+R2TzS",
+            maxSize = compact_size(max),
+            premiumMaxSize = compact_size(NITRO_LIMIT)
         )
         .into();
         self.premium_upsell(
@@ -302,7 +299,8 @@ mod tests {
         match check(&[2 * 1024 * MIB], 0, PremiumType::Nitro, &[]) {
             Err(UploadError::Plain { title, help }) => {
                 assert_eq!(title, "Your files are too powerful");
-                assert_eq!(help, "Max file size is 1 GB, please.");
+                // `fxEKdS` as the loaded catalog has it (dumps/STRINGS/en-US.json): no comma before "please".
+                assert_eq!(help, "Max file size is 1 GB please.");
             }
             _ => panic!("expected the plain dialog"),
         }

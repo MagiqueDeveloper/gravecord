@@ -389,12 +389,28 @@ impl Root {
         if !self.stores.can_send_messages_to(channel) {
             return;
         }
+        let reply = self.take_picker_reply(channel);
         let parts = Parts {
             content,
+            reply,
             context: Some(serde_json::json!({"location": "chat_input"})),
             ..Parts::default()
         };
         self.send_with_nonce(channel, crate::net::nonce(), parts);
+    }
+
+    pub(super) fn take_picker_reply(&mut self, channel: Id) -> Option<(Option<Id>, Id, bool)> {
+        if !self
+            .replying
+            .as_ref()
+            .is_some_and(|message| message.channel_id == channel)
+        {
+            return None;
+        }
+        let ping = std::mem::replace(&mut self.reply_ping, true);
+        self.replying
+            .take()
+            .map(|message| (self.guild, message.id, ping))
     }
 
     /// A message of one sticker (the picker's, answering the reply bar).

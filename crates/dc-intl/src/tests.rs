@@ -575,3 +575,25 @@ fn catalog_entry_stays_compact() {
     assert_eq!(std::mem::size_of::<Entry>(), 12);
     assert!(en_us().overflow.is_empty());
 }
+
+/// `text-transform: uppercase` follows the root `lang`: a Turkish `i` keeps its dot, other locales use the default
+/// mapping.
+#[test]
+fn uppercase_keeps_the_turkish_dotted_i() {
+    assert_eq!(
+        uppercase_in("tr", "Nitro ile Bir Dünya Dolusu Avantajın Kilidini Aç"),
+        "NİTRO İLE BİR DÜNYA DOLUSU AVANTAJIN KİLİDİNİ AÇ"
+    );
+    assert_eq!(uppercase_in("en-US", "Unlock a World"), "UNLOCK A WORLD");
+    assert_eq!(uppercase_in("de", "Straße"), "STRASSE");
+}
+
+/// A text composed in code around values is found by its words; a literal message has no skeleton.
+#[test]
+fn template_skeletons_name_their_message() {
+    let hole = TEMPLATE_HOLE;
+    let key = template_key(&format!("Cooldown until {hole}")).expect("a templated message");
+    assert!(en_us_text(key).is_none(), "{key} takes a value");
+    assert!(template_key(&format!("Settings{hole}")).is_none());
+    assert!(template_key("Settings").is_none());
+}

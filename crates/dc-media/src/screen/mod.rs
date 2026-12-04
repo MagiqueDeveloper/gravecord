@@ -7,6 +7,8 @@
 //! the ScreenCast portal picks the source and GStreamer reads its PipeWire stream, encoded with openh264. Other
 //! platforms compile to stubs that return [`crate::Error::Unsupported`].
 
+#[cfg_attr(not(any(windows, target_os = "linux")), allow(dead_code))]
+mod app_audio;
 pub mod audio;
 #[cfg(target_os = "linux")]
 mod audio_linux;
@@ -34,6 +36,7 @@ mod worker;
 use crate::convert::{PixelOrder, Raw, downscale_rgba};
 use crate::{Error, Picture, Result};
 
+pub use app_audio::{EmbeddedProcess, Lane as AppAudio};
 pub use audio::{
     AudioApplication, AudioCapture, AudioChunk, AudioMode, AudioSelection, CHOOSES_APPLICATIONS,
     audio_applications, describe_application, set_audio_selection,
@@ -205,6 +208,12 @@ impl Worker {
     }
     pub fn captured(&self) -> u64 {
         0
+    }
+    pub fn hdr_frames(&self) -> u64 {
+        0
+    }
+    pub fn hdr_capable(&self) -> bool {
+        false
     }
     pub fn encoded(&self) -> u64 {
         0

@@ -120,6 +120,7 @@ impl Root {
         self.selection.borrow_mut().clear_all();
         self.note_activity();
         self.unread_from = None;
+        self.clear_navigation_overlays();
         if let Some(channel) = channel {
             self.remember_channel(channel);
         }

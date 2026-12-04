@@ -1,17 +1,21 @@
 //! The member side of server onboarding: the blocked page (module 140354, `GuildOnboardingBlockedPage`) the channel
 //! route draws in place of the channel while the member has started onboarding and not finished it (961973 `$Y`,
 //! called from the channel renderer `gk` of 596339 after its static routes), its Start Onboarding button (`sy` of
-//! 817818, then 197463), the interactive prompt flow (`GuildOnboardingPage`, module 215764, submitting via
-//! `POST /guilds/{id}/onboarding-responses`, module 669953), and Guild Onboarding Connection Cards (module 528275).
+//! 817818, then 197463), the interactive prompt flow (`GuildOnboardingPage`, module 215764, CSS `293403` and
+//! `660238`, submitting via `POST /guilds/{id}/onboarding-responses`, module 669953), and Guild Onboarding
+//! Connection Cards (module 528275).
+use super::onboarding_prompts::{self, Prompt};
 use super::{Root, color, motion};
-use crate::{net::Request, parity::Parity};
+use crate::parity::Parity;
 use dc_state::{Guild, Id};
 use gpui::{
     AnyElement, Context, DevicePixels, FontWeight, Hsla, IntoElement, ObjectFit, SvgSize, div, img,
     linear_color_stop, linear_gradient, prelude::*, px, size,
 };
 use motion::Transitions as _;
-use serde_json::{Value, json};
+use serde_json::Value;
+#[cfg(feature = "capture")]
+use serde_json::json;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
@@ -20,41 +24,39 @@ const CUTOFF_MS: i64 = 1_682_488_800_000;
 /// GuildMemberFlags (340837 `D`).
 const COMPLETED_ONBOARDING: u64 = 2;
 const STARTED_ONBOARDING: u64 = 8;
-/// The fetch key the channel browser uses for the same route (`ui/channel_browser.rs`), so one answer serves both.
-const PROMPTS: &str = "channel-browser:onboarding:";
+/// The fetch key the channel browser uses for the same route, so one answer serves both.
+const PROMPTS: &str = onboarding_prompts::FETCH_PREFIX;
 /// Key prefix for `POST /guilds/{guild}/onboarding-responses` completion answers (`669953`).
 pub(super) const SUBMIT_KEY: &str = "member-onboarding-submit:";
 /// The no-splash art is drawn blurred: a quarter of the SVG's 1000 units is all the detail it has.
 const ART_RASTER: i32 = 250;
 
-/// Interactive member onboarding flow (`GuildOnboardingPage`, module 215764 / 591552 / 669953).
+/// Interactive member onboarding flow (`GuildOnboardingPage`, module 215764): which question is shown. The answers
+/// live in the prompts store (`onboarding_prompts`), as `selectOption` keeps them in 591552.
 #[derive(Clone, Debug)]
 pub(super) struct OnboardingFlow {
     pub(super) guild_id: Id,
     pub(super) return_channel_id: Option<Id>,
     pub(super) step_index: usize,
-    pub(super) selected_options: HashSet<Id>,
-    pub(super) prompts_seen: HashMap<Id, i64>,
-    pub(super) options_seen: HashMap<Id, i64>,
     pub(super) submitting: bool,
-    pub(super) error: Option<String>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct OnboardingOption {
-    id: Id,
-    title: String,
-    description: String,
-    emoji_name: Option<String>,
+/// `clamp(min, share * viewport, max)`, the paddings of `scrollerContent_8Ei6w_`.
+fn clamp_share(viewport: f32, share: f32, min: f32, max: f32) -> f32 {
+    (viewport * share).clamp(min, max)
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct OnboardingPrompt {
-    id: Id,
-    title: String,
-    single_select: bool,
-    required: bool,
-    options: Vec<OnboardingOption>,
+/// The primary button's label and look of a flow step (`er` of 215764): Finish 🎉 on the last step, Skip while the
+/// step has no answer (secondary), Next otherwise.
+fn flow_next_label(last: bool, unanswered: bool) -> (String, bool) {
+    let label = if last {
+        format!("{} \u{1F389}", dc_intl::t("8SuVoE"))
+    } else if unanswered {
+        dc_intl::t("5Wxrcd").to_owned()
+    } else {
+        dc_intl::t("PDTjLN").to_owned()
+    };
+    (label, !unanswered)
 }
 
 /// Guild Onboarding connection item (`GET /guilds/{id}/onboarding` `connections[]`, module 528275).
@@ -143,116 +145,48 @@ fn guild_splash_url(guild: &Guild) -> Option<String> {
     ))
 }
 
-fn parse_id(value: &Value) -> Option<Id> {
-    value
-        .as_str()
-        .and_then(|raw| raw.parse::<Id>().ok())
-        .or_else(|| value.as_u64())
-}
-
-fn parse_onboarding_prompts(value: &Value) -> Vec<OnboardingPrompt> {
-    let Some(prompts) = value.get("prompts").and_then(Value::as_array) else {
-        return Vec::new();
-    };
-    let mut out = Vec::new();
-    for prompt in prompts {
-        if !prompt
-            .get("in_onboarding")
-            .and_then(Value::as_bool)
-            .unwrap_or(true)
-        {
-            continue;
-        }
-        let Some(id) = prompt.get("id").and_then(parse_id) else {
-            continue;
-        };
-        let title = prompt
-            .get("title")
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-            .to_owned();
-        let single_select = prompt
-            .get("single_select")
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
-        let required = prompt
-            .get("required")
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
-        let options = prompt
-            .get("options")
-            .and_then(Value::as_array)
-            .map(|list| {
-                list.iter()
-                    .filter_map(|option| {
-                        let option_id = option.get("id").and_then(parse_id)?;
-                        let option_title = option
-                            .get("title")
-                            .and_then(Value::as_str)
-                            .unwrap_or_default()
-                            .to_owned();
-                        let description = option
-                            .get("description")
-                            .and_then(Value::as_str)
-                            .unwrap_or_default()
-                            .to_owned();
-                        let emoji_name = option
-                            .get("emoji")
-                            .and_then(|e| e.get("name"))
-                            .and_then(Value::as_str)
-                            .filter(|s| !s.is_empty())
-                            .map(str::to_owned);
-                        Some(OnboardingOption {
-                            id: option_id,
-                            title: option_title,
-                            description,
-                            emoji_name,
-                        })
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
-        out.push(OnboardingPrompt {
-            id,
-            title,
-            single_select,
-            required,
-            options,
-        });
+/// The backdrop of `main_kgfy3D`: the splash under its two gradients (`gradient_kgfy3D`), or the 426660 art.
+fn onboarding_backdrop(splash: Option<Arc<gpui::Image>>) -> AnyElement {
+    if let Some(splash) = splash {
+        let mut tint: Hsla = color("--brand-500").into();
+        let top_tint = Hsla { a: 0.16, ..tint };
+        tint.a = 1.0;
+        let mut base: Hsla = color("--primary-800").into();
+        let top_base = Hsla { a: 0.5, ..base };
+        base.a = 1.0;
+        div()
+            .absolute()
+            .inset_0()
+            .child(img(splash).size_full().object_fit(ObjectFit::Cover))
+            .child(div().absolute().inset_0().bg(linear_gradient(
+                180.,
+                linear_color_stop(top_tint, 0.),
+                linear_color_stop(tint, 1.),
+            )))
+            .child(div().absolute().inset_0().bg(linear_gradient(
+                180.,
+                linear_color_stop(top_base, 0.),
+                linear_color_stop(base, 1.),
+            )))
+            .into_any_element()
+    } else {
+        // 426660's SVG: `position: absolute; bottom: 0; width: 100%`, 1000px tall, stretched (`preserveAspectRatio`
+        // none).
+        div()
+            .absolute()
+            .left_0()
+            .right_0()
+            .bottom_0()
+            .h(px(1000.))
+            .child(
+                img(move |window: &mut gpui::Window, cx: &mut gpui::App| {
+                    window.use_asset::<FallbackArt>(&(), cx).flatten().map(Ok)
+                })
+                .size_full()
+                .object_fit(ObjectFit::Fill),
+            )
+            .into_any_element()
     }
-    out
-}
-
-fn build_onboarding_payload(flow: &OnboardingFlow) -> Value {
-    let mut responses: Vec<String> = flow
-        .selected_options
-        .iter()
-        .map(|id| id.to_string())
-        .collect();
-    responses.sort();
-    let prompts_seen: serde_json::Map<String, Value> = flow
-        .prompts_seen
-        .iter()
-        .map(|(id, ts)| (id.to_string(), json!(ts)))
-        .collect();
-    let responses_seen: serde_json::Map<String, Value> = flow
-        .options_seen
-        .iter()
-        .map(|(id, ts)| (id.to_string(), json!(ts)))
-        .collect();
-    json!({
-        "onboarding_responses": responses,
-        "onboarding_prompts_seen": prompts_seen,
-        "onboarding_responses_seen": responses_seen,
-    })
-}
-
-fn prompt_satisfied(prompt: &OnboardingPrompt, selected: &HashSet<Id>) -> bool {
-    !prompt.required
-        || prompt
-            .options
-            .iter()
-            .any(|option| selected.contains(&option.id))
 }
 
 /// `o` of module 426660: the static art drawn without hardware acceleration or with animation off. With them, the
@@ -325,20 +259,7 @@ impl Root {
             return div().into_any_element();
         };
         let id = guild.id;
-        let splash_image = guild
-            .splash
-            .as_deref()
-            .filter(|s| !s.is_empty())
-            .and_then(|splash| {
-                let key = guild_splash_key(id, splash);
-                let found = self.images.get(&key).cloned();
-                if found.is_none()
-                    && let Some(url) = guild_splash_url(guild)
-                {
-                    self.images.want(key, url);
-                }
-                found
-            });
+        let splash_image = self.onboarding_splash(guild);
         // `.md.hasText` of the button (65406): 38px children box (7px/15px padding) inside a 1px border, 100px wide
         // at least, `--radius-sm` corners, `body-md/medium`; `overlay-primary` colours.
         let button = div()
@@ -410,46 +331,7 @@ impl Root {
                     ),
             )
             .child(button);
-        let backdrop: AnyElement = if let Some(splash) = splash_image {
-            let mut tint: Hsla = color("--brand-500").into();
-            let top_tint = Hsla { a: 0.16, ..tint };
-            tint.a = 1.0;
-            let mut base: Hsla = color("--primary-800").into();
-            let top_base = Hsla { a: 0.5, ..base };
-            base.a = 1.0;
-            div()
-                .absolute()
-                .inset_0()
-                .child(img(splash).size_full().object_fit(ObjectFit::Cover))
-                .child(div().absolute().inset_0().bg(linear_gradient(
-                    180.,
-                    linear_color_stop(top_tint, 0.),
-                    linear_color_stop(tint, 1.),
-                )))
-                .child(div().absolute().inset_0().bg(linear_gradient(
-                    180.,
-                    linear_color_stop(top_base, 0.),
-                    linear_color_stop(base, 1.),
-                )))
-                .into_any_element()
-        } else {
-            // 426660's SVG: `position: absolute; bottom: 0; width: 100%`, 1000px tall, stretched (`preserveAspectRatio`
-            // none).
-            div()
-                .absolute()
-                .left_0()
-                .right_0()
-                .bottom_0()
-                .h(px(1000.))
-                .child(
-                    img(move |window: &mut gpui::Window, cx: &mut gpui::App| {
-                        window.use_asset::<FallbackArt>(&(), cx).flatten().map(Ok)
-                    })
-                    .size_full()
-                    .object_fit(ObjectFit::Fill),
-                )
-                .into_any_element()
-        };
+        let backdrop = onboarding_backdrop(splash_image);
         div()
             .flex()
             .flex_col()
@@ -478,398 +360,337 @@ impl Root {
             .into_any_element()
     }
 
-    /// Interactive member onboarding flow (`GuildOnboardingPage`, module 215764).
-    pub(super) fn onboarding_flow_page(&self, cx: &mut Context<Self>) -> AnyElement {
+    /// The splash of the server's invite (`getGuildSplashURL`), asked for when missing.
+    fn onboarding_splash(&self, guild: &Guild) -> Option<Arc<gpui::Image>> {
+        let splash = guild.splash.as_deref().filter(|s| !s.is_empty())?;
+        let key = guild_splash_key(guild.id, splash);
+        let found = self.images.get(&key).cloned();
+        if found.is_none()
+            && let Some(url) = guild_splash_url(guild)
+        {
+            self.images.want(key, url);
+        }
+        found
+    }
+
+    /// Interactive member onboarding flow (`GuildOnboardingPage`, module 215764): over the server's splash (or the
+    /// 426660 art), one question at a time (`er`) in a centred box (`prompt_8Ei6w_`: at most 800 by 640, nine
+    /// tenths of the window at most), its scroller (`scrollerContent_8Ei6w_`), the options two by two
+    /// (`promptOptions_8Ei6w_`) and the buttons under it (`navButtons_8Ei6w_`).
+    /// GAP: the cover, connections and rules steps are not drawn; the connection cards follow the options.
+    pub(super) fn onboarding_flow_page(
+        &self,
+        window: &mut gpui::Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let Some(flow) = self.onboarding_flow.as_ref() else {
             return div().into_any_element();
         };
-        let guild_id = flow.guild_id;
-        let guild_name = self
-            .stores
-            .guild(guild_id)
-            .map(|g| g.name.clone())
+        let Some(guild) = self.stores.guild(flow.guild_id) else {
+            return div().into_any_element();
+        };
+        let guild_id = guild.id;
+        let viewport = window.viewport_size();
+        let (vw, vh) = (f32::from(viewport.width), f32::from(viewport.height));
+        let splash = self.onboarding_splash(guild);
+        let has_splash = splash.is_some();
+        let entry = self.onboarding_prompts.guilds.get(&guild_id);
+        let prompts: Vec<&Prompt> = entry
+            .map(|entry| {
+                entry
+                    .prompts
+                    .iter()
+                    .filter(|prompt| prompt.in_onboarding)
+                    .collect()
+            })
             .unwrap_or_default();
-        let key = format!("{PROMPTS}{guild_id}");
-        let loaded = self.fetched.get(&key);
-        let prompts = loaded.map(parse_onboarding_prompts).unwrap_or_default();
-        let total = prompts.len();
-        let step = flow.step_index.min(total.saturating_sub(1));
-
-        let body: AnyElement = if loaded.is_none() {
+        let content: AnyElement = if entry.is_none() {
+            // `isLoading`. GAP: the official page spins here; its accessible "Loading" line stands in.
             div()
+                .size_full()
                 .flex()
-                .flex_col()
                 .items_center()
-                .gap(px(12.))
-                .py(px(40.))
+                .justify_center()
                 .text_size(px(16.))
                 .line_height(px(20.))
                 .text_color(color("--text-muted"))
-                .child(dc_intl::t("CCmhpF"))
+                .child(dc_intl::t("ZTNur7"))
                 .into_any_element()
-        } else if let Some(prompt) = prompts.get(step) {
+        } else if let Some(prompt) =
+            prompts.get(flow.step_index.min(prompts.len().saturating_sub(1)))
+        {
+            let step = flow.step_index.min(prompts.len() - 1);
+            let total = prompts.len();
+            let last = step + 1 >= total;
+            let answered =
+                entry.map_or_else(Vec::new, |entry| entry.responses_for_prompt(prompt.id));
+            let unanswered = answered.is_empty();
+            let blocked = unanswered && prompt.required;
+            let submitting = flow.submitting;
             let prompt_id = prompt.id;
-            let single_select = prompt.single_select;
-            let option_ids: Vec<Id> = prompt.options.iter().map(|o| o.id).collect();
-            let can_advance = prompt_satisfied(prompt, &flow.selected_options) && !flow.submitting;
-            let is_last = step + 1 >= total;
-            let mut options_grid = div().flex().flex_wrap().gap(px(10.)).w_full();
+            let rows = prompt.options.len().div_ceil(2).max(1) as u16;
+            let mut grid = div()
+                .grid()
+                .grid_cols(2)
+                .grid_rows(rows)
+                .gap(px(12.))
+                .mb(px(24.));
             for option in &prompt.options {
-                let opt_id = option.id;
-                let selected = flow.selected_options.contains(&opt_id);
-                let siblings = option_ids.clone();
-                let is_unseen = !flow.options_seen.contains_key(&opt_id);
-                // Module 164048 (`OnboardingOptionButton`, CSS `455168`): 12px radius,
-                // `--opacity-blurple-8` selected fill, floating `-10px` 20px `--brand-500` check badge,
-                // and floating `"NEW"` badge for unseen options.
-                let card = div()
-                    .id(("onboarding-option", opt_id))
-                    .relative()
-                    .flex()
-                    .items_center()
-                    .gap(px(12.))
-                    .px(px(16.))
-                    .py(px(12.))
-                    .rounded(px(12.))
-                    .border_1()
-                    .cursor_pointer()
-                    .border_color(if selected {
-                        color("--background-brand")
-                    } else {
-                        color("--border-subtle")
-                    })
-                    .bg(if selected {
-                        color("--opacity-blurple-8")
-                    } else {
-                        color("--background-mod-muted")
-                    })
-                    .hover(|s| {
-                        s.bg(if selected {
-                            color("--opacity-blurple-12")
-                        } else {
-                            color("--background-mod-subtle")
-                        })
-                    })
-                    .when(selected, |d| {
-                        d.child(
-                            div()
-                                .absolute()
-                                .top(px(-10.))
-                                .right(px(-10.))
-                                .size(px(20.))
-                                .rounded_full()
-                                .bg(color("--brand-500"))
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .child(super::icon("ob_check", 10., "--white")),
-                        )
-                    })
-                    .when(!selected && is_unseen, |d| {
-                        d.child(
-                            div()
-                                .absolute()
-                                .top(px(-10.))
-                                .right(px(-10.))
-                                .px(px(6.))
-                                .py(px(1.))
-                                .rounded(px(8.))
-                                .bg(color("--background-brand"))
-                                .text_size(px(10.))
-                                .font_weight(FontWeight(700.))
-                                .text_color(color("--white"))
-                                .child("NEW"),
-                        )
-                    })
-                    .when_some(option.emoji_name.clone(), |row, emoji| {
-                        row.child(div().text_size(px(18.)).child(emoji))
-                    })
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap(px(2.))
-                            .child(
-                                div()
-                                    .text_size(px(15.))
-                                    .line_height(px(20.))
-                                    .font_weight(FontWeight(600.))
-                                    .text_color(color("--text-strong"))
-                                    .child(option.title.clone()),
-                            )
-                            .when(!option.description.is_empty(), |col| {
-                                col.child(
-                                    div()
-                                        .text_size(px(13.))
-                                        .line_height(px(16.))
-                                        .text_color(color("--text-muted"))
-                                        .child(option.description.clone()),
-                                )
-                            }),
-                    )
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.toggle_onboarding_option(
-                            prompt_id,
-                            opt_id,
-                            single_select,
-                            &siblings,
-                            cx,
-                        );
-                    }));
-                options_grid = options_grid.child(card);
+                let option_id = option.id;
+                grid = grid.child(self.onboarding_option_button(
+                    option,
+                    answered.contains(&option.id),
+                    false,
+                    move |this, selected, cx| {
+                        this.onboarding_prompts
+                            .select_option(guild_id, prompt_id, option_id, selected);
+                        cx.notify();
+                    },
+                    cx,
+                ));
             }
-            let primary_label = if is_last {
-                dc_intl::tr("Finish")
-            } else {
-                dc_intl::tr("Next")
-            };
-            let mut footer = div()
+            let help = self.onboarding_flow_help(guild, prompt, &answered);
+            let header = div()
                 .flex()
                 .items_center()
-                .justify_between()
-                .w_full()
-                .pt(px(16.))
-                .border_t_1()
-                .border_color(color("--border-subtle"));
-            let left_btn: AnyElement = if step > 0 {
-                div()
-                    .id("onboarding-flow-back")
-                    .px(px(16.))
-                    .py(px(8.))
-                    .rounded(px(8.))
-                    .cursor_pointer()
-                    .text_size(px(14.))
-                    .font_weight(FontWeight(500.))
-                    .text_color(color("--text-default"))
-                    .hover(|s| s.bg(color("--background-mod-subtle")))
-                    .child(dc_intl::tr("Back"))
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        if let Some(flow) = this.onboarding_flow.as_mut() {
-                            flow.step_index = flow.step_index.saturating_sub(1);
-                            flow.error = None;
-                        }
-                        cx.notify();
-                    }))
-                    .into_any_element()
-            } else {
-                div()
-                    .id("onboarding-flow-close")
-                    .px(px(16.))
-                    .py(px(8.))
-                    .rounded(px(8.))
-                    .cursor_pointer()
-                    .text_size(px(14.))
-                    .font_weight(FontWeight(500.))
-                    .text_color(color("--text-muted"))
-                    .hover(|s| s.bg(color("--background-mod-subtle")))
-                    .child(dc_intl::t("ETE/oC"))
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.onboarding_flow = None;
-                        cx.notify();
-                    }))
-                    .into_any_element()
-            };
-            let right_btn = div()
-                .id("onboarding-flow-next")
-                .px(px(20.))
-                .py(px(9.))
-                .rounded(px(8.))
-                .bg(if can_advance {
-                    color("--brand-500")
-                } else {
-                    color("--background-mod-subtle")
-                })
-                .text_size(px(14.))
-                .font_weight(FontWeight(600.))
-                .text_color(if can_advance {
-                    color("--white")
-                } else {
-                    color("--text-muted")
-                })
-                .when(can_advance, |btn| {
-                    btn.cursor_pointer()
-                        .hover(|s| s.bg(color("--brand-560")))
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            if is_last {
-                                this.submit_onboarding_responses(cx);
-                            } else {
-                                this.advance_onboarding_step(total, cx);
-                            }
-                        }))
-                })
-                .child(primary_label);
-            footer = footer.child(left_btn).child(right_btn);
-
-            div()
-                .flex()
-                .flex_col()
-                .gap(px(16.))
-                .w_full()
                 .child(
                     div()
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .child(
-                            div()
-                                .text_size(px(12.))
-                                .font_weight(FontWeight(700.))
-                                .text_color(color("--text-muted"))
-                                .child(format!("{guild_name} • {} / {}", step + 1, total.max(1))),
-                        )
-                        .when(prompt.required, |row| {
-                            row.child(
-                                div()
-                                    .text_size(px(12.))
-                                    .font_weight(FontWeight(600.))
-                                    .text_color(color("--text-feedback-warning"))
-                                    .child(dc_intl::tr("Required")),
-                            )
-                        }),
+                        .text_size(px(14.))
+                        .line_height(px(18.))
+                        .font_weight(FontWeight(500.))
+                        .text_color(color("--text-muted"))
+                        .child(dc_intl::format(
+                            "isV0NW",
+                            &[
+                                ("currentQuestion", dc_intl::Arg::Num((step + 1) as f64)),
+                                ("questionCount", dc_intl::Arg::Num(total as f64)),
+                            ],
+                        )),
                 )
+                .when(prompt.required, |row| {
+                    // `headerSeparator_8Ei6w_`, then Required in `--text-brand`.
+                    row.child(
+                        div()
+                            .flex_none()
+                            .self_center()
+                            .size(px(4.))
+                            .mx(px(8.))
+                            .rounded(px(4.))
+                            .bg(color("--border-subtle")),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(14.))
+                            .line_height(px(18.))
+                            .font_weight(FontWeight(500.))
+                            .text_color(color("--text-brand"))
+                            .child(dc_intl::t("Ur8Vrt")),
+                    )
+                });
+            let scroller = div()
+                .id("onboarding-flow-scroll")
+                .flex_1()
+                .min_h(px(0.))
+                .overflow_y_scroll()
+                .pt(px(clamp_share(vh, 0.08, 24., 80.)))
+                .px(px(clamp_share(vw, 0.10, 24., 100.)))
+                .pb(px(clamp_share(vh, 0.05, 16., 40.)))
+                .child(header)
                 .child(
                     div()
+                        .mt(px(8.))
+                        .mb(px(24.))
                         .text_size(px(24.))
                         .line_height(px(30.))
                         .font_weight(FontWeight(600.))
                         .text_color(color("--text-strong"))
                         .child(prompt.title.clone()),
                 )
-                .child(options_grid)
-                .children(self.onboarding_connections_section(guild_id, cx))
-                .when_some(flow.error.clone(), |col, err| {
-                    col.child(
-                        div()
-                            .text_size(px(13.))
-                            .text_color(color("--text-feedback-critical"))
-                            .child(err),
-                    )
-                })
-                .child(footer)
+                .child(grid)
+                .children(self.onboarding_connections_section(guild_id, cx));
+            // GAP: `s>0||o` also shows Back on the first question after the connections step, which is not drawn.
+            let back = (step > 0).then(|| {
+                super::voice_invite::ds_button(
+                    "onboarding-flow-back",
+                    dc_intl::t("13/7kX"),
+                    super::voice_invite::ButtonLook::Secondary,
+                    false,
+                    Some("arrow_large_left"),
+                )
+                .w_auto()
+                .min_w(px(100.))
+                .on_click(cx.listener(|this, _, _, cx| {
+                    if let Some(flow) = this.onboarding_flow.as_mut() {
+                        flow.step_index = flow.step_index.saturating_sub(1);
+                    }
+                    cx.notify();
+                }))
+            });
+            let (label, primary) = flow_next_label(last, unanswered);
+            let next = super::voice_invite::ds_button(
+                "onboarding-flow-next",
+                label,
+                if primary {
+                    super::voice_invite::ButtonLook::Primary
+                } else {
+                    super::voice_invite::ButtonLook::Secondary
+                },
+                false,
+                None,
+            )
+            .w_auto()
+            .min_w(px(100.))
+            .when(!last, |button| {
+                let tint = if primary {
+                    "--control-primary-text-default"
+                } else {
+                    "--control-secondary-text-default"
+                };
+                button.child(super::icon("arrow_large_right", 20., tint))
+            })
+            // `.button_F7qvhY:disabled`: half opacity, no pointer events.
+            .when(blocked || submitting, |button| {
+                button.opacity(0.5).cursor_default()
+            })
+            .when(!blocked && !submitting, |button| {
+                button.on_click(cx.listener(move |this, _, _, cx| {
+                    if last {
+                        this.submit_onboarding_responses(cx);
+                    } else if let Some(flow) = this.onboarding_flow.as_mut() {
+                        flow.step_index = (flow.step_index + 1).min(total - 1);
+                        cx.notify();
+                    }
+                }))
+            });
+            let next: AnyElement = if blocked {
+                self.with_tip(
+                    "onboarding-flow-required",
+                    super::tooltip::Tip::text(dc_intl::t("dA1dSf"), super::tooltip::Side::Top),
+                    next,
+                    cx,
+                )
                 .into_any_element()
-        } else {
-            // No in-onboarding prompts: allow finishing directly.
+            } else {
+                next.into_any_element()
+            };
+            let nav = div()
+                .flex_none()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .justify_between()
+                .gap(px(12.))
+                .p(px(20.))
+                .rounded_b(px(12.))
+                .bg(color("--background-base-lower"))
+                .child(div().flex().items_center().gap(px(16.)).children(back))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(16.))
+                        .child(
+                            div()
+                                .ml(px(12.))
+                                .max_w(px(300.))
+                                .text_right()
+                                .text_size(px(12.))
+                                .line_height(px(16.))
+                                .text_color(color("--text-muted"))
+                                .child(help),
+                        )
+                        .child(next),
+                );
             div()
+                .size_full()
+                .relative()
                 .flex()
                 .flex_col()
+                .child(scroller)
+                .child(nav)
+                .into_any_element()
+        } else {
+            // GAP: with no question and no connection `ee` calls `completeOnboarding` itself; a Finish button stands in.
+            let (label, _) = flow_next_label(true, false);
+            div()
+                .size_full()
+                .flex()
                 .items_center()
-                .gap(px(16.))
-                .py(px(24.))
+                .justify_center()
                 .child(
-                    div()
-                        .text_size(px(24.))
-                        .font_weight(FontWeight(600.))
-                        .text_color(color("--text-strong"))
-                        .child(dc_intl::t("CCmhpF")),
-                )
-                .child(
-                    div()
-                        .id("onboarding-flow-finish-empty")
-                        .px(px(20.))
-                        .py(px(10.))
-                        .rounded(px(8.))
-                        .cursor_pointer()
-                        .bg(color("--brand-500"))
-                        .text_size(px(14.))
-                        .font_weight(FontWeight(600.))
-                        .text_color(color("--white"))
-                        .child(dc_intl::tr("Finish"))
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.submit_onboarding_responses(cx);
-                        })),
+                    super::voice_invite::ds_button(
+                        "onboarding-flow-finish-empty",
+                        label,
+                        super::voice_invite::ButtonLook::Primary,
+                        false,
+                        None,
+                    )
+                    .w_auto()
+                    .min_w(px(100.))
+                    .on_click(cx.listener(|this, _, _, cx| this.submit_onboarding_responses(cx))),
                 )
                 .into_any_element()
         };
-
+        let card = div()
+            .parity("onboarding-flow")
+            .w(px((vw * 0.9).min(800.)))
+            .h(px((vh * 0.9).min(640.)))
+            .rounded(px(12.))
+            .bg(color("--modal-background"))
+            .overflow_hidden()
+            .child(content);
         div()
-            .flex()
-            .flex_col()
             .flex_1()
             .min_w(px(0.))
             .h_full()
-            .items_center()
-            .justify_center()
+            .relative()
+            .overflow_hidden()
             .bg(color("--background-base-lower"))
-            .p(px(24.))
+            // `main_kgfy3D`, with `fullBorderWithGradient_kgfy3D` without a splash.
+            .when(!has_splash, |main| {
+                main.rounded(px(16.))
+                    .bg(color("--bg-animated-gradient-background-not-black"))
+            })
+            .child(onboarding_backdrop(splash))
             .child(
                 div()
-                    .parity("onboarding-flow")
-                    .w_full()
-                    .max_w(px(640.))
-                    .p(px(28.))
-                    .rounded(px(12.))
-                    .bg(color("--background-surface-higher"))
-                    .border_1()
-                    .border_color(color("--border-subtle"))
-                    .child(body),
+                    .absolute()
+                    .inset_0()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(card),
             )
             .into_any_element()
     }
 
-    fn note_onboarding_prompt_seen(&mut self) {
-        let Some(flow) = self.onboarding_flow.as_mut() else {
-            return;
-        };
-        let key = format!("{PROMPTS}{}", flow.guild_id);
-        let Some(value) = self.fetched.get(&key) else {
-            return;
-        };
-        let prompts = parse_onboarding_prompts(value);
-        let Some(prompt) = prompts.get(flow.step_index) else {
-            return;
-        };
-        let now = chrono::Utc::now().timestamp_millis();
-        flow.prompts_seen.entry(prompt.id).or_insert(now);
-        for option in &prompt.options {
-            flow.options_seen.entry(option.id).or_insert(now);
-        }
-    }
-
-    fn toggle_onboarding_option(
-        &mut self,
-        prompt_id: Id,
-        option_id: Id,
-        single_select: bool,
-        siblings: &[Id],
-        cx: &mut Context<Self>,
-    ) {
-        let Some(flow) = self.onboarding_flow.as_mut() else {
-            return;
-        };
-        let now = chrono::Utc::now().timestamp_millis();
-        flow.prompts_seen.entry(prompt_id).or_insert(now);
-        for &sib in siblings {
-            flow.options_seen.entry(sib).or_insert(now);
-        }
-        if single_select {
-            let was = flow.selected_options.contains(&option_id);
-            for &sib in siblings {
-                flow.selected_options.remove(&sib);
+    /// The help line of a flow question (`A` of module 218785, items in `--interactive-text-active`).
+    fn onboarding_flow_help(
+        &self,
+        guild: &Guild,
+        prompt: &Prompt,
+        answered: &[Id],
+    ) -> gpui::StyledText {
+        let mut text = String::new();
+        let mut highlights = Vec::new();
+        for (run, item) in self.onboarding_flow_help_runs(guild, prompt, answered) {
+            let start = text.len();
+            text.push_str(&run);
+            if item {
+                highlights.push((
+                    start..text.len(),
+                    gpui::HighlightStyle {
+                        color: Some(color("--interactive-text-active").into()),
+                        ..Default::default()
+                    },
+                ));
             }
-            if !was {
-                flow.selected_options.insert(option_id);
-            }
-        } else if !flow.selected_options.remove(&option_id) {
-            flow.selected_options.insert(option_id);
         }
-        flow.error = None;
-        cx.notify();
+        gpui::StyledText::new(text).with_highlights(highlights)
     }
 
-    fn advance_onboarding_step(&mut self, total: usize, cx: &mut Context<Self>) {
-        if let Some(flow) = self.onboarding_flow.as_mut()
-            && flow.step_index + 1 < total
-        {
-            flow.step_index += 1;
-            flow.error = None;
-        }
-        self.note_onboarding_prompt_seen();
-        cx.notify();
-    }
-
-    /// Module 669953 (`isOnboarding = true`): `POST /guilds/{guildId}/onboarding-responses`.
+    /// `completeOnboarding` (669953): every answer, sent once on Finish.
     fn submit_onboarding_responses(&mut self, cx: &mut Context<Self>) {
-        self.note_onboarding_prompt_seen();
         let Some(flow) = self.onboarding_flow.as_mut() else {
             return;
         };
@@ -877,10 +698,20 @@ impl Root {
             return;
         }
         flow.submitting = true;
-        flow.error = None;
         let guild_id = flow.guild_id;
-        let payload = build_onboarding_payload(flow);
-        let _ = self.requests.send(Request::Rest {
+        let payload = self
+            .onboarding_prompts
+            .guilds
+            .get(&guild_id)
+            .map(|entry| entry.responses_body(true, chrono::Utc::now().timestamp_millis()))
+            .unwrap_or_else(|| {
+                serde_json::json!({
+                    "onboarding_responses": [],
+                    "onboarding_prompts_seen": {},
+                    "onboarding_responses_seen": {},
+                })
+            });
+        let _ = self.requests.send(crate::net::Request::Rest {
             key: Some(format!("{SUBMIT_KEY}{guild_id}")),
             method: reqwest::Method::POST,
             route: format!("/guilds/{guild_id}/onboarding-responses"),
@@ -901,6 +732,9 @@ impl Root {
         };
         let ok = body.get("ok").and_then(Value::as_bool).unwrap_or(false);
         if ok {
+            if let Some(saved) = body.get("body").filter(|saved| saved.is_object()) {
+                self.onboarding_prompts.saved(guild_id, saved);
+            }
             if let Some(guild) = self.stores.guilds.iter_mut().find(|g| g.id == guild_id) {
                 guild.my_flags |= COMPLETED_ONBOARDING;
             }
@@ -916,25 +750,18 @@ impl Root {
             .as_mut()
             .filter(|flow| flow.guild_id == guild_id)
         {
+            // `completeOnboarding` shows nothing for a failed POST; the button only comes back.
             flow.submitting = false;
-            flow.error = Some(
-                body.get("body")
-                    .and_then(|b| b.get("message"))
-                    .and_then(Value::as_str)
-                    .unwrap_or("Unable to complete onboarding")
-                    .to_owned(),
-            );
         }
         cx.notify();
     }
 
-    /// Guild Onboarding Connection Cards section (`eDVMrA` / `BozOXu` header + `528275.A` `card_yId8-H`).
-    /// Shown in both `GuildOnboardingPage` (`member_onboarding.rs`) and `channel_browser.rs`.
-    pub(super) fn onboarding_connections_section(
+    /// The Guild Onboarding Connection Cards (`528275.A`, `card_yId8-H`) of a server, when it has any.
+    pub(super) fn onboarding_connection_cards(
         &self,
         guild_id: Id,
         cx: &mut Context<Self>,
-    ) -> Option<AnyElement> {
+    ) -> Option<Vec<AnyElement>> {
         let key = format!("{PROMPTS}{guild_id}");
         let connections = parse_onboarding_connections(self.fetched.get(&key)?);
         if connections.is_empty() {
@@ -1004,7 +831,7 @@ impl Root {
                         .child(dc_intl::t("S0W8Z5"))
                         .on_click(cx.listener(move |this, _, _, cx| {
                             if let Some(provider) = provider_for_click.as_deref() {
-                                let _ = this.requests.send(Request::Rest {
+                                let _ = this.requests.send(crate::net::Request::Rest {
                                     key: Some(format!("connection-authorize:{provider}")),
                                     method: reqwest::Method::GET,
                                     route: format!("/connections/{provider}/authorize"),
@@ -1084,7 +911,17 @@ impl Root {
                     .into_any_element()
             })
             .collect();
+        Some(cards)
+    }
 
+    /// Guild Onboarding Connection Cards section (`eDVMrA` / `BozOXu` header over the cards), under the flow's
+    /// options.
+    pub(super) fn onboarding_connections_section(
+        &self,
+        guild_id: Id,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let cards = self.onboarding_connection_cards(guild_id, cx)?;
         Some(
             div()
                 .my(px(12.))
@@ -1128,8 +965,9 @@ impl Root {
         };
         let key = format!("{PROMPTS}{guild_id}");
         self.fetched.insert(
-            key,
+            key.clone(),
             json!({
+                "enabled": true,
                 "prompts": [
                     {
                         "id": "9001",
@@ -1154,15 +992,12 @@ impl Root {
             "connections".to_owned(),
             json!([{ "type": "twitch", "name": "lorean" }]),
         );
+        self.onboarding_prompts_fetched(&key);
         self.onboarding_flow = Some(OnboardingFlow {
             guild_id,
             return_channel_id: self.channel,
             step_index: 0,
-            selected_options: HashSet::new(),
-            prompts_seen: HashMap::new(),
-            options_seen: HashMap::new(),
             submitting: false,
-            error: None,
         });
         cx.notify();
         format!("onboarding-connections: opened for guild {guild_id}")
@@ -1174,24 +1009,13 @@ impl Root {
         if let Some(known) = self.stores.guilds.iter_mut().find(|g| g.id == guild) {
             known.my_flags |= STARTED_ONBOARDING;
         }
-        let key = format!("{PROMPTS}{guild}");
-        if !self.fetched.contains_key(&key) && self.requested.insert(key.clone()) {
-            let _ = self.requests.send(Request::Fetch {
-                key,
-                route: format!("/guilds/{guild}/onboarding"),
-            });
-        }
+        self.fetch_onboarding_prompts(guild);
         self.onboarding_flow = Some(OnboardingFlow {
             guild_id: guild,
             return_channel_id: self.channel,
             step_index: 0,
-            selected_options: HashSet::new(),
-            prompts_seen: HashMap::new(),
-            options_seen: HashMap::new(),
             submitting: false,
-            error: None,
         });
-        self.note_onboarding_prompt_seen();
         cx.notify();
     }
 
@@ -1221,8 +1045,9 @@ impl Root {
             known.joined_at = now;
         }
         let key = format!("{PROMPTS}{guild}");
-        self.fetched.entry(key).or_insert_with(|| {
+        self.fetched.entry(key.clone()).or_insert_with(|| {
             json!({
+                "enabled": true,
                 "prompts": [
                     {
                         "id": "9001",
@@ -1238,6 +1063,7 @@ impl Root {
                 ]
             })
         });
+        self.onboarding_prompts_fetched(&key);
         format!(
             "onboarding-blocked: guild={guild} channel={:?} shown={}",
             self.channel,
@@ -1343,58 +1169,23 @@ mod tests {
     }
 
     #[test]
-    fn onboarding_prompts_parse_and_payload_matches_669953() {
+    fn flow_buttons_and_paddings_follow_215764() {
         const { assert!(SHOW_BLOCKED_PAGE) };
-        let raw = json!({
-            "prompts": [
-                {
-                    "id": "101",
-                    "title": "Pick roles",
-                    "single_select": true,
-                    "required": true,
-                    "in_onboarding": true,
-                    "options": [
-                        { "id": "201", "title": "Rust", "description": "Systems", "emoji": { "name": "🦀" } }
-                    ]
-                },
-                {
-                    "id": "102",
-                    "title": "Post-only",
-                    "in_onboarding": false,
-                    "options": []
-                }
-            ]
-        });
-        let prompts = parse_onboarding_prompts(&raw);
-        assert_eq!(prompts.len(), 1);
-        assert_eq!(prompts[0].id, 101);
-        assert!(prompts[0].single_select);
-        assert!(prompts[0].required);
-        assert_eq!(prompts[0].options.len(), 1);
-        assert!(!prompt_satisfied(&prompts[0], &HashSet::new()));
-        assert!(prompt_satisfied(&prompts[0], &HashSet::from([201])));
-
-        let flow = OnboardingFlow {
-            guild_id: 42,
-            return_channel_id: Some(77),
-            step_index: 0,
-            selected_options: HashSet::from([201]),
-            prompts_seen: HashMap::from([(101, 1_700_000_000_000)]),
-            options_seen: HashMap::from([(201, 1_700_000_000_000)]),
-            submitting: false,
-            error: None,
-        };
-        let payload = build_onboarding_payload(&flow);
-        assert_eq!(payload["onboarding_responses"], json!(["201"]));
+        let finish = format!("{} \u{1F389}", dc_intl::t("8SuVoE"));
+        assert_eq!(flow_next_label(true, false), (finish.clone(), true));
+        assert_eq!(flow_next_label(true, true), (finish, false));
         assert_eq!(
-            payload["onboarding_prompts_seen"]["101"],
-            json!(1_700_000_000_000_i64)
+            flow_next_label(false, true),
+            (dc_intl::t("5Wxrcd").to_owned(), false)
         );
         assert_eq!(
-            payload["onboarding_responses_seen"]["201"],
-            json!(1_700_000_000_000_i64)
+            flow_next_label(false, false),
+            (dc_intl::t("PDTjLN").to_owned(), true)
         );
-
+        // `clamp(24px, 8vh, 80px)` and friends.
+        assert_eq!(clamp_share(200., 0.08, 24., 80.), 24.);
+        assert_eq!(clamp_share(800., 0.08, 24., 80.), 64.);
+        assert_eq!(clamp_share(2000., 0.10, 24., 100.), 100.);
         let g = Guild {
             id: 42,
             splash: Some("abc123".to_owned()),

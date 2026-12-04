@@ -20,8 +20,33 @@ const BORDER: Pixels = px(1.);
 
 /// The switch as last set: 0 unread, 1 off, 2 on.
 static WANTS_SYSTEM: AtomicU8 = AtomicU8::new(0);
+/// The switch value last requested from the window: 0 none yet, 1 off (client), 2 on (server).
+static REQUESTED: AtomicU8 = AtomicU8::new(0);
 /// Whether the window currently draws its own frame.
 static CLIENT: AtomicBool = AtomicBool::new(false);
+
+fn state_code(system: bool) -> u8 {
+    if system { 2 } else { 1 }
+}
+
+fn mode_for(system: bool) -> WindowDecorations {
+    if system {
+        WindowDecorations::Server
+    } else {
+        WindowDecorations::Client
+    }
+}
+
+/// The decoration mode to request on this frame, if the user's switch changed since the last request
+/// and differs from what the compositor currently gave the window.
+fn pending_request(requested: &AtomicU8, system: bool, client: bool) -> Option<WindowDecorations> {
+    let want = state_code(system);
+    if requested.swap(want, Ordering::Relaxed) == want {
+        return None;
+    }
+    let decorations = mode_for(system);
+    ((decorations == WindowDecorations::Client) != client).then_some(decorations)
+}
 
 /// Whether the desktop's title bar is wanted: the switch, read from the stored preferences until it is changed.
 pub fn system_title_bar() -> bool {
@@ -32,7 +57,7 @@ pub fn system_title_bar() -> bool {
             let on = crate::storage::get("settings.prefs")
                 .and_then(|prefs| prefs.get(SYSTEM_TITLE_BAR)?.as_bool())
                 .unwrap_or(false);
-            WANTS_SYSTEM.store(if on { 2 } else { 1 }, Ordering::Relaxed);
+            WANTS_SYSTEM.store(state_code(on), Ordering::Relaxed);
             on
         }
     }
@@ -40,16 +65,17 @@ pub fn system_title_bar() -> bool {
 
 /// The switch changed; the frame follows on the next frame.
 pub fn set_system_title_bar(on: bool) {
-    WANTS_SYSTEM.store(if on { 2 } else { 1 }, Ordering::Relaxed);
+    WANTS_SYSTEM.store(state_code(on), Ordering::Relaxed);
 }
 
 /// The decorations a new window asks for.
 pub fn wanted() -> WindowDecorations {
-    if cfg!(target_os = "linux") && !system_title_bar() {
-        WindowDecorations::Client
-    } else {
-        WindowDecorations::Server
+    if !cfg!(target_os = "linux") {
+        return WindowDecorations::Server;
     }
+    let system = system_title_bar();
+    let _ = REQUESTED.compare_exchange(0, state_code(system), Ordering::Relaxed, Ordering::Relaxed);
+    mode_for(system)
 }
 
 /// Whether gravecord's own window buttons show: always on Windows, on Linux only while it draws the frame.
@@ -57,7 +83,7 @@ pub fn own_window_controls() -> bool {
     !cfg!(target_os = "linux") || CLIENT.load(Ordering::Relaxed)
 }
 
-/// Wraps the window's content in its frame: asks the desktop again when the switch changed, and while the window
+/// Wraps the window's content in its frame: asks the desktop again only when the switch changed, and while the window
 /// draws its own frame adds the border, the shadow and the resize edges.
 pub fn frame(content: AnyElement, window: &mut Window) -> AnyElement {
     if !cfg!(target_os = "linux") {
@@ -66,10 +92,8 @@ pub fn frame(content: AnyElement, window: &mut Window) -> AnyElement {
     let decorations = window.window_decorations();
     let client = matches!(decorations, Decorations::Client { .. });
     CLIENT.store(client, Ordering::Relaxed);
-    let want_client = wanted() == WindowDecorations::Client;
-    if want_client != client {
-        // A desktop may keep its own choice (GNOME draws none); asking again each frame changes nothing then.
-        window.request_decorations(wanted());
+    if let Some(want) = pending_request(&REQUESTED, system_title_bar(), client) {
+        window.request_decorations(want);
     }
     let Decorations::Client { tiling } = decorations else {
         window.set_client_inset(px(0.));
@@ -234,5 +258,52 @@ mod tests {
             resize_edge(point(px(5.), px(2.)), window, tiled_left),
             Some(ResizeEdge::Top)
         );
+    }
+
+    #[test]
+    fn compositor_refusal_does_not_re_request_every_frame() {
+        // Window opened requesting Client (state 1), compositor enforces Server (client=false) as on Hyprland/Sway.
+        let requested = AtomicU8::new(state_code(false));
+        assert_eq!(pending_request(&requested, false, false), None);
+        assert_eq!(pending_request(&requested, false, false), None);
+
+        // Toggling to Server when the compositor already chose Server needs no request.
+        assert_eq!(pending_request(&requested, true, false), None);
+        assert_eq!(pending_request(&requested, true, false), None);
+
+        // Toggling back to Client asks once, then stays quiet if the compositor keeps Server.
+        assert_eq!(
+            pending_request(&requested, false, false),
+            Some(WindowDecorations::Client)
+        );
+        assert_eq!(pending_request(&requested, false, false), None);
+    }
+
+    #[test]
+    fn toggling_switch_requests_once_per_change() {
+        // Compositor that supports both CSD and SSD (e.g. KDE), starting in Client.
+        let requested = AtomicU8::new(state_code(false));
+        assert_eq!(pending_request(&requested, false, true), None);
+        assert_eq!(
+            pending_request(&requested, true, true),
+            Some(WindowDecorations::Server)
+        );
+        // Still quiet if the compositor refuses Server and stays Client (e.g. GNOME).
+        assert_eq!(pending_request(&requested, true, true), None);
+        // And once the compositor applies Server, subsequent frames stay quiet until toggled back.
+        assert_eq!(pending_request(&requested, true, false), None);
+        assert_eq!(
+            pending_request(&requested, false, false),
+            Some(WindowDecorations::Client)
+        );
+        assert_eq!(pending_request(&requested, false, true), None);
+
+        // Unseeded state (0) asks once if current decorations disagree, then stops.
+        let unseeded = AtomicU8::new(0);
+        assert_eq!(
+            pending_request(&unseeded, false, false),
+            Some(WindowDecorations::Client)
+        );
+        assert_eq!(pending_request(&unseeded, false, false), None);
     }
 }

@@ -675,6 +675,40 @@ static IMAGE_FETCHES: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new
 static IMAGE_FETCHES_BG: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(6);
 /// Dedicated concurrency lane for chrome assets (server icons, badges, role icons) so bulk loads cannot starve them.
 static IMAGE_FETCHES_CHROME: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(6);
+/// The GIF picker's own lane: a picker opening or scrolling asks for its tiles by the dozen, and on the shared
+/// background lane they queued behind the Shop's and every other bulk picture.
+static IMAGE_FETCHES_PICKER: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(8);
+
+/// The GIF picker's pictures: result and favourite tiles, category covers and collection covers.
+pub(crate) fn is_picker_image(key: &str) -> bool {
+    key.starts_with("gif:") || key.starts_with("gif-category:") || key.starts_with("gif-col:")
+}
+
+/// Whether a GIF provider's file at `url` never changes once published: Tenor and Giphy media, Klipy's static files,
+/// and Discord's signed proxy of them. A copy kept on disk is drawn without asking the provider again, however old.
+pub(crate) fn is_immutable_gif_url(url: &str) -> bool {
+    let Ok(parsed) = reqwest::Url::parse(url) else {
+        return false;
+    };
+    let Some(host) = parsed.host_str() else {
+        return false;
+    };
+    let host = host.to_ascii_lowercase();
+    let path = parsed.path();
+    match host.as_str() {
+        "media.tenor.com" | "media1.tenor.com" | "c.tenor.com" | "static.klipy.com" => true,
+        _ if host.ends_with(".giphy.com") => path.starts_with("/media/"),
+        _ if host.starts_with("images-ext-") && host.ends_with(".discordapp.net") => {
+            path.starts_with("/external/")
+        }
+        _ => false,
+    }
+}
+
+/// Whether a picture found on disk is drawn without being fetched again.
+fn disk_copy_is_final(key: &str, url: &str, stale: bool) -> bool {
+    !stale || is_immutable_cdn_url(url) || (is_picker_image(key) && is_immutable_gif_url(url))
+}
 
 type InFlightImageResult = Result<Arc<Vec<u8>>, (String, u16)>;
 type InFlightImageMap =
@@ -958,6 +992,7 @@ pub(crate) fn disk_cacheable_raw_image_kind(key: &str, url: &str) -> bool {
         || key.starts_with(crate::ui::profile_effects::ART_PREFIX)
         || key.starts_with("gif:")
         || key.starts_with("gif-category:")
+        || key.starts_with("gif-col:")
         || key.starts_with("gifv:")
         || key.starts_with("attachment:")
         || key.starts_with("embed:")
@@ -2609,9 +2644,16 @@ fn dispatch_rest_request(
                 json!({"ok": true, "status": 200, "body": value})
             }
             Err(dc_http::Error::Status { status, body, .. }) => {
+                let safe_msg = body["message"]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .map(|s| s.chars().take(160).collect::<String>());
+                let captcha_keys: Option<Vec<&str>> = body["captcha_key"]
+                    .as_array()
+                    .map(|arr| arr.iter().filter_map(Value::as_str).collect());
                 if let Some(code) = body["code"].as_u64() {
                     warn!(
-                        "{} failed: {status} (code {code})",
+                        "{} failed: {status} (code {code}, msg={safe_msg:?})",
                         dc_http::redact::url(&route)
                     );
                 } else if body.get("captcha_key").is_some() {
@@ -2620,14 +2662,14 @@ fn dispatch_rest_request(
                         .as_str()
                         .is_some_and(|s| !s.is_empty());
                     warn!(
-                        "{} failed: {status} (captcha service={service} sitekey={has_sitekey})",
+                        "{} failed: {status} (captcha service={service} sitekey={has_sitekey} keys={captcha_keys:?} msg={safe_msg:?})",
                         dc_http::redact::url(&route)
                     );
                 } else if let Some(obj) = body.as_object() {
                     let mut keys: Vec<&str> = obj.keys().map(String::as_str).collect();
                     keys.sort_unstable();
                     warn!(
-                        "{} failed: {status} (keys={keys:?})",
+                        "{} failed: {status} (keys={keys:?} msg={safe_msg:?})",
                         dc_http::redact::url(&route)
                     );
                 } else {
@@ -4259,7 +4301,7 @@ pub async fn run(token: Token, updates: mpsc::UnboundedSender<Update>, requests:
                                 && !crate::ui::gif_tiles::animated(&cached.bytes);
                             if !flattened_anim {
                                 let _ = updates.send(image(key.clone(), cached.bytes));
-                                if !cached.stale || is_immutable_cdn_url(&url) {
+                                if disk_copy_is_final(&key, &url, cached.stale) {
                                     return;
                                 }
                             }
@@ -4274,9 +4316,8 @@ pub async fn run(token: Token, updates: mpsc::UnboundedSender<Update>, requests:
                         .ok()
                         .flatten();
                         if let Some(cached) = cached {
-                            let needs_mp4_decode = (key.starts_with("gif:")
-                                || key.starts_with("gif-category:"))
-                                && cached.bytes.get(4..8) == Some(b"ftyp");
+                            let needs_mp4_decode =
+                                is_picker_image(&key) && cached.bytes.get(4..8) == Some(b"ftyp");
                             let decoded = if lottie_still || needs_mp4_decode {
                                 let image_key = key.clone();
                                 let pool = if lottie_still {
@@ -4296,7 +4337,7 @@ pub async fn run(token: Token, updates: mpsc::UnboundedSender<Update>, requests:
                             };
                             if let Some(bytes) = decoded {
                                 let _ = updates.send(image(key.clone(), bytes));
-                                if !cached.stale || is_immutable_cdn_url(&url) {
+                                if disk_copy_is_final(&key, &url, cached.stale) {
                                     return;
                                 }
                             }
@@ -4317,6 +4358,8 @@ pub async fn run(token: Token, updates: mpsc::UnboundedSender<Update>, requests:
                             None
                         } else if is_chrome_priority_image(&key) {
                             Some(IMAGE_FETCHES_CHROME.acquire().await)
+                        } else if is_picker_image(&key) {
+                            Some(IMAGE_FETCHES_PICKER.acquire().await)
                         } else {
                             Some(IMAGE_FETCHES_BG.acquire().await)
                         };
@@ -6084,6 +6127,51 @@ Connection: close
         );
         // A picture cut short on disk is fetched again instead of drawn.
         assert!(super::cached_image_bytes("gif:cut", false, b"GIF89a".to_vec()).is_none());
+    }
+
+    #[test]
+    fn gif_picker_pictures_have_their_own_lane_and_stay_on_disk() {
+        for key in ["gif:abc", "gif-category:cats", "gif-col:Saved"] {
+            assert!(super::is_picker_image(key));
+            assert!(!super::is_high_priority_image(key));
+            assert!(!super::is_chrome_priority_image(key));
+            assert!(super::disk_cacheable_raw_image_kind(
+                key,
+                "https://static.klipy.com/ii/abc/def.webp"
+            ));
+        }
+        assert!(!super::is_picker_image("gifv:1"));
+        assert!(!super::is_picker_image("shop:img:1"));
+        // Provider files are content-addressed: a copy on disk is final, however old.
+        for url in [
+            "https://media.tenor.com/-Qe8uSRn7lUAAAAM/dance.gif",
+            "https://media1.tenor.com/m/a/meme.gif",
+            "https://c.tenor.com/x/y.gif",
+            "https://media1.giphy.com/media/v1.x/XYZ/200w.gif",
+            "https://media.giphy.com/media/1TOSaJsWtnhe0/giphy.gif",
+            "https://static.klipy.com/ii/abc/def/ghi.webp",
+            "https://images-ext-1.discordapp.net/external/sig/https/media.tenor.com/a/b.mp4",
+        ] {
+            assert!(super::is_immutable_gif_url(url), "{url}");
+            assert!(super::disk_copy_is_final("gif:1", url, true), "{url}");
+        }
+        for url in [
+            "https://klipy.com/gifs/life-saturday",
+            "https://giphy.com/gifs/abc",
+            "https://example.com/media/a.gif",
+            "not a url",
+        ] {
+            assert!(!super::is_immutable_gif_url(url), "{url}");
+        }
+        // Only the picker's own keys are trusted this way; a fresh copy is final for everything.
+        let tenor = "https://media.tenor.com/a/b.gif";
+        assert!(!super::disk_copy_is_final("embed:1", tenor, true));
+        assert!(super::disk_copy_is_final("embed:1", tenor, false));
+        assert!(!super::disk_copy_is_final(
+            "gif:1",
+            "https://example.com/a.gif",
+            true
+        ));
     }
 
     #[test]

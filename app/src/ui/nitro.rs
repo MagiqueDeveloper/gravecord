@@ -422,34 +422,6 @@ const BEST_OF: [Bento; 4] = [
     },
 ];
 
-/// The plan cards' feature lines, `(icon, text)`.
-pub(super) const NITRO_FEATURES: [(&str, &str); 6] = [
-    ("nitroplan_1gb_uploads", "1GB uploads"),
-    ("nitroplan_custom_emoji_anywhere", "Custom emoji anywhere"),
-    (
-        "nitroplan_unlimited_super_reactions",
-        "Unlimited Super Reactions",
-    ),
-    ("nitroplan_hd_video_streaming", "HD video streaming"),
-    ("nitroplan_2_server_boosts", "2 Server Boosts"),
-    (
-        "nitroplan_custom_profiles_and_more",
-        "Custom profiles and more!",
-    ),
-];
-pub(super) const BASIC_FEATURES: [(&str, &str); 4] = [
-    ("nitroplan_50mb_uploads", "50MB uploads"),
-    ("nitroplan_custom_emoji_anywhere", "Custom emoji anywhere"),
-    (
-        "nitroplan_unlimited_super_reactions",
-        "Unlimited Super Reactions",
-    ),
-    (
-        "nitroplan_special_nitro_badge_on_your_profile",
-        "Special Nitro badge on your profile",
-    ),
-];
-
 /// The comparison table: groups of `(feature, basic, nitro)`; a value is included, not included, or text.
 enum Cell3 {
     Yes,
@@ -624,7 +596,8 @@ impl Root {
     /// Resolves the `222719` trial/discount terms line for a plan card (`sku::TIER_0` or `sku::TIER_2`).
     pub(super) fn plan_card_terms(&self, sku_id: u64) -> Option<NitroTermsKind> {
         let month_price = self.plan_price(sku_id, false).map(|p| p.display())?;
-        let regular_price = format!("{month_price}/month");
+        // `formatPriceString` of module 722178: the price, a slash and `FPybU7` ("month").
+        let regular_price = super::settings::nitro_page::price_slash_month(&month_price);
         if let Some(sub) = self.premium_subscription()
             && sub
                 .premium_item()
@@ -1023,6 +996,7 @@ impl Root {
         self.nitro_open = true;
         self.guild_guide_open = false;
         self.channel_browser_open = false;
+        self.clear_navigation_overlays();
         // Each visit mounts the page again: its art animations start over and its pictures are timed again.
         self.nitro.home_opened = None;
         self.nitro.art_logged.clear();
@@ -1071,7 +1045,8 @@ impl Root {
             .font_weight(FontWeight(700.))
             .text_color(color("--text-strong"))
             .child(if upper {
-                text.to_uppercase()
+                // `text-transform: uppercase` under the root's `lang`: a Turkish `i` becomes `İ`.
+                dc_intl::uppercase(text)
             } else {
                 text.to_owned()
             })
@@ -1564,11 +1539,7 @@ impl Root {
             == Some(sku);
         let yearly = self.plan_price(sku, true);
         let monthly = self.plan_price(sku, false);
-        let features: &[(&str, &str)] = if nitro {
-            &NITRO_FEATURES
-        } else {
-            &BASIC_FEATURES
-        };
+        let features = super::settings::nitro_page::plan_features(nitro);
         let terms_line = self.plan_card_terms(sku).map(|terms| {
             // Module 222719 (`.trialHeader_Q2LuyA`): margin-bottom 18px, max-width 60%.
             div()
@@ -1595,12 +1566,7 @@ impl Root {
                 )
                 .mb(px(4.))
             }))
-            .children(features.iter().map(|(glyph, line)| {
-                let label = if *line == "1GB uploads" {
-                    dc_intl::tr("1GB Uploads")
-                } else {
-                    dc_intl::tr(line)
-                };
+            .children(features.into_iter().map(|(glyph, label)| {
                 div()
                     .flex()
                     .items_center()
@@ -2855,7 +2821,7 @@ pub(crate) fn bento_card_copy(kind: BentoKind, e: BentoEligibility) -> BentoCard
             title: "Nitro Squad".to_owned(),
             description: dc_intl::t("tPY4o9").to_owned(),
             cta: Some(dc_intl::t("hvVgAZ").to_owned()),
-            badge: Some(dc_intl::t("oW0eUd").to_uppercase()),
+            badge: Some(dc_intl::uppercase(dc_intl::t("oW0eUd"))),
         },
         BentoKind::ShowYourStyle => BentoCardCopy {
             title: dc_intl::t("Ij3Zmv").to_owned(),
@@ -2903,13 +2869,13 @@ pub(crate) fn bento_card_copy(kind: BentoKind, e: BentoEligibility) -> BentoCard
             } else {
                 dc_intl::t("7ioAjs").to_owned()
             }),
-            badge: (!e.nitro_rewards_v2).then(|| dc_intl::t("y2b7CA").to_uppercase()),
+            badge: (!e.nitro_rewards_v2).then(|| dc_intl::uppercase(dc_intl::t("y2b7CA"))),
         },
         BentoKind::OrbRewards => BentoCardCopy {
             title: dc_intl::t("Tzhw6e").to_owned(),
             description: dc_intl::format("djzJx6", &[("bonusOrbMultiplier", mult.into())]),
             cta: Some(dc_intl::t("hvVgAZ").to_owned()),
-            badge: (!e.nitro_rewards_v2).then(|| dc_intl::t("oW0eUd").to_uppercase()),
+            badge: (!e.nitro_rewards_v2).then(|| dc_intl::uppercase(dc_intl::t("oW0eUd"))),
         },
         BentoKind::OrbMultiplier => BentoCardCopy {
             title: dc_intl::t("Csf5Ol").to_owned(),
@@ -2921,7 +2887,7 @@ pub(crate) fn bento_card_copy(kind: BentoKind, e: BentoEligibility) -> BentoCard
             title: dc_intl::t("Tzhw6e").to_owned(),
             description: dc_intl::format("djzJx6", &[("bonusOrbMultiplier", mult.into())]),
             cta: Some(dc_intl::t("RzWDqY").to_owned()),
-            badge: (!e.nitro_rewards_v2).then(|| dc_intl::t("oW0eUd").to_uppercase()),
+            badge: (!e.nitro_rewards_v2).then(|| dc_intl::uppercase(dc_intl::t("oW0eUd"))),
         },
         BentoKind::YouTube => BentoCardCopy {
             title: "Level up your YouTube with Premium".to_owned(),

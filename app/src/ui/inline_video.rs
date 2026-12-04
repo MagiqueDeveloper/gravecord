@@ -460,6 +460,27 @@ impl Cache {
         retired
     }
 
+    /// The views the playing clips were drawn in, each once; `None` when one of them was drawn where no view was
+    /// known (the whole window is redrawn then).
+    fn playing_views(&self) -> Option<Vec<EntityId>> {
+        let mut views = Vec::new();
+        for entry in self.entries.values() {
+            if entry.clip.is_some() && entry.clock.playing {
+                let view = entry.view?;
+                if !views.contains(&view) {
+                    views.push(view);
+                }
+            }
+        }
+        Some(views)
+    }
+
+    /// The view the clip `key` was last drawn in: `None` for a clip no longer kept, `Some(None)` when no view was
+    /// known.
+    fn view_of(&self, key: &str) -> Option<Option<EntityId>> {
+        self.entries.get(key).map(|entry| entry.view)
+    }
+
     fn frame(&mut self, key: &str) -> Option<PaintedFrame> {
         let entry = self.entries.get_mut(key)?;
         let clip = entry.clip.as_ref()?;
@@ -528,11 +549,20 @@ impl Root {
                     .spawn(async move { crate::video_clip::decode(&bytes, size) })
                     .await;
                 let _ = this.update(cx, |this, cx| {
-                    let retired = this.inline_videos.borrow_mut().decoded(&key, decoded);
+                    let (retired, view) = {
+                        let mut cache = this.inline_videos.borrow_mut();
+                        let retired = cache.decoded(&key, decoded);
+                        (retired, cache.view_of(&key))
+                    };
                     for image in retired {
                         cx.drop_image(image, None);
                     }
-                    cx.notify();
+                    // Only the view the clip is drawn in shows its first frame.
+                    match view {
+                        Some(Some(view)) => super::regions::wake_views(cx, &[view]),
+                        Some(None) => cx.notify(),
+                        None => {}
+                    }
                 });
             })
             .detach();
@@ -562,7 +592,17 @@ impl Root {
                     let mut cache = this.inline_videos.borrow_mut();
                     if cache.generation == generation {
                         cache.deadline = None;
-                        cx.notify();
+                        // The next frame of each playing clip: the views they are drawn in, not the whole window
+                        // (a notify of the main view redraws every region, the message list with it).
+                        let views = cache.playing_views();
+                        drop(cache);
+                        match views {
+                            Some(views) if !views.is_empty() => {
+                                super::regions::wake_views(cx, &views)
+                            }
+                            Some(_) => {}
+                            None => cx.notify(),
+                        }
                     }
                 });
             })
@@ -845,6 +885,34 @@ mod tests {
         cache.prepare(true, true);
         assert!(cache.entries["long"].clock.playing);
         assert!(cache.frame("long").is_some());
+    }
+
+    #[test]
+    fn a_clip_frame_wakes_only_the_views_its_playing_clips_are_drawn_in() {
+        let messages = EntityId::from(7u64);
+        let mut cache = Cache::default();
+        for key in ["a", "b", "paused"] {
+            cache.register(key, "https://example.com/clip.mp4", (2, 2));
+            cache.entries.get_mut(key).unwrap().view = Some(messages);
+            cache.decoded(key, Ok(clip()));
+            if key != "paused" {
+                cache.seen.insert(key.into(), true);
+            }
+        }
+        cache.prepare(true, true);
+        assert!(cache.entries["a"].clock.playing);
+        assert!(!cache.entries["paused"].clock.playing);
+        // Two clips in one view: that view once.
+        assert_eq!(cache.playing_views(), Some(vec![messages]));
+        assert_eq!(cache.view_of("a"), Some(Some(messages)));
+        assert_eq!(cache.view_of("gone"), None);
+        // A playing clip drawn where no view was known: the whole window.
+        cache.entries.get_mut("b").unwrap().view = None;
+        assert_eq!(cache.playing_views(), None);
+        // Nothing playing: nothing to wake.
+        let mut idle = Cache::default();
+        idle.register("c", "https://example.com/clip.mp4", (2, 2));
+        assert_eq!(idle.playing_views(), Some(Vec::new()));
     }
 
     #[test]

@@ -42,6 +42,7 @@ pub const BLOCKLIST_ROUTE: &str = "/games/detectable/exclusions";
 pub struct GameScan {
     pub spotify_running: bool,
     pub games: Vec<Detected>,
+    pub non_games: Vec<Detected>,
     pub candidates: Vec<Candidate>,
     pub foreground: Option<u32>,
     /// Running OBS, XSplit and the other streamer tools (`RUNNING_STREAMER_TOOLS_CHANGE`'s count).
@@ -708,6 +709,12 @@ fn scan_with_inputs(
             )
         })
         .count();
+    let non_games: Vec<Detected> = scan
+        .observed
+        .iter()
+        .filter(|(_, kind)| matches!(kind, dc_detect::matcher::Kind::NonGame))
+        .map(|(app, _)| app.clone())
+        .collect();
     let mut games = scan.games;
     dc_detect::matcher::keep_windowed(&mut games, windows);
     append_steam_detected_games(lists, index, &mut games, steam_app_ids, window_titles);
@@ -718,6 +725,7 @@ fn scan_with_inputs(
         spotify_running,
         streamer_tools,
         games,
+        non_games,
         candidates,
         foreground,
     }
@@ -1306,5 +1314,43 @@ mod tests {
         let out = shared_local_activities(&local, None, Some(activity), true, "online");
         assert_eq!(out.len(), 1);
         assert_eq!(out[0]["application_id"], "1547094342005686332");
+    }
+
+    #[test]
+    fn non_game_observed_processes_populate_game_scan_non_games() {
+        let lists = Detectables {
+            games: Vec::new(),
+            non_games: DetectableGame::list_from_json(&json!([
+                {
+                    "id": "ng_1",
+                    "name": "Example Media App",
+                    "executables": [
+                        {"os": CURRENT_OS, "name": "mediaapp.exe", "is_launcher": false}
+                    ]
+                }
+            ])),
+            overrides: Vec::new(),
+            blocklist: Blocklist::default(),
+        };
+        let index = dc_detect::Index::build(&lists, CURRENT_OS);
+        let processes = vec![dc_detect::Process {
+            pid: 901,
+            name: "mediaapp.exe".to_owned(),
+            path: r"C:\Apps\MediaApp\mediaapp.exe".to_owned(),
+            cmdline: None,
+            elevated: false,
+        }];
+        let scan = scan_with_inputs(
+            &lists,
+            &index,
+            &processes,
+            &std::collections::HashSet::new(),
+            &[],
+            &std::collections::HashMap::new(),
+            None,
+        );
+        assert!(scan.games.is_empty());
+        assert_eq!(scan.non_games.len(), 1);
+        assert_eq!(scan.non_games[0].id.as_deref(), Some("ng_1"));
     }
 }

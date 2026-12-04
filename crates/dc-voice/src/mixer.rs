@@ -583,6 +583,79 @@ mod tests {
         assert!(together.announce(65, 165).is_err(), "decoder budget");
     }
 
+    /// The volumes the engine takes are factors, as the desktop client hands its native engine `volume / 100`
+    /// (`setOutputVolume`, `setInputVolume`, module 31595): 100 % is 1.0, so the defaults are
+    /// unity. A person without a local volume is at 1.0, a muted one at 0, and a factor is held to
+    /// 0..[`crate::MAX_USER_GAIN`].
+    #[test]
+    fn volumes_are_unity_factors_at_the_defaults() {
+        let prefs = crate::audio::prefs();
+        assert_eq!(prefs.output_gain(), 1.0);
+        assert_eq!(prefs.input_gain(), 1.0);
+        let mix = [
+            (1, 0.5, false),
+            (2, 1.0, true),
+            (3, 9_999.0, false),
+            (4, -1.0, false),
+        ];
+        assert_eq!(gain_for(&mix, 1), 0.5);
+        assert_eq!(gain_for(&mix, 2), 0.0);
+        assert_eq!(gain_for(&mix, 3), crate::MAX_USER_GAIN);
+        assert_eq!(gain_for(&mix, 4), 0.0);
+        assert_eq!(gain_for(&mix, 5), 1.0);
+        // A UI sound at 100 % output and its own volume 1 plays at 1; output never boosts it past 1.
+        assert_eq!(crate::sound::gain(1.0, 1.0), 1.0);
+        assert_eq!(crate::sound::gain(2.0, 1.0), 1.0);
+        assert_eq!(crate::sound::gain(0.5, 0.4), 0.2);
+    }
+
+    /// One, two or six talkers at default volume: each reaches the mix at its decoded level and the mix is their
+    /// plain sum, with no scaling by the number of talkers.
+    #[test]
+    fn talkers_mix_at_unity_whatever_their_number() {
+        let encode = |frequency: f32| {
+            let mut encoder = Encoder::new(48_000, Channels::Mono, Application::Voip).unwrap();
+            let pcm: Frame = std::array::from_fn(|i| (i as f32 * frequency).sin() * 0.05);
+            let mut encoded = [0; 1275];
+            let length = encoder.encode_float(&pcm, &mut encoded).unwrap();
+            encoded[..length].to_vec()
+        };
+        let decode = |packet: &[u8]| {
+            let mut decoder = Decoder::new(48_000, Channels::Mono).unwrap();
+            let mut pcm = [0.0f32; 960];
+            decoder.decode_float(packet, &mut pcm, false).unwrap();
+            pcm
+        };
+        let frequencies = [0.021, 0.034, 0.047, 0.059, 0.072, 0.088];
+        for count in [1usize, 2, 6] {
+            let mut mixer = Mixer::default();
+            let mut sum = [0.0f32; 960];
+            for (n, frequency) in frequencies.iter().take(count).enumerate() {
+                let packet = encode(*frequency);
+                let ssrc = 11 + n as u32;
+                mixer.announce(n as u64 + 1, ssrc).unwrap();
+                mixer.push(ssrc, 7, 6720, &packet);
+                for (total, sample) in sum.iter_mut().zip(decode(&packet)) {
+                    *total += sample;
+                }
+            }
+            let mixed = mixer.pop().unwrap();
+            assert!(sum.iter().any(|s| s.abs() > 0.01));
+            assert!(
+                sum.iter().all(|s| s.abs() < 1.0),
+                "the sum stays clear of the clamp"
+            );
+            for i in 0..960 {
+                assert!(
+                    (mixed[i] - sum[i]).abs() < 0.0001,
+                    "{count} talkers: sample {i} mixed {} against the sum {}",
+                    mixed[i],
+                    sum[i]
+                );
+            }
+        }
+    }
+
     #[test]
     fn short_and_long_packets_and_a_lost_one_keep_realtime_ticks() {
         for samples in [240usize, 2880] {

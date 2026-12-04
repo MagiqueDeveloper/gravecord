@@ -70,6 +70,7 @@ impl DetectableGame {
                         .unwrap_or(false),
                     arguments: entry["arguments"]
                         .as_str()
+                        .map(str::trim)
                         .filter(|arguments| !arguments.is_empty())
                         .map(str::to_owned),
                 })
@@ -243,7 +244,12 @@ impl RawDetectableGame {
                         os,
                         name: normalize_exe_name(&raw_name),
                         is_launcher: exe.is_launcher.unwrap_or(false),
-                        arguments: exe.arguments.filter(|args| !args.is_empty()),
+                        arguments: exe
+                            .arguments
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|args| !args.is_empty())
+                            .map(str::to_owned),
                     })
                 })
                 .collect(),
@@ -620,14 +626,14 @@ impl Detectables {
                 .any(|(_, pattern)| pattern.is_match(exe_path))
     }
 
-    /// Games whose executables match this path on `os`. Entries that need command-line arguments cannot be told
-    /// apart without the command line, so they are skipped. Longest matched name first, then list order.
-    /// When `exe_path` has no path separators (only bare `szExeFile` from toolhelp), falls back to filename match.
-    fn find<'a>(
+    /// Identifies matching games with optional command-line arguments so `executable.arguments` entries can match
+    /// when a command line was captured while staying unmatched otherwise.
+    fn find_with_cmdline<'a>(
         &'a self,
         exe_path: &str,
         bare_name: &str,
         os: &str,
+        cmdline: Option<&str>,
         index: &Index,
     ) -> Option<Match<'a>> {
         let mut best: Option<Match<'a>> = None;
@@ -637,6 +643,7 @@ impl Detectables {
             file_name(exe_path)
         };
         let allow_bare_fallback = !exe_path.contains('/');
+        let cmdline_lower = cmdline.map(str::to_ascii_lowercase);
         for &(non_game, position) in index.by_file.get(file).into_iter().flatten() {
             let game = if non_game {
                 &self.non_games[position]
@@ -644,8 +651,18 @@ impl Detectables {
                 &self.games[position]
             };
             for executable in &game.executables {
-                if executable.os != os || executable.arguments.is_some() {
+                if executable.os != os {
                     continue;
+                }
+                if let Some(required_args) = executable.arguments.as_deref() {
+                    let trimmed = required_args.trim();
+                    if !trimmed.is_empty()
+                        && !cmdline_lower
+                            .as_deref()
+                            .is_some_and(|cmd| cmd.contains(&trimmed.to_ascii_lowercase()))
+                    {
+                        continue;
+                    }
                 }
                 let matched = ends_with_name(exe_path, &executable.name)
                     || (allow_bare_fallback && file_name(&executable.name) == file);
@@ -677,7 +694,13 @@ impl Detectables {
             } else {
                 file_name(&exe_path).to_owned()
             };
-            let found = self.find(&exe_path, &bare_name, os, index);
+            let found = self.find_with_cmdline(
+                &exe_path,
+                &bare_name,
+                os,
+                process.cmdline.as_deref(),
+                index,
+            );
             let id = found.as_ref().map(|found| found.game.id.clone());
             let name = found
                 .as_ref()
@@ -869,6 +892,7 @@ mod tests {
             pid,
             name: path.rsplit(['\\', '/']).next().unwrap().to_owned(),
             path: path.to_owned(),
+            cmdline: None,
             elevated: false,
         }
     }
@@ -1103,6 +1127,7 @@ mod tests {
                     pid: 12,
                     name: "HytaleLauncher.exe".to_owned(),
                     path: "HytaleLauncher.exe".to_owned(),
+                    cmdline: None,
                     elevated: false,
                 },
             ],
@@ -1183,5 +1208,53 @@ mod tests {
         let b2 = Blocklist::from_bytes(block_raw).unwrap();
         assert_eq!(b2.executables, b1.executables);
         assert_eq!(b2.pattern_sources(), b1.pattern_sources());
+    }
+
+    #[test]
+    fn entries_with_arguments_match_when_command_line_is_present() {
+        let games = json!([
+            {
+                "id": "cs2_arg",
+                "name": "Counter-Strike Mod",
+                "executables": [
+                    {"os": "win32", "name": "hl2.exe", "arguments": "-game cstrike", "is_launcher": false}
+                ],
+                "aliases": []
+            }
+        ]);
+        let list = Detectables {
+            games: DetectableGame::list_from_json(&games),
+            non_games: Vec::new(),
+            overrides: Vec::new(),
+            blocklist: Blocklist::default(),
+        };
+        let without_cmd = Process {
+            pid: 1,
+            name: "hl2.exe".into(),
+            path: r"C:\Games\hl2.exe".into(),
+            cmdline: None,
+            elevated: false,
+        };
+        assert!(list.scan(&[without_cmd], WINDOWS).games.is_empty());
+
+        let wrong_cmd = Process {
+            pid: 2,
+            name: "hl2.exe".into(),
+            path: r"C:\Games\hl2.exe".into(),
+            cmdline: Some(r#""C:\Games\hl2.exe" -game tf"#.into()),
+            elevated: false,
+        };
+        assert!(list.scan(&[wrong_cmd], WINDOWS).games.is_empty());
+
+        let right_cmd = Process {
+            pid: 3,
+            name: "hl2.exe".into(),
+            path: r"C:\Games\hl2.exe".into(),
+            cmdline: Some(r#""C:\Games\hl2.exe" -game cstrike -novid"#.into()),
+            elevated: false,
+        };
+        let matched = list.scan(&[right_cmd], WINDOWS);
+        assert_eq!(matched.games.len(), 1);
+        assert_eq!(matched.games[0].id.as_deref(), Some("cs2_arg"));
     }
 }

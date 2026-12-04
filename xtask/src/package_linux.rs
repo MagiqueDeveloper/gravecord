@@ -1,4 +1,4 @@
-//! `cargo xtask package-linux [--channel nightly] [--allow-dirty] [--arch] [--appimage]`, run on Linux: builds the
+//! `cargo xtask package-linux [--channel nightly] [--allow-dirty] [--arch] [--appimage] [--release]`, run on Linux: builds the
 //! release app and writes `gravecord-dist/linux/gravecord-<version>-x86_64-linux.tar.gz`, a folder holding the
 //! `gravecord` binary, `app/assets` beside it (where the app looks for them), the icon, the desktop entry, the licence
 //! and an install script for the user's own menu.
@@ -11,6 +11,10 @@
 //!   nightly`), and `.manifest`, its update manifest signed with the release key as the Windows setup's is: the app
 //!   replaces itself only with an AppImage that manifest names. AppImage managers read the `.zsync` too.
 //!   `GRAVECORD_APPIMAGE_CONTAINER=none` runs the scripts here instead, for a CI job already in that container.
+//!
+//! - `--release` is `--arch --appimage`: every Linux release file in one run.
+//!
+//! Every run ends by writing `SHA256SUMS` beside the files it made (`sha256sum -c` reads it).
 //!
 //! The source checks are the Windows package's: a clean tree on `integration` or `main`, or `--allow-dirty` for a
 //! local test package, stamped dirty. `--channel nightly` stamps the version and channel as there and writes to
@@ -144,7 +148,7 @@ fn update_repository(repo: &Path) -> Result<String> {
 }
 
 /// The Arch package of the staged build, through the PKGBUILD's prebuilt mode, into `dist`.
-fn arch_package(repo: &Path, dist: &Path, staged: &Path, version: &str) -> Result<()> {
+fn arch_package(repo: &Path, dist: &Path, staged: &Path, version: &str) -> Result<Option<PathBuf>> {
     let work = dist.join("arch");
     std::fs::create_dir_all(&work)?;
     std::fs::copy(repo.join("packaging/arch/PKGBUILD"), work.join("PKGBUILD"))?;
@@ -162,15 +166,12 @@ fn arch_package(repo: &Path, dist: &Path, staged: &Path, version: &str) -> Resul
         .status()
     {
         Ok(status) if status.success() => {
-            println!(
-                "arch: {}",
-                dist.join(format!(
-                    "gravecord-{}-1-x86_64.pkg.tar.zst",
-                    pkgver(version)
-                ))
-                .display()
-            );
-            Ok(())
+            let package = dist.join(format!(
+                "gravecord-{}-1-x86_64.pkg.tar.zst",
+                pkgver(version)
+            ));
+            println!("arch: {}", package.display());
+            Ok(Some(package))
         }
         Ok(_) => bail!("makepkg failed"),
         Err(_) => {
@@ -180,7 +181,7 @@ fn arch_package(repo: &Path, dist: &Path, staged: &Path, version: &str) -> Resul
                 pkgver(version),
                 work.display()
             );
-            Ok(())
+            Ok(None)
         }
     }
 }
@@ -226,7 +227,7 @@ fn appimage(
     version: &str,
     nightly: bool,
     key: &ed25519_dalek::SigningKey,
-) -> Result<()> {
+) -> Result<Vec<PathBuf>> {
     let name = format!("gravecord-{version}-x86_64.AppImage");
     // quick-sharun takes the output folder's AppImage as the one it made: an older one there would be taken instead.
     for entry in std::fs::read_dir(dist)?.flatten() {
@@ -308,7 +309,35 @@ fn appimage(
         signed_manifest(version, channel, &name, &image, key),
     )?;
     println!("appimage: {}", dist.join(&name).display());
-    Ok(())
+    let mut made = vec![dist.join(&name), dist.join(format!("{name}.manifest"))];
+    let zsync = dist.join(format!("{name}.zsync"));
+    if zsync.is_file() {
+        made.push(zsync);
+    } else {
+        bail!("the AppImage has no {name}.zsync: the updater needs it");
+    }
+    Ok(made)
+}
+
+/// Writes `SHA256SUMS` in `dist` for `files` (all inside it), in the format `sha256sum -c` reads.
+fn write_checksums(dist: &Path, files: &[PathBuf]) -> Result<PathBuf> {
+    use sha2::{Digest, Sha256};
+    let mut text = String::new();
+    for file in files {
+        let name = file
+            .strip_prefix(dist)
+            .unwrap_or(file)
+            .to_string_lossy()
+            .replace(std::path::MAIN_SEPARATOR, "/");
+        let digest =
+            Sha256::digest(std::fs::read(file).with_context(|| format!("reading {name}"))?);
+        text.push_str(&format!("{}  {name}\n", package::hex(&digest)));
+    }
+    let path = dist.join("SHA256SUMS");
+    std::fs::write(&path, &text)?;
+    print!("{text}");
+    println!("checksums: {}", path.display());
+    Ok(path)
 }
 
 pub fn run_args(repo: &Path, args: &[&str]) -> Result<()> {
@@ -322,13 +351,17 @@ pub fn run_args(repo: &Path, args: &[&str]) -> Result<()> {
             "--allow-dirty" => allow_dirty = true,
             "--arch" => arch = true,
             "--appimage" => make_appimage = true,
+            "--release" => {
+                arch = true;
+                make_appimage = true;
+            }
             "--channel" => match args.next() {
                 Some(&"nightly") => nightly = true,
                 other => bail!("unknown channel {other:?}: only nightly"),
             },
             other => bail!(
                 "unknown argument {other}: cargo xtask package-linux [--channel nightly] [--allow-dirty] [--arch] \
-                 [--appimage]"
+                 [--appimage] [--release]"
             ),
         }
     }
@@ -411,12 +444,14 @@ pub fn run_args(repo: &Path, args: &[&str]) -> Result<()> {
         std::fs::metadata(&archive)?.len() as f64 / 1048576.0,
         std::fs::metadata(&binary)?.len() as f64 / 1048576.0,
     );
+    let mut files = vec![archive];
     if arch {
-        arch_package(repo, &dist, &staged, &version)?;
+        files.extend(arch_package(repo, &dist, &staged, &version)?);
     }
     if let Some(key) = &key {
-        appimage(repo, &dist, &staged, &version, nightly, key)?;
+        files.extend(appimage(repo, &dist, &staged, &version, nightly, key)?);
     }
+    write_checksums(&dist, &files)?;
     Ok(())
 }
 
@@ -502,6 +537,22 @@ mod tests {
             manifest["package"]["sha256"],
             package::hex(&<sha2::Sha256 as sha2::Digest>::digest(b"elf"))
         );
+    }
+
+    #[test]
+    fn the_checksums_file_is_read_by_sha256sum() {
+        let root = std::env::temp_dir().join(format!("gravecord-sums-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("a.bin"), b"abc").unwrap();
+        std::fs::write(root.join("b.bin"), b"").unwrap();
+        let path = write_checksums(&root, &[root.join("a.bin"), root.join("b.bin")]).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(path).unwrap(),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad  a.bin\n\
+             e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  b.bin\n"
+        );
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

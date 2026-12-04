@@ -15,6 +15,7 @@ sim = []
 [dependencies]
 openh264.workspace = true
 rav1d.workspace = true
+rtrb.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
 zune-jpeg = "0.5"
@@ -33,7 +34,9 @@ windows = { version = "0.62", features = [
     "Security_Authorization_AppCapabilityAccess",
     "System",
     "Win32_Foundation",
+    "Win32_Devices_Display",
     "Win32_Graphics_Direct3D",
+    "Win32_Graphics_Direct3D_Fxc",
     "Win32_Graphics_Direct3D11",
     "Win32_Graphics_Dwm",
     "Win32_Graphics_Dxgi",

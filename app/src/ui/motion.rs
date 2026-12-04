@@ -606,6 +606,9 @@ struct Motion {
     active: bool,
     /// The views that asked for another frame in their last render, and the view being built.
     active_views: std::collections::HashSet<gpui::EntityId>,
+    /// The views that asked for another frame for something they alone draw (`keep_animating_here`): the main view
+    /// is then redrawn without its regions.
+    local_views: std::collections::HashSet<gpui::EntityId>,
     views: HashMap<gpui::EntityId, ViewFrames>,
     view: Option<gpui::EntityId>,
     reduced: bool,
@@ -663,6 +666,21 @@ impl Motion {
         }
     }
 
+    /// As `mark_active`, for something drawn entirely by the view being built.
+    fn mark_local(&mut self) {
+        match self.view {
+            Some(view) => {
+                self.local_views.insert(view);
+            }
+            None => self.active = true,
+        }
+    }
+
+    /// Whether `view` asked for another frame, for any reason.
+    fn wants_frame(&self, view: gpui::EntityId) -> bool {
+        self.active_views.contains(&view) || self.local_views.contains(&view)
+    }
+
     /// The draw a value must have been read in, at the latest, to count as shown in the previous render of the view
     /// being built (a value that was not is mounting again).
     fn gap_floor(&self) -> u64 {
@@ -687,6 +705,7 @@ pub fn begin_view(view: gpui::EntityId) {
             },
         );
         motion.active_views.remove(&view);
+        motion.local_views.remove(&view);
         motion.view = Some(view);
     });
 }
@@ -695,7 +714,14 @@ pub fn begin_view(view: gpui::EntityId) {
 /// known is moving (the capture harness notifies them when it draws by hand).
 #[cfg(feature = "capture")]
 pub fn animating_views() -> (Vec<gpui::EntityId>, bool) {
-    with(|motion| (motion.active_views.iter().copied().collect(), motion.active))
+    with(|motion| {
+        let views = motion
+            .active_views
+            .union(&motion.local_views)
+            .copied()
+            .collect();
+        (views, motion.active)
+    })
 }
 
 /// The reads that follow belong to `view` (its rows are built after its render ended).
@@ -800,7 +826,9 @@ pub fn frames_requested() -> u64 {
 
 /// Whether anything read this frame is still moving (what the driver acts on).
 pub fn is_active() -> bool {
-    with(|motion| motion.active || !motion.active_views.is_empty())
+    with(|motion| {
+        motion.active || !motion.active_views.is_empty() || !motion.local_views.is_empty()
+    })
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -1437,6 +1465,12 @@ pub fn keep_animating() {
     with(|motion| motion.mark_active());
 }
 
+/// As [`keep_animating`], for a looping animation that the view being built draws by itself and that changes
+/// nothing another view reads (the typing dots). In the main view this redraws the main view alone, not every region.
+pub fn keep_animating_here() {
+    with(|motion| motion.mark_local());
+}
+
 /// The typing indicator's dot, `typing-dot-pulse_U9Tvvz` (stylesheet of `.dot_U9Tvvz`): 1.2 s, `steps(12)` between
 /// keyframes, `infinite`, the dots delayed by -1.2 s, -1.05 s and -0.9 s. Keyframes: opacity .32 and scale .8 at
 /// 0%, 50% and 100%, opacity 1 and scale 1 at 25%. Reduced motion slows it to 2.4 s with `steps(24)`. A window
@@ -1452,7 +1486,7 @@ pub fn typing_dot(index: usize, window_active: bool) -> (f32, f32) {
     };
     let time = now() + period - stagger * index as f64;
     let phase = (time % period) / period;
-    keep_animating();
+    keep_animating_here();
     let (from, to, start, end) = if phase < 0.25 {
         ((0.32, 0.8), (1., 1.), 0., 0.25)
     } else if phase < 0.5 {
@@ -2022,20 +2056,28 @@ pub fn driver() -> AnyElement {
             |_, _, window, _| {
                 ghosts_step(window);
                 let root = window.current_view();
-                let (want, everywhere) = with(|motion| {
-                    let live = motion.frozen.is_none();
-                    let everywhere = motion.active && live;
-                    let want = (everywhere || motion.active_views.contains(&root)) && live;
-                    if want {
+                let wake = with(|motion| {
+                    let wake = root_wake(
+                        motion.frozen.is_none(),
+                        motion.active,
+                        motion.active_views.contains(&root),
+                        motion.local_views.contains(&root),
+                    );
+                    if wake != RootWake::None {
                         motion.requested += 1;
                     }
-                    (want, everywhere)
+                    wake
                 });
-                if want {
-                    window.request_animation_frame();
-                }
-                if everywhere {
-                    window.on_next_frame(|_, cx| super::regions::notify_all(cx));
+                match wake {
+                    RootWake::None => {}
+                    // Only the main view's own drawing moves: its regions keep their frames.
+                    RootWake::Main => window.on_next_frame(|_, cx| super::regions::wake_main(cx)),
+                    // The main view's notify redraws every region (they observe it).
+                    RootWake::Root => window.request_animation_frame(),
+                    RootWake::Everywhere => {
+                        window.request_animation_frame();
+                        window.on_next_frame(|_, cx| super::regions::notify_all(cx));
+                    }
                 }
             },
         )
@@ -2046,6 +2088,33 @@ pub fn driver() -> AnyElement {
     .into_any_element()
 }
 
+/// What the main view's driver asks for after a frame.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RootWake {
+    /// Nothing moves.
+    None,
+    /// Only what the main view draws by itself moves: the main view alone.
+    Main,
+    /// Something the main view prepares for its regions moves: the main view and every region.
+    Root,
+    /// Something drawn where no view was known moves: every view.
+    Everywhere,
+}
+
+fn root_wake(live: bool, everywhere: bool, root_active: bool, root_local: bool) -> RootWake {
+    if !live {
+        RootWake::None
+    } else if everywhere {
+        RootWake::Everywhere
+    } else if root_active {
+        RootWake::Root
+    } else if root_local {
+        RootWake::Main
+    } else {
+        RootWake::None
+    }
+}
+
 /// The driver of a region: after the region is laid out it asks for the region's next frame if something in it
 /// moves. A region that does not move is not asked for, and its previous frame is reused.
 pub fn region_driver() -> AnyElement {
@@ -2054,7 +2123,7 @@ pub fn region_driver() -> AnyElement {
         |_, _, window, _| {
             let view = window.current_view();
             let want = with(|motion| {
-                let want = motion.active_views.contains(&view) && motion.frozen.is_none();
+                let want = motion.wants_frame(view) && motion.frozen.is_none();
                 if want {
                     motion.requested += 1;
                 }

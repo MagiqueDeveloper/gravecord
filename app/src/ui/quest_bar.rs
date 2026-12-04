@@ -431,7 +431,11 @@ impl Root {
                                 .items_center()
                                 .justify_center()
                                 .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.quest_enroll_local(&enroll_id, cx);
+                                    this.send_quest_enroll(
+                                        &enroll_id,
+                                        super::quest_menu::QuestSurface::QuestBar,
+                                        cx,
+                                    );
                                 }))
                                 .child(
                                     text(13., 16., 600., "--control-primary-text-default")

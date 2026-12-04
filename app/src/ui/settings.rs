@@ -57,6 +57,7 @@ mod voice;
 pub(in crate::ui) mod voice_camera;
 pub(super) use actions::State as ActionsState;
 pub(super) use clips::ClipsState;
+pub(super) use keybinds::Source as KeybindSource;
 pub(super) use voice::{Profile, VoiceState, set_soundboard_volume, soundboard_volume};
 
 use super::motion::Transitions as _;
@@ -375,6 +376,11 @@ pub(super) struct Open {
     /// Opened by a link or by opening settings: the open page's subnav is drawn at its height at once (it mounts
     /// with `height: auto`, module 276530) and the sidebar is put at it without gliding.
     linked: bool,
+    /// The Accessibility preview's own scroller.
+    preview_scroll: ScrollHandle,
+    /// When the preview's messages were made, and with which `renderReactions`: `createMessage` stamps them when the
+    /// decoration mounts and again when that setting changes (`useMemo` on it).
+    preview_made: Cell<Option<(i64, bool)>>,
 }
 
 /// How the sidebar brings the open page's subnav into view once it has its height.
@@ -400,6 +406,8 @@ impl Open {
             content_spring: Rc::default(),
             spy: Rc::default(),
             linked: true,
+            preview_scroll: ScrollHandle::new(),
+            preview_made: Cell::new(None),
         }
     }
 
@@ -417,6 +425,20 @@ impl Open {
             content_spring: Rc::default(),
             spy: Rc::default(),
             linked: false,
+            preview_scroll: ScrollHandle::new(),
+            preview_made: Cell::new(None),
+        }
+    }
+
+    /// The Accessibility preview's message time (see `preview_made`).
+    fn preview_stamp(&self, reactions: bool) -> i64 {
+        match self.preview_made.get() {
+            Some((stamp, made_with)) if made_with == reactions => stamp,
+            _ => {
+                let stamp = chrono::Utc::now().timestamp();
+                self.preview_made.set(Some((stamp, reactions)));
+                stamp
+            }
         }
     }
 }
@@ -1146,6 +1168,11 @@ impl Root {
             self.request_image(key.to_owned(), url.to_owned());
         }
         for (key, url) in preview::requests() {
+            self.request_image(key, url);
+        }
+        // The preview's author is the current user.
+        if let Some(user) = self.stores.current_user.clone() {
+            let (key, url) = avatar_source(&user);
             self.request_image(key, url);
         }
         // The Language select's flags (module 172471).
@@ -1968,7 +1995,7 @@ impl Root {
             .map(|open| (open.nav.clone(), open.nav_spring.clone()))
             .unwrap_or_default();
         let shadow = nav_scroll.offset().y < px(-12.);
-        let base: gpui::Hsla = color("--background-base-lower").into();
+        let base: gpui::Hsla = client_theme::solid("--background-base-lower").into();
         let profile_card = self.settings_profile(cx);
         let query = self.settings_query(cx);
         // The search keeps the items whose panel matches, and the section labels above them (module 122088).
@@ -2027,7 +2054,7 @@ impl Root {
             .pl(px(12.))
             .border_r_1()
             .border_color(color("--border-muted"))
-            .bg(color("--background-base-lower"))
+            .bg(client_theme::solid("--background-base-lower"))
             .flex()
             .flex_col()
             .child(
@@ -2304,6 +2331,153 @@ impl Root {
         let standing = self.standing();
         let (tile_icon, tile_tint, tile_background) = account_nested::tile_look(standing);
         let root = cx.weak_entity();
+        let age_group = self.stores.account.age_group();
+        let notice_eligible = self.stores.account.age_group_notice_eligible();
+        let reactive_check = self.stores.account.age_group_reactive_check();
+        let notice_parts: &[(&str, bool)] = match age_group {
+            dc_state::AccountAgeGroup::Adult => &[
+                (
+                    "Age groups determine if you can access content and settings meant for adults. You\u{2019}re in the adult age group (18+), so nothing changes for you. ",
+                    false,
+                ),
+                ("Learn more on our blog", true),
+            ],
+            dc_state::AccountAgeGroup::Teen | dc_state::AccountAgeGroup::Unverified => &[
+                (
+                    "Age groups determine if you can access content and settings meant for adults. Otherwise, Discord works the same. See your age group below and ",
+                    false,
+                ),
+                ("learn more on our blog", true),
+                (".", false),
+            ],
+        };
+        let age_description: &[(&str, bool)] = match age_group {
+            dc_state::AccountAgeGroup::Adult => &[
+                ("You\u{2019}re in the adult age group (18+) and have access to ", false),
+                ("age-restricted content, spaces, and settings", true),
+                (".", false),
+            ],
+            dc_state::AccountAgeGroup::Teen => &[
+                (
+                    "You\u{2019}re in the teen age group (13-17), so you have additional protections and ",
+                    false,
+                ),
+                ("content and settings", true),
+                (
+                    " meant for adults aren\u{2019}t available. If your age group isn\u{2019}t correct, you can ",
+                    false,
+                ),
+                ("confirm you\u{2019}re an adult", true),
+                (".", false),
+            ],
+            dc_state::AccountAgeGroup::Unverified => &[
+                ("Your age group hasn\u{2019}t been confirmed yet, so ", false),
+                ("some content and settings", true),
+                (
+                    " meant for adults aren\u{2019}t available until you ",
+                    false,
+                ),
+                ("confirm you\u{2019}re an adult", true),
+                (".", false),
+            ],
+        };
+        let age_icon = if age_group == dc_state::AccountAgeGroup::Adult {
+            "pm_account"
+        } else {
+            "settings_age_group"
+        };
+        let age_trailing = match age_group {
+            dc_state::AccountAgeGroup::Adult if !reactive_check => div()
+                .flex()
+                .items_center()
+                .gap(px(16.))
+                .child(value(dc_intl::tr("Adult"))),
+            dc_state::AccountAgeGroup::Adult => div()
+                .flex()
+                .items_center()
+                .gap(px(16.))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(4.))
+                        .child(value(dc_intl::tr("Adult")))
+                        .child(value("\u{2022}"))
+                        .child(described_linked(
+                            "account-age-assigned-text".into(),
+                            &[("Assigned by Discord. ", false), ("Learn more", true)],
+                            "--text-subtle",
+                            Box::new({
+                                let root = root.clone();
+                                move |_, cx| {
+                                    let _ = root.update(cx, |this, cx| {
+                                        this.settings_open_url(
+                                            super::age_verification_modal::AGE_VERIFY_LEARN_MORE_URL,
+                                            cx,
+                                        );
+                                    });
+                                }
+                            }),
+                        )),
+                )
+                .child(
+                    div()
+                        .id("settings-age-wrap")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.open_age_verification_modal(
+                                super::age_verification_modal::AgeVerificationEntryPoint::Default,
+                                cx,
+                            );
+                        }))
+                        .child(button(
+                            "settings-age",
+                            dc_intl::tr("Edit"),
+                            ButtonKind::Secondary,
+                        )),
+                ),
+            dc_state::AccountAgeGroup::Teen => div()
+                .flex()
+                .items_center()
+                .gap(px(16.))
+                .child(value(dc_intl::tr("Teen")))
+                .when(reactive_check, |row| {
+                    row.child(
+                        div()
+                            .id("settings-age-wrap")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.open_age_verification_modal(
+                                    super::age_verification_modal::AgeVerificationEntryPoint::Default,
+                                    cx,
+                                );
+                            }))
+                            .child(button(
+                                "settings-age",
+                                dc_intl::tr("Confirm Age"),
+                                ButtonKind::Secondary,
+                            )),
+                    )
+                }),
+            dc_state::AccountAgeGroup::Unverified => div()
+                .flex()
+                .items_center()
+                .gap(px(16.))
+                .child(value(dc_intl::tr("Unconfirmed")))
+                .child(
+                    div()
+                        .id("settings-age-wrap")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.open_age_verification_modal(
+                                super::age_verification_modal::AgeVerificationEntryPoint::Default,
+                                cx,
+                            );
+                        }))
+                        .child(button(
+                            "settings-age",
+                            dc_intl::tr("Confirm Age"),
+                            ButtonKind::Secondary,
+                        )),
+                ),
+        };
         let status = div()
             .flex()
             .flex_col()
@@ -2341,14 +2515,10 @@ impl Root {
                     .flex()
                     .flex_col()
                     .gap(px(8.))
-                    .children((!self.stores.content_dismissed(AGE_NOTICE_CONTENT)).then(|| {
+                    .children((notice_eligible && !self.stores.content_dismissed(AGE_NOTICE_CONTENT)).then(|| {
                         info_notice(
                             "account-age-notice",
-                            &[
-                                ("Age groups determine if you can access content and settings meant for adults. Otherwise, Discord works the same. See your age group below and ", false),
-                                ("learn more on our blog", true),
-                                (".", false),
-                            ],
+                            notice_parts,
                             Some(Box::new({
                                 let root = root.clone();
                                 move |_, cx| {
@@ -2365,48 +2535,42 @@ impl Root {
                     }))
                     .child(
                         Row::new(dc_intl::tr("Age Group"))
-                            .badge_if(!ACCOUNT_STATUS_SEEN.load(Ordering::Relaxed))
+                            .badge_if(notice_eligible && !ACCOUNT_STATUS_SEEN.load(Ordering::Relaxed))
                             .leading(tile(
-                                "settings_age_group",
+                                age_icon,
                                 "--background-mod-subtle",
                                 "--icon-strong",
                             ))
-                            // `W0/7DD` with `handleOnAgeGatedContentHook: _J`; the second link is
-                            // `handleOnConfirmAgeHook` (age verification itself), not built.
                             .description(described_linked(
                                 "account-age-group-text".into(),
-                                &[
-                                    ("Your age group hasn\u{2019}t been confirmed yet, so ", false),
-                                    ("some content and settings", true),
-                                    (" meant for adults aren\u{2019}t available until you ", false),
-                                    ("confirm you\u{2019}re an adult", true),
-                                    (".", false),
-                                ],
+                                age_description,
                                 "--text-subtle",
                                 Box::new({
                                     let root = root.clone();
                                     move |index, cx| {
-                                        if index == 0 {
-                                            let _ = root.update(cx, |this, cx| {
-                                                let url = this.age_gated_article_url();
-                                                this.settings_open_url(&url, cx);
-                                            });
-                                        }
+                                        let _ = root.update(cx, |this, cx| {
+                                            if index == 0 {
+                                                if age_group == dc_state::AccountAgeGroup::Unverified
+                                                {
+                                                    let url = this.age_gated_article_url();
+                                                    this.settings_open_url(&url, cx);
+                                                } else {
+                                                    this.settings_open_url(
+                                                        super::age_verification_modal::AGE_VERIFY_LEARN_MORE_URL,
+                                                        cx,
+                                                    );
+                                                }
+                                            } else if index == 1 {
+                                                this.open_age_verification_modal(
+                                                    super::age_verification_modal::AgeVerificationEntryPoint::Default,
+                                                    cx,
+                                                );
+                                            }
+                                        });
                                     }
                                 }),
                             ))
-                            .trailing(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(16.))
-                                    .child(value(dc_intl::tr("Unconfirmed")))
-                                    .child(button(
-                                        "settings-age",
-                                        dc_intl::tr("Confirm Age"),
-                                        ButtonKind::Secondary,
-                                    )),
-                            )
+                            .trailing(age_trailing)
                             .render(),
                     )
                     .child(
@@ -2731,6 +2895,8 @@ impl Root {
                     },
                     if page == Page::Account {
                         ACCOUNT_SCROLL_MARGIN
+                    } else if page == Page::Accessibility {
+                        self.accessibility_scroll_margin(window)
                     } else {
                         0.
                     },

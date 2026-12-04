@@ -1850,6 +1850,26 @@ impl Root {
         )
     }
 
+    pub(in crate::ui) fn game_shop_popover_active(&self) -> bool {
+        let Some(pop) = self.shop.game_shop_popover.as_ref() else {
+            return false;
+        };
+        !(self.guild.is_some_and(|g| g != pop.guild_id)
+            || self.member_view.is_some()
+            || self.join_request_modal.is_some()
+            || self.template_accept.is_some()
+            || self.shop_checkout_review_modal.is_some()
+            || self.shop.open)
+    }
+
+    pub(in crate::ui) fn prune_game_shop_popover(&mut self) {
+        if let Some(pop) = self.shop.game_shop_popover.as_ref()
+            && (self.guild.is_none_or(|g| g != pop.guild_id) || self.shop.open)
+        {
+            self.shop.game_shop_popover = None;
+        }
+    }
+
     /// Module 849134 (`SocialLayerStorefrontPopover`): floating purple-gradient coachmark anchored
     /// to the guild sidebar's `"Game Shop"` row (`size="lg"`, `gradientColor="purple"`, `NEW` badge,
     /// `6/4` graphic preview `ulQB+t`, and `"Check it out"` `RzWDqY` CTA).
@@ -1858,13 +1878,7 @@ impl Root {
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
         let pop = self.shop.game_shop_popover.as_ref()?;
-        if self.guild.is_some_and(|g| g != pop.guild_id)
-            || self.member_view.is_some()
-            || self.join_request_modal.is_some()
-            || self.template_accept.is_some()
-            || self.shop_checkout_review_modal.is_some()
-            || self.shop.open
-        {
+        if !self.game_shop_popover_active() {
             return None;
         }
         let app_id = pop.app_id.clone();

@@ -2342,6 +2342,14 @@ impl PrivateChannel {
 /// `T` in module 741961: how long a typing notice lasts.
 pub const TYPING_DURATION: Duration = Duration::from_secs(10);
 
+/// Age group derived from `user.age_verification_status` (modules `155718.Tk`, `36149`, `506775`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AccountAgeGroup {
+    Adult,
+    Teen,
+    Unverified,
+}
+
 /// The private half of the READY user, which only the account settings show.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Account {
@@ -2359,8 +2367,19 @@ pub struct Account {
 }
 
 impl Account {
+    /// Module `155718.Tk`: age verification status values.
+    pub const AGE_STATUS_UNVERIFIED: u64 = 1;
+    pub const AGE_STATUS_VERIFIED_TEEN: u64 = 2;
+    pub const AGE_STATUS_VERIFIED_ADULT: u64 = 3;
+    pub const AGE_STATUS_INFERRED_ADULT: u64 = 4;
+    pub const AGE_STATUS_INFERRED_TEEN: u64 = 5;
+    pub const AGE_STATUS_CLIENT_ONLY_PENDING: u64 = 99_999;
+
+    /// `687123.t`: regional `age_gated_features` bitmask flags.
+    pub const AGE_GATE_REACTIVE_CHECK: u64 = 64;
     /// `687123.t.STAGE_SPEAKING` (bit 7 of `READY.age_gated_features`).
     pub const AGE_GATE_STAGE_SPEAKING: u64 = 128;
+    pub const AGE_GATE_NOTICE: u64 = 512;
 
     fn from_value(value: &Value) -> Self {
         Self {
@@ -2377,12 +2396,63 @@ impl Account {
 
     /// Module `36149.uE` (`VERIFIED_ADULT = 3`, `INFERRED_ADULT = 4`).
     pub fn is_verified_or_inferred_adult(&self) -> bool {
-        matches!(self.age_verification_status, Some(3 | 4))
+        matches!(
+            self.age_verification_status,
+            Some(Self::AGE_STATUS_VERIFIED_ADULT | Self::AGE_STATUS_INFERRED_ADULT)
+        )
     }
 
-    /// Module `36149.b8` (not `UNVERIFIED = 1` / `CLIENT_ONLY_PENDING = 5`).
+    /// Module `36149.yM` (`VERIFIED_TEEN = 2`, `INFERRED_TEEN = 5`).
+    pub fn is_verified_or_inferred_teen(&self) -> bool {
+        matches!(
+            self.age_verification_status,
+            Some(Self::AGE_STATUS_VERIFIED_TEEN | Self::AGE_STATUS_INFERRED_TEEN)
+        )
+    }
+
+    /// True when the account completed explicit verification (`VERIFIED_TEEN` or `VERIFIED_ADULT`).
+    pub fn is_verified_age_group(&self) -> bool {
+        matches!(
+            self.age_verification_status,
+            Some(Self::AGE_STATUS_VERIFIED_TEEN | Self::AGE_STATUS_VERIFIED_ADULT)
+        )
+    }
+
+    /// Module `36149.b8` (not `UNVERIFIED = 1` / `CLIENT_ONLY_PENDING = 99999`).
     pub fn has_completed_or_inferred_age_status(&self) -> bool {
-        matches!(self.age_verification_status, Some(2 | 3 | 4 | 6))
+        !matches!(
+            self.age_verification_status,
+            Some(Self::AGE_STATUS_UNVERIFIED | Self::AGE_STATUS_CLIENT_ONLY_PENDING)
+        )
+    }
+
+    /// Module `506775.ZP`: maps `age_verification_status` to `Adult`, `Teen`, or `Unverified`.
+    pub fn age_group(&self) -> AccountAgeGroup {
+        if self.is_verified_or_inferred_teen() {
+            AccountAgeGroup::Teen
+        } else if self.has_completed_or_inferred_age_status() {
+            AccountAgeGroup::Adult
+        } else {
+            AccountAgeGroup::Unverified
+        }
+    }
+
+    /// Module `766586.LH`/`Wt`: notice & settings NEW badge eligibility.
+    pub fn age_group_notice_eligible(&self) -> bool {
+        (self.age_gated_features & Self::AGE_GATE_NOTICE) != 0
+            && self.age_verification_status.is_some_and(|status| {
+                status != Self::AGE_STATUS_VERIFIED_ADULT
+                    && status != Self::AGE_STATUS_VERIFIED_TEEN
+            })
+    }
+
+    /// Module `36149.Y2`: true when `REACTIVE_CHECK` is gated and age group was inferred (`4` or `5`).
+    pub fn age_group_reactive_check(&self) -> bool {
+        (self.age_gated_features & Self::AGE_GATE_REACTIVE_CHECK) != 0
+            && matches!(
+                self.age_verification_status,
+                Some(Self::AGE_STATUS_INFERRED_ADULT | Self::AGE_STATUS_INFERRED_TEEN)
+            )
     }
 
     /// Module `418208.Vv`: true when `STAGE_SPEAKING` is age-gated and the user is not a confirmed adult.
@@ -7488,5 +7558,70 @@ mod tests {
         );
         assert!(!stores.lurking_guilds.contains(&20));
         assert!(stores.folders.flattened().contains(&20));
+    }
+
+    #[test]
+    fn account_age_group_follows_discord_status_enum() {
+        let with_status = |status: Option<u64>, features: u64| Account {
+            age_verification_status: status,
+            age_gated_features: features,
+            ..Account::default()
+        };
+
+        assert_eq!(with_status(None, 0).age_group(), AccountAgeGroup::Adult);
+        assert!(with_status(None, 0).has_completed_or_inferred_age_status());
+        assert!(!with_status(None, Account::AGE_GATE_NOTICE).age_group_notice_eligible());
+
+        for status in [
+            Account::AGE_STATUS_UNVERIFIED,
+            Account::AGE_STATUS_CLIENT_ONLY_PENDING,
+        ] {
+            let acc = with_status(Some(status), Account::AGE_GATE_NOTICE);
+            assert_eq!(acc.age_group(), AccountAgeGroup::Unverified);
+            assert!(!acc.has_completed_or_inferred_age_status());
+            assert!(!acc.is_verified_age_group());
+            assert!(acc.age_group_notice_eligible());
+            assert!(!acc.age_group_reactive_check());
+        }
+
+        let v_teen = with_status(
+            Some(Account::AGE_STATUS_VERIFIED_TEEN),
+            Account::AGE_GATE_NOTICE | Account::AGE_GATE_REACTIVE_CHECK,
+        );
+        assert_eq!(v_teen.age_group(), AccountAgeGroup::Teen);
+        assert!(v_teen.is_verified_or_inferred_teen());
+        assert!(v_teen.is_verified_age_group());
+        assert!(!v_teen.age_group_notice_eligible());
+        assert!(!v_teen.age_group_reactive_check());
+
+        let i_teen = with_status(
+            Some(Account::AGE_STATUS_INFERRED_TEEN),
+            Account::AGE_GATE_NOTICE | Account::AGE_GATE_REACTIVE_CHECK,
+        );
+        assert_eq!(i_teen.age_group(), AccountAgeGroup::Teen);
+        assert!(i_teen.is_verified_or_inferred_teen());
+        assert!(!i_teen.is_verified_age_group());
+        assert!(i_teen.age_group_notice_eligible());
+        assert!(i_teen.age_group_reactive_check());
+
+        let v_adult = with_status(
+            Some(Account::AGE_STATUS_VERIFIED_ADULT),
+            Account::AGE_GATE_NOTICE | Account::AGE_GATE_REACTIVE_CHECK,
+        );
+        assert_eq!(v_adult.age_group(), AccountAgeGroup::Adult);
+        assert!(v_adult.is_verified_or_inferred_adult());
+        assert!(v_adult.is_verified_age_group());
+        assert!(!v_adult.age_group_notice_eligible());
+        assert!(!v_adult.age_group_reactive_check());
+
+        let i_adult = with_status(
+            Some(Account::AGE_STATUS_INFERRED_ADULT),
+            Account::AGE_GATE_NOTICE | Account::AGE_GATE_REACTIVE_CHECK,
+        );
+        assert_eq!(i_adult.age_group(), AccountAgeGroup::Adult);
+        assert!(i_adult.is_verified_or_inferred_adult());
+        assert!(!i_adult.is_verified_age_group());
+        assert!(i_adult.age_group_notice_eligible());
+        assert!(i_adult.age_group_reactive_check());
     }
 }

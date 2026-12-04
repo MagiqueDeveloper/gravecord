@@ -873,6 +873,7 @@ impl Root {
                                 move |this, _, _, cx| {
                                     if index < this.pending_files.len() {
                                         this.pending_files.remove(index);
+                                        this.on_pending_file_removed(index);
                                     }
                                     cx.notify();
                                 },

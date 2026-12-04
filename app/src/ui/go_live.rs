@@ -495,10 +495,16 @@ pub(super) fn settings_for(
 /// `eA` renames the native screen names: "Entire screen" and "Screen N".
 fn screen_name(name: &str) -> String {
     if name == "Entire screen" {
-        return dc_intl::tr("Entire Screen").to_owned();
+        return dc_intl::t("R4wpLN").to_owned();
     }
-    match name.strip_prefix("Screen ").map(str::parse::<u32>) {
-        Some(Ok(index)) => format!("Screen {index}"),
+    // `/^Screen \d+$/`, then `y/R7n4` ("Screen {index}", "Ekran {index}") with `parseInt` of the number.
+    match name.strip_prefix("Screen ") {
+        Some(digits) if !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()) => {
+            match digits.parse::<u32>() {
+                Ok(index) => dc_intl::t!("y/R7n4", index = index),
+                Err(_) => name.to_owned(),
+            }
+        }
         _ => name.to_owned(),
     }
 }
@@ -4084,8 +4090,11 @@ mod tests {
 
     #[test]
     fn native_screen_names_read_like_the_official() {
-        assert_eq!(screen_name("Entire screen"), "Entire Screen");
-        assert_eq!(screen_name("Screen 2"), "Screen 2");
+        assert_eq!(screen_name("Entire screen"), dc_intl::t("R4wpLN"));
+        assert_eq!(screen_name("Screen 2"), dc_intl::t!("y/R7n4", index = 2u32));
+        assert!(screen_name("Screen 2").contains('2'));
+        assert_eq!(screen_name("Screen 2b"), "Screen 2b");
+        assert_eq!(screen_name("Screen "), "Screen ");
         assert_eq!(screen_name("Something"), "Something");
     }
 

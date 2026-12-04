@@ -317,7 +317,7 @@ fn toast_view(
                     ),
             ),
     )
-    .with_priority(3)
+    .with_priority(110)
     .into_any_element()
 }
 

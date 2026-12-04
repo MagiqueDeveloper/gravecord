@@ -22,7 +22,8 @@ use gpui::{
     prelude::*, px,
 };
 use serde_json::{Value, json};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
+use std::time::{Duration, Instant};
 
 pub(in crate::ui) const CUSTOM: &str = "custom_keybinds_setting";
 pub(in crate::ui) const DEFAULT: &str = "default_keybinds_setting";
@@ -391,6 +392,91 @@ fn registered(keybind: &Keybind) -> bool {
         && effect_possible(&keybind.action)
 }
 
+/// Where a keybind's down or up was seen: the system-wide hook, or the keys of the focused window.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(in crate::ui) enum Source {
+    Hook,
+    Window,
+}
+
+/// How long after one source ended a press a down from the other source is taken for the same press. The hook's
+/// reports reach the view through the update queue, the window's through its key messages; a busy frame can hand
+/// over the hook's down and up before the window's down of the same press.
+const HANDOFF: Duration = Duration::from_millis(250);
+
+/// Who owns the keybind's press now, and which source ended the last one and when.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Press {
+    owner: Option<Source>,
+    released: Option<(Source, Instant)>,
+}
+
+/// One press of a keybind can be reported by both the hook and, while the window is focused, the window's own keys.
+/// Whichever reports the down first owns the press: only its down and its up act, so the press acts once even when
+/// one of the two never reports it. A down from one source shortly after the other ended a press ([`HANDOFF`]) is that
+/// same press arriving late, and does nothing. Returns whether the event acts and the keybind's state afterwards.
+fn claim(press: Press, source: Source, down: bool, now: Instant) -> (bool, Press) {
+    if down {
+        let late = press
+            .released
+            .is_some_and(|(by, at)| by != source && now.saturating_duration_since(at) < HANDOFF);
+        if press.owner.is_some() || late {
+            return (false, press);
+        }
+        return (
+            true,
+            Press {
+                owner: Some(source),
+                ..press
+            },
+        );
+    }
+    if press.owner == Some(source) {
+        return (
+            true,
+            Press {
+                owner: None,
+                released: Some((source, now)),
+            },
+        );
+    }
+    (false, press)
+}
+
+/// The shortcut has Alt in it (either side, or the generic code).
+fn has_alt(shortcut: &[[u32; 3]]) -> bool {
+    shortcut
+        .iter()
+        .any(|&[_, part, _]| matches!(part, 18 | 164 | 165))
+}
+
+/// Whether the focused window keeps a key down from the rest of the window and from Windows. A bound combo with Alt
+/// would otherwise go on as `WM_SYSCHAR`, which `DefWindowProc` turns into a menu mnemonic search (`SC_KEYMENU`) that
+/// beeps when the window has no menu. Only keystrokes that complete a registered keybind with Alt in it are kept;
+/// characters typed with AltGr (which Windows reports as Ctrl+Alt) are text and pass, as do Alt+F4 and Alt+Space,
+/// which stay the system's.
+fn window_keeps_key(
+    key: &str,
+    alt: bool,
+    altgr_text: bool,
+    held: &[u32],
+    shortcuts: &[Vec<[u32; 3]>],
+) -> bool {
+    if !alt || altgr_text || matches!(key, "f4" | "space") {
+        return false;
+    }
+    let Some(code) = windows_code(key) else {
+        return false;
+    };
+    shortcuts.iter().any(|shortcut| {
+        shortcut
+            .iter()
+            .any(|&[kind, part, _]| kind == KEYBOARD_KEY && part == code)
+            && has_alt(shortcut)
+            && shortcut_down(shortcut, held)
+    })
+}
+
 fn effect_possible(action: &str) -> bool {
     [true, false]
         .into_iter()
@@ -408,6 +494,8 @@ pub(in crate::ui) struct State {
     /// The keybinds whose keys are down in the window right now.
     active: HashSet<String>,
     hooks: Vec<(String, dc_hotkey::Hook)>,
+    /// Who reported the press of each keybind, and who ended the last one ([`claim`]).
+    presses: HashMap<String, Press>,
     /// `PUSH_TO_MUTE` is held.
     pub temp_mute: bool,
 }
@@ -649,7 +737,20 @@ impl Root {
     }
 
     /// A keybind went down or up, from its hook or from the window's keys.
-    pub(in crate::ui) fn kb_fire(&mut self, id: &str, down: bool, cx: &mut Context<Self>) {
+    pub(in crate::ui) fn kb_fire(
+        &mut self,
+        id: &str,
+        down: bool,
+        source: Source,
+        cx: &mut Context<Self>,
+    ) {
+        let presses = &mut self.settings_extra.kb.presses;
+        let press = presses.get(id).copied().unwrap_or_default();
+        let (acts, press) = claim(press, source, down, Instant::now());
+        presses.insert(id.to_owned(), press);
+        if !acts {
+            return;
+        }
         let Some(keybind) = load().into_iter().find(|keybind| keybind.id == id) else {
             return;
         };
@@ -723,19 +824,62 @@ impl Root {
             } else {
                 self.settings_extra.kb.active.remove(&keybind.id);
             }
-            // With a hook running the hook reports it, with the window's keys included.
-            if !self
+            // With a hook running the hook reports it, with the window's keys included. An Alt combo is reported by
+            // the window too, as a fallback for the focused window (issue #66); `kb_fire` lets the press act once.
+            let hooked = self
                 .settings_extra
                 .kb
                 .hooks
                 .iter()
-                .any(|(hooked, _)| *hooked == keybind.id)
-            {
+                .any(|(hooked, _)| *hooked == keybind.id);
+            if !hooked || has_alt(&keybind.shortcut) {
                 edges.push((keybind.id.clone(), down));
             }
         }
         for (id, down) in edges {
-            self.kb_fire(&id, down, cx);
+            self.kb_fire(&id, down, Source::Window, cx);
+        }
+    }
+
+    /// Whether a key down in the focused window completes a registered keybind with Alt in it, and so is kept from
+    /// the rest of the window and from Windows ([`window_keeps_key`]). `altgr_text` is gpui's
+    /// `prefer_character_input`: the modifiers held change the character the key types.
+    pub(in crate::ui) fn kb_window_keeps(
+        &self,
+        keystroke: &gpui::Keystroke,
+        altgr_text: bool,
+    ) -> bool {
+        // While a shortcut is recorded the recorder takes every key itself.
+        if self.settings_extra.kb.recording.is_some() || self.voice_is_recording() {
+            return false;
+        }
+        let shortcuts: Vec<Vec<[u32; 3]>> = load()
+            .into_iter()
+            .filter(registered)
+            .map(|keybind| keybind.shortcut)
+            .collect();
+        window_keeps_key(
+            &keystroke.key,
+            keystroke.modifiers.alt,
+            altgr_text,
+            &self.kb_held(),
+            &shortcuts,
+        )
+    }
+
+    /// The window lost the focus: the keys it saw go no further, so a press only it reported ends now; the hook's own
+    /// presses go on until the hook sees their release.
+    pub(in crate::ui) fn kb_window_blur(&mut self, cx: &mut Context<Self>) {
+        let owned: Vec<String> = self
+            .settings_extra
+            .kb
+            .presses
+            .iter()
+            .filter(|(_, press)| press.owner == Some(Source::Window))
+            .map(|(id, _)| id.clone())
+            .collect();
+        for id in owned {
+            self.kb_fire(&id, false, Source::Window, cx);
         }
     }
 
@@ -1449,6 +1593,108 @@ fn pick_remove(all: &mut Vec<Section>, title: &str) -> Option<Section> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const ALT: u32 = 164;
+    const CTRL: u32 = 162;
+    const M: u32 = 77;
+
+    #[test]
+    fn a_press_reported_by_the_hook_and_the_window_acts_once() {
+        let t = Instant::now();
+        // The hook usually reports first (it runs before the key reaches the window's queue).
+        let (acts, press) = claim(Press::default(), Source::Hook, true, t);
+        assert!(acts);
+        let (acts, press) = claim(press, Source::Window, true, t);
+        assert!(!acts, "the window's down of the same press does nothing");
+        let (acts, press) = claim(press, Source::Window, false, t);
+        assert!(!acts, "nor its up");
+        assert_eq!(press.owner, Some(Source::Hook));
+        let (acts, press) = claim(press, Source::Hook, false, t);
+        assert!(acts);
+        assert_eq!(press.owner, None);
+    }
+
+    #[test]
+    fn the_hooks_whole_press_before_the_windows_down_acts_once() {
+        // A busy frame drains the hook's down and up before the window's key message of the same press.
+        let t = Instant::now();
+        let (acts, press) = claim(Press::default(), Source::Hook, true, t);
+        assert!(acts);
+        let (acts, press) = claim(press, Source::Hook, false, t);
+        assert!(acts);
+        let soon = t + Duration::from_millis(40);
+        let (acts, press) = claim(press, Source::Window, true, soon);
+        assert!(!acts, "the late window down is the same press");
+        let (acts, press) = claim(press, Source::Window, false, soon);
+        assert!(!acts);
+        // The window's next press, well after, acts.
+        let later = t + Duration::from_secs(1);
+        let (acts, _) = claim(press, Source::Window, true, later);
+        assert!(acts);
+    }
+
+    #[test]
+    fn the_window_acts_alone_when_the_hook_reports_nothing() {
+        let t = Instant::now();
+        let (acts, press) = claim(Press::default(), Source::Window, true, t);
+        assert!(acts);
+        let (acts, press) = claim(press, Source::Window, false, t);
+        assert!(acts);
+        assert_eq!(press.owner, None);
+        // A quick second press by the same source is a new press.
+        let (acts, _) = claim(press, Source::Window, true, t + Duration::from_millis(30));
+        assert!(acts);
+        // An up nobody owns does nothing.
+        let (acts, _) = claim(Press::default(), Source::Hook, false, t);
+        assert!(!acts);
+    }
+
+    #[test]
+    fn a_bound_alt_combo_is_kept_from_windows() {
+        let bound = vec![vec![[0, ALT, 1], [0, M, 1]]];
+        assert!(window_keeps_key("m", true, false, &[ALT, M], &bound));
+        // Auto-repeat: the same keys are still down.
+        assert!(window_keeps_key("m", true, false, &[M, ALT], &bound));
+        // Recorded as a modifier part, it counts the same.
+        let as_modifier = vec![vec![[2, ALT, 1], [0, M, 1]]];
+        assert!(window_keeps_key("m", true, false, &[ALT, M], &as_modifier));
+        // Alt+Shift and Ctrl+Alt combos too.
+        let ctrl_alt = vec![vec![[0, CTRL, 1], [0, ALT, 1], [0, M, 1]]];
+        assert!(window_keeps_key(
+            "m",
+            true,
+            false,
+            &[CTRL, ALT, M],
+            &ctrl_alt
+        ));
+    }
+
+    #[test]
+    fn unbound_alt_keys_altgr_text_and_system_keys_go_on() {
+        let bound = vec![vec![[0, ALT, 1], [0, M, 1]]];
+        // Another Alt combo, and Alt+Arrow navigation, stay the window's.
+        assert!(!window_keeps_key("n", true, false, &[ALT, 78], &bound));
+        assert!(!window_keeps_key("left", true, false, &[ALT, 37], &bound));
+        // M without Alt is typing.
+        assert!(!window_keeps_key("m", false, false, &[M], &bound));
+        // AltGr+Q types `@` on a Turkish layout: Windows reports Ctrl+Alt, and it is text.
+        let ctrl_alt_q = vec![vec![[0, CTRL, 1], [0, ALT, 1], [0, 81, 1]]];
+        assert!(!window_keeps_key(
+            "q",
+            true,
+            true,
+            &[CTRL, ALT, 81],
+            &ctrl_alt_q
+        ));
+        // Alt+F4 and Alt+Space are the system's even when bound.
+        let f4 = vec![vec![[0, ALT, 1], [0, 115, 1]]];
+        assert!(!window_keeps_key("f4", true, false, &[ALT, 115], &f4));
+        let space = vec![vec![[0, ALT, 1], [0, 32, 1]]];
+        assert!(!window_keeps_key("space", true, false, &[ALT, 32], &space));
+        // A combo without Alt is never kept here.
+        let ctrl_m = vec![vec![[0, CTRL, 1], [0, M, 1]]];
+        assert!(!window_keeps_key("m", false, false, &[CTRL, M], &ctrl_m));
+    }
 
     fn keybind(id: &str, action: &str, managed: bool) -> Keybind {
         Keybind {

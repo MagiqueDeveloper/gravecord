@@ -1300,6 +1300,32 @@ impl Drop for Preview {
 #[path = "voice_input.rs"]
 pub(crate) mod voice_input;
 
+/// A call's speaker callback without a device: what the OS buffer receives, for offline level measurements.
+#[cfg(test)]
+pub(crate) struct TestSpeaker {
+    playback: Playback,
+    gate: Gate,
+    channels: usize,
+}
+
+#[cfg(test)]
+impl TestSpeaker {
+    pub(crate) fn new(rate: u32, channels: usize, reader: PlayoutReader) -> Self {
+        let gate = Gate::default();
+        gate.ready.store(true, Ordering::Release);
+        Self {
+            playback: Playback::new_call(rate, reader),
+            gate,
+            channels,
+        }
+    }
+
+    /// Fills one interleaved device buffer.
+    pub(crate) fn render(&mut self, out: &mut [f32]) {
+        self.playback.render(out, self.channels, &self.gate);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

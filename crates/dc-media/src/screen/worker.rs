@@ -3,13 +3,13 @@
 //! frames it cannot use, one encode thread, a pacing gate before the readback so skipped frames cost nothing, and
 //! rate changes folded into the encode loop. Transport, encryption and the epoch handshakes are not part of this crate.
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 use super::audio::AudioCapture;
 use super::audio::AudioChunk;
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 use super::capture::stale_step;
 use super::capture::{Capture, Frame};
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 use super::thumbnail_from;
 use super::{LocalSink, Settings};
 use crate::convert::{Chroma, PixelOrder, Raw, SourceMeta, downscale_rgba, to_yuv420_vec};
@@ -50,6 +50,8 @@ struct State {
     backend: AtomicU8,
     fell_back: AtomicBool,
     captured: AtomicU64,
+    hdr_frames: AtomicU64,
+    hdr_capable: AtomicBool,
     encoded: AtomicU64,
     error: Mutex<Option<String>>,
     preview: Mutex<Option<(u64, Picture)>>,
@@ -60,7 +62,7 @@ struct State {
     /// When the pacing gate takes the next frame.
     cadence: Cadence,
     /// A frame is waiting for the encoder.
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     pending: AtomicBool,
     #[cfg(target_os = "macos")]
     frames: ScreenFrames,
@@ -146,7 +148,7 @@ impl State {
     fn frame_epoch(&self) -> u64 {
         #[cfg(target_os = "macos")]
         return self.frames.epoch();
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "linux"))]
         return 0;
     }
 }
@@ -154,8 +156,10 @@ impl State {
 pub struct Worker {
     state: Arc<State>,
     thread: Option<JoinHandle<()>>,
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     _audio: Option<AudioCapture>,
+    /// Mixes gravecord's own media into `_audio`'s sound; dropped after it.
+    _app_audio: Option<super::app_audio::Pump>,
 }
 
 impl Worker {
@@ -207,13 +211,15 @@ impl Worker {
             backend: AtomicU8::new(0),
             fell_back: AtomicBool::new(false),
             captured: AtomicU64::new(0),
+            hdr_frames: AtomicU64::new(0),
+            hdr_capable: AtomicBool::new(false),
             encoded: AtomicU64::new(0),
             error: Mutex::new(None),
             preview: Mutex::new(None),
             local: Mutex::new(None),
             preview_taken: AtomicU64::new(0),
             cadence: Cadence::new(settings.fps),
-            #[cfg(windows)]
+            #[cfg(any(windows, target_os = "linux"))]
             pending: AtomicBool::new(false),
             #[cfg(target_os = "macos")]
             frames: ScreenFrames::default(),
@@ -250,8 +256,9 @@ impl Worker {
         let worker = Self {
             state,
             thread: Some(thread),
-            #[cfg(windows)]
+            #[cfg(any(windows, target_os = "linux"))]
             _audio: None,
+            _app_audio: None,
         };
         match started.recv_timeout(START_TIMEOUT) {
             Ok(Ok(())) => {}
@@ -263,7 +270,7 @@ impl Worker {
                 return Err(Error::failed("screen worker ended"));
             }
         }
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "linux"))]
         let worker = {
             let mut worker = worker;
             if settings.audio {
@@ -272,8 +279,25 @@ impl Worker {
                     super::SourceId::Display(_) => None,
                 };
                 let own = std::process::id();
-                let started = match soundshare_target(pid, own) {
+                let target = soundshare_target(pid, own);
+                let started = match target {
                     Some(pid) => AudioCapture::start_process(pid, audio),
+                    None if carries_app_audio(
+                        target,
+                        &super::audio::audio_selection(),
+                        &own_binary(),
+                    ) =>
+                    {
+                        match super::app_audio::merge(audio) {
+                            Ok((pump, loopback)) => {
+                                worker._app_audio = Some(pump);
+                                AudioCapture::start(loopback)
+                            }
+                            Err(_) => {
+                                Err(Error::unavailable("system audio worker could not start"))
+                            }
+                        }
+                    }
                     None => AudioCapture::start(audio),
                 };
                 match started {
@@ -358,6 +382,16 @@ impl Worker {
         self.state.captured.load(Ordering::Acquire)
     }
 
+    /// Frames tonemapped from an HDR capture source.
+    pub fn hdr_frames(&self) -> u64 {
+        self.state.hdr_frames.load(Ordering::Acquire)
+    }
+
+    /// Whether capture initialized an HDR-capable session on the source display.
+    pub fn hdr_capable(&self) -> bool {
+        self.state.hdr_capable.load(Ordering::Acquire)
+    }
+
     /// Access units handed to the `video` callback.
     pub fn encoded(&self) -> u64 {
         self.state.encoded.load(Ordering::Acquire)
@@ -381,11 +415,12 @@ impl Worker {
 impl Drop for Worker {
     fn drop(&mut self) {
         self.state.stop.store(true, Ordering::Release);
-        #[cfg(windows)]
+        // Audio first: its thread calls back into user code.
+        #[cfg(any(windows, target_os = "linux"))]
         {
-            // Audio first: its thread calls back into user code.
             self._audio = None;
         }
+        self._app_audio = None;
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();
         }
@@ -395,9 +430,37 @@ impl Drop for Worker {
 /// Whose sound a share sends: for a shared window, only its process tree (the official `soundshareId`, the pid of
 /// the window's process from `getPidFromDesktopSource` in module 253400, used when it is above 1, module 754712);
 /// for a display (pid 1 in the official client) everything but this process tree. `None` means the whole machine.
-#[cfg(windows)]
 fn soundshare_target(window_pid: Option<u32>, own: u32) -> Option<u32> {
     window_pid.filter(|&pid| pid > 1 && pid != own)
+}
+
+/// Whether a share's sound includes what gravecord plays itself (a video, a voice message, a UI sound; never the call
+/// or the soundboard, which do not write it). The desktop client's whole-screen soundshare excludes only the process
+/// tree of its voice engine, so its browser-side media is heard (`discord_voice.node`: process loopback with
+/// `GetCurrentProcessId()` and mode 1, exclude, when the soundshare pid is 1). A shared window of another
+/// application captures only that application's tree, so nothing of gravecord's goes in. On Linux gravecord is
+/// never captured from the system, so it is added when the application choice takes it.
+fn carries_app_audio(
+    target: Option<u32>,
+    selection: &super::audio::AudioSelection,
+    own_binary: &str,
+) -> bool {
+    if target.is_some() {
+        return false;
+    }
+    if cfg!(target_os = "linux") {
+        selection.takes(own_binary)
+    } else {
+        true
+    }
+}
+
+/// This executable's file name, as an application choice names it (and as the Linux capture leaves it out).
+fn own_binary() -> String {
+    std::env::current_exe()
+        .ok()
+        .and_then(|path| Some(path.file_name()?.to_str()?.to_owned()))
+        .unwrap_or_default()
 }
 
 fn micros(origin: Instant) -> u64 {
@@ -491,7 +554,7 @@ fn run(
     started: &mpsc::SyncSender<Result<()>>,
 ) -> Result<()> {
     let _unthrottled = crate::throttle::Guard::acquire();
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     let (frames_send, frames) = mpsc::sync_channel::<Frame>(1);
     let gate = state.clone();
     let want = move || {
@@ -500,7 +563,7 @@ fn run(
         }
         let paced = || gate.cadence.admit(micros(gate.origin).max(1));
         let held = gate.held.load(Ordering::Acquire);
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "linux"))]
         return !held && !gate.pending.load(Ordering::Acquire) && paced();
         #[cfg(target_os = "macos")]
         return gate.frames.wants_frame(held, paced);
@@ -508,10 +571,15 @@ fn run(
     let delivered = state.clone();
     let deliver = move |frame: Frame| {
         delivered.captured.fetch_add(1, Ordering::AcqRel);
-        #[cfg(windows)]
+        if frame.hdr {
+            delivered.hdr_frames.fetch_add(1, Ordering::AcqRel);
+        }
+        #[cfg(any(windows, target_os = "linux"))]
         {
+            #[cfg(any(windows, target_os = "linux"))]
             delivered.pending.store(true, Ordering::Release);
             if frames_send.try_send(frame).is_err() {
+                #[cfg(any(windows, target_os = "linux"))]
                 delivered.pending.store(false, Ordering::Release);
             }
         }
@@ -524,7 +592,7 @@ fn run(
         closed.stop.store(true, Ordering::Release);
     };
     // Dropped when this function returns, which removes the handlers before the channel goes away.
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     let capture = Capture::start(
         settings.source,
         settings.cursor,
@@ -534,6 +602,10 @@ fn run(
         deliver,
         move || set_closed("The shared window or display was closed".into()),
     )?;
+    #[cfg(any(windows, target_os = "linux"))]
+    state
+        .hdr_capable
+        .store(capture.hdr_capable(), Ordering::Release);
     #[cfg(target_os = "macos")]
     let (capture, audio_failed) = {
         let concealed = state.clone();
@@ -571,14 +643,14 @@ fn run(
     let mut stats = ShareStats::new();
     let mut last_at: Option<Duration> = None;
     let mut last_out: Option<Duration> = None;
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     let epoch = 0;
     #[cfg(target_os = "macos")]
     let mut epoch = 0;
     // The last fresh frame and the stale-source steps taken since.
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     let mut last_fresh = Instant::now();
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     let mut stale_taken = 0u32;
 
     while !state.stop.load(Ordering::Acquire) {
@@ -594,7 +666,7 @@ fn run(
         } else {
             Duration::from_millis(50)
         };
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "linux"))]
         let fresh = match frames.recv_timeout(timeout) {
             Ok(frame) => Some(frame),
             Err(mpsc::RecvTimeoutError::Timeout) => None,
@@ -628,7 +700,7 @@ fn run(
             Some(frame) => {
                 // Allow the capture thread to read back the next cadence-admitted frame in parallel with YUV/encode.
                 keyframe_wait = None;
-                #[cfg(windows)]
+                #[cfg(any(windows, target_os = "linux"))]
                 {
                     state.pending.store(false, Ordering::Release);
                     last_fresh = Instant::now();
@@ -649,7 +721,7 @@ fn run(
                     )?;
                 }
                 // Held frames are skipped on purpose; only a source that stopped delivering is stale.
-                #[cfg(windows)]
+                #[cfg(any(windows, target_os = "linux"))]
                 {
                     if state.held.load(Ordering::Acquire) {
                         last_fresh = Instant::now();
@@ -832,6 +904,7 @@ fn black_frame() -> Frame {
         height: 2,
         data: [0, 0, 0, 255].repeat(4),
         at: Instant::now(),
+        hdr: false,
     }
 }
 
@@ -895,7 +968,7 @@ impl ShareStats {
 }
 
 /// One picture of `source`, for the picker: a single capture frame cut down to fit `max_width` x `max_height`.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 pub(super) fn thumbnail(
     source: super::SourceId,
     max_width: u32,
@@ -941,6 +1014,7 @@ fn publish_local(sink: &LocalSink, width: u32, height: u32, chroma: Chroma, plan
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::screen::{AudioMode, AudioSelection};
 
     #[cfg(target_os = "macos")]
     #[test]
@@ -1086,7 +1160,7 @@ mod tests {
     }
 
     #[test]
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     fn soundshare_follows_the_shared_window_s_process() {
         assert_eq!(soundshare_target(Some(4242), 100), Some(4242));
         // A display share, a window without a known process, or one of ours: the whole machine minus this process.
@@ -1094,6 +1168,39 @@ mod tests {
         assert_eq!(soundshare_target(Some(0), 100), None);
         assert_eq!(soundshare_target(Some(1), 100), None);
         assert_eq!(soundshare_target(Some(100), 100), None);
+    }
+
+    #[test]
+    fn only_a_share_that_excludes_gravecord_has_its_media_mixed_in() {
+        let system = AudioSelection::default();
+        let own = "gravecord";
+        // A display, or one of gravecord's own windows: the loopback leaves gravecord out, its media is added.
+        for window_pid in [None, Some(100)] {
+            assert!(carries_app_audio(
+                soundshare_target(window_pid, 100),
+                &system,
+                own
+            ));
+        }
+        // Another application's window: only its own sound.
+        assert!(!carries_app_audio(
+            soundshare_target(Some(4242), 100),
+            &system,
+            own
+        ));
+        let only_firefox = AudioSelection {
+            mode: AudioMode::Only,
+            apps: vec!["firefox".into()],
+        };
+        let without_gravecord = AudioSelection {
+            mode: AudioMode::System,
+            apps: vec![own.into()],
+        };
+        // On Linux the application choice decides; elsewhere the system cannot tell applications apart.
+        let expected = !cfg!(target_os = "linux");
+        assert_eq!(carries_app_audio(None, &only_firefox, own), expected);
+        assert_eq!(carries_app_audio(None, &without_gravecord, own), expected);
+        assert!(!own_binary().is_empty());
     }
 
     #[test]

@@ -48,9 +48,19 @@ pub(super) fn parse_captcha_response(wrapper: &Value) -> Option<(CaptchaChalleng
     if challenge.sitekey.is_empty() {
         return None;
     }
-    let invalid_retry = body["captcha_key"]
-        .as_array()
-        .is_some_and(|keys| keys.iter().any(|k| k.as_str() == Some("invalid-response")));
+    let invalid_retry = body["captcha_key"].as_array().is_some_and(|keys| {
+        keys.iter().any(|k| {
+            matches!(
+                k.as_str(),
+                Some(
+                    "invalid-response"
+                        | "invalid-input-response"
+                        | "timeout-or-duplicate"
+                        | "sitekey-secret-mismatch"
+                )
+            )
+        })
+    });
     Some((challenge, invalid_retry))
 }
 
@@ -134,6 +144,16 @@ pub(super) fn extract_rest_error_message(wrapper: &Value, fallback: &str) -> Str
     if let Some(msg) = extract_flat_field_error(payload) {
         return msg;
     }
+    if let Some(keys) = payload["captcha_key"].as_array() {
+        let joined: Vec<&str> = keys
+            .iter()
+            .filter_map(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .collect();
+        if !joined.is_empty() {
+            return format!("CAPTCHA verification failed: {}", joined.join(", "));
+        }
+    }
     let status = wrapper["status"].as_u64().unwrap_or(0);
     let code = payload["code"].as_u64();
     match (status > 0, code) {
@@ -214,6 +234,7 @@ impl Root {
                         key: token,
                         rqtoken: state.challenge.rqtoken,
                         session_id: state.challenge.session_id,
+                        super_properties_override: None,
                     };
                     let _ = self.requests.send(Request::RestWithCaptcha {
                         key: Some(state.pending.key),
@@ -492,7 +513,7 @@ impl Root {
                             ),
                     ),
             )
-            .with_priority(10)
+            .with_priority(105)
             .into_any_element(),
         )
     }

@@ -135,11 +135,11 @@ pub(super) fn css_dots(experiments: &dc_state::experiments::Assignments) -> bool
 
 fn status_tint(status: &str) -> &'static str {
     match status {
-        "dnd" => "--icon-status-dnd",
-        "idle" => "--icon-status-idle",
-        "invisible" | "offline" => "--icon-status-offline",
+        "dnd" => "--red-new-46",
+        "idle" => "--yellow-new-30",
+        "invisible" | "offline" => "--neutral-34",
         "streaming" => "--platform-twitch",
-        _ => "--icon-status-online",
+        _ => "--green-new-38",
     }
 }
 
@@ -164,7 +164,7 @@ fn dots(r: f32, tint: &str, css: bool, enter: f32) -> AnyElement {
             (scale, opacity)
         } else {
             if focused {
-                motion::keep_animating();
+                motion::keep_animating_here();
             }
             spring_dot(index, now, focused)
         };

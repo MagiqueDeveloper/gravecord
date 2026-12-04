@@ -366,6 +366,77 @@ pub(in crate::ui) fn surface_cover(radius: f32) -> Option<AnyElement> {
     cover_with(radius, 0., 0.42 + amount * 0.28, 0.45 + amount * 0.3)
 }
 
+/// How much of a surface covers the rows at `y` px down a fade that becomes the surface at `solid_at` px: the
+/// complement of the scroller's mask (`linear-gradient(180deg, #000, transparent <solid_at>)` at the bottom).
+pub(in crate::ui) fn fade_coverage(y: f32, solid_at: f32) -> f32 {
+    if solid_at <= 0. {
+        1.
+    } else {
+        (y / solid_at).clamp(0., 1.)
+    }
+}
+
+/// The opacities that paint a surface of level `level` at `coverage` over what is already drawn, in two layers: the
+/// window's gradient, then the black or white layer. Over content `c`, the gradient at `a` and the layer at `b` give
+/// `b*L + (1-b)*a*G + (1-b)*(1-a)*c`, which is `coverage` times the surface (`level*L + (1-level)*G`) over the rows.
+pub(in crate::ui) fn fade_opacities(coverage: f32, level: f32) -> (f32, f32) {
+    let layer = coverage * level;
+    let gradient = if layer >= 1. {
+        0.
+    } else {
+        coverage * (1. - level) / (1. - layer)
+    };
+    (gradient, layer)
+}
+
+/// The scroller's bottom mask under a colour theme (`.gradientDefault_8AE1Qq` and the typing variants of module
+/// 33176): the official client fades the rows out to show the surface behind them instead of laying a colour over
+/// them. Here the surface of `name` (the window's gradient under that level's layer) is painted over the rows in 1px
+/// bands, each at the mask's complement. `None` while no colour theme is on.
+pub(in crate::ui) fn fade_cover(name: &str, solid_at: f32) -> Option<AnyElement> {
+    let swatch = active()?;
+    let light = is_light(swatch);
+    let level = level(name, light)?;
+    Some(
+        gpui::canvas(
+            move |_, window, _| {
+                let size = window.viewport_size();
+                backdrop_for(swatch, f32::from(size.width), f32::from(size.height))
+            },
+            move |bounds, picture, window, _| {
+                let size = window.viewport_size();
+                let whole = gpui::Bounds::new(gpui::point(px(0.), px(0.)), size);
+                let height = f32::from(bounds.size.height);
+                let mut y = 0.;
+                while y < height {
+                    let band = (height - y).min(1.);
+                    let (gradient, layer_opacity) =
+                        fade_opacities(fade_coverage(y + band / 2., solid_at), level);
+                    let strip = gpui::Bounds::new(
+                        gpui::point(bounds.origin.x, bounds.origin.y + px(y)),
+                        gpui::size(bounds.size.width, px(band)),
+                    );
+                    window.with_element_opacity(Some(gradient), |window| {
+                        let _ = window.paint_image(
+                            strip,
+                            whole,
+                            gpui::Corners::default(),
+                            picture.clone(),
+                            0,
+                            false,
+                        );
+                    });
+                    window.paint_quad(gpui::fill(strip, layer(layer_opacity, light)));
+                    y += band;
+                }
+            },
+        )
+        .absolute()
+        .inset_0()
+        .into_any_element(),
+    )
+}
+
 /// `outset`: how far the cover reaches past its parent's padding box on every side (a border's width, so it lies
 /// under the border as a CSS background does).
 fn cover_with(
@@ -558,6 +629,9 @@ struct ThemeMix {
     /// `--custom-theme-base-color-amount` and `--custom-theme-text-color-amount`, in percent.
     base_amount: f32,
     text_amount: f32,
+    /// `--custom-theme-border-color-amount`: 5% for a custom theme (module 162772 `u`); a preset leaves it unset and
+    /// the border tokens fall back to the base amount.
+    border_amount: f32,
 }
 
 fn luminance(colour: Rgba) -> f32 {
@@ -616,6 +690,7 @@ fn custom_theme_mix(custom: &Custom) -> ThemeMix {
             text: with(lightest, None, rounded(0.05 * inverse / 100.)),
             base_amount: 30. - 0.2 * custom.base_mix,
             text_amount: 40.,
+            border_amount: CUSTOM_BORDER_AMOUNT,
         }
     } else {
         let darkest = by_luminance(false);
@@ -624,6 +699,7 @@ fn custom_theme_mix(custom: &Custom) -> ThemeMix {
             text: with(darkest, None, rounded((100. - 0.1 * inverse) / 100.)),
             base_amount: 60. + 0.4 * inverse,
             text_amount: 30.,
+            border_amount: CUSTOM_BORDER_AMOUNT,
         }
     }
 }
@@ -641,6 +717,7 @@ fn theme_mix(swatch: &Swatch) -> ThemeMix {
             text: rgba(0xffffffff),
             base_amount: BASE_AMOUNT,
             text_amount: TEXT_AMOUNT,
+            border_amount: BASE_AMOUNT,
         };
     };
     let (primary, secondary) = (rgba(first.0 | 0xff), rgba(last.0 | 0xff));
@@ -681,6 +758,7 @@ fn theme_mix(swatch: &Swatch) -> ThemeMix {
         text: with(text_source, text_lightness),
         base_amount: BASE_AMOUNT,
         text_amount: TEXT_AMOUNT,
+        border_amount: BASE_AMOUNT,
     }
 }
 
@@ -734,6 +812,13 @@ fn mix_oklab(own: Rgba, with: Rgba, amount_percent: f32) -> Rgba {
 /// The default amounts of a preset (`Zk`): 50% base, 38% text.
 const BASE_AMOUNT: f32 = 50.;
 const TEXT_AMOUNT: f32 = 38.;
+/// `--custom-theme-border-color-amount: 5%` of a custom theme (module 162772 `u`).
+const CUSTOM_BORDER_AMOUNT: f32 = 5.;
+
+/// The border tokens every theme block writes as
+/// `color-mix(in oklab, <token> 100%, <base colour> var(--custom-theme-border-color-amount, var(--custom-theme-base-color-amount)))`
+/// (stylesheet 952007); the mix keeps the token's own alpha.
+const BORDER_TOKENS: [&str; 3] = ["--app-frame-border", "--border-muted", "--border-subtle"];
 
 /// The mix of the active theme, made once per theme.
 fn active_mix(swatch: &'static Swatch) -> std::rc::Rc<ThemeMix> {
@@ -759,6 +844,14 @@ fn mixed(name: &str, swatch: &'static Swatch) -> Option<Rgba> {
     } else {
         (tokens::BASE_DARK, tokens::TEXT_DARK)
     };
+    if BORDER_TOKENS.contains(&name) {
+        let mix = active_mix(swatch);
+        return Some(mix_oklab(
+            rgba(theme().color(name)),
+            mix.base,
+            mix.border_amount,
+        ));
+    }
     let is_base = base.binary_search(&name).is_ok();
     if !is_base && text.binary_search(&name).is_err() {
         return None;
@@ -1311,6 +1404,18 @@ mod tests {
     }
 
     #[test]
+    fn a_preset_mixes_its_borders_by_the_base_amount_and_keeps_their_alpha() {
+        let mix = theme_mix(swatch("Sunset"));
+        assert_eq!(mix.border_amount, BASE_AMOUNT);
+        // `--app-frame-border` of the dark palette: 151,151,159 at 0.12, pulled a third of the way to the near-black
+        // base, so the line over a dark theme is dimmer than the plain palette's.
+        let own = rgba(0x97979f1f);
+        let mixed = mix_oklab(own, mix.base, mix.border_amount);
+        assert!((mixed.a - own.a).abs() < 1e-4);
+        assert!(luminance(mixed) < luminance(own));
+    }
+
+    #[test]
     fn the_token_lists_are_sorted_for_the_search() {
         use super::super::theme_mix_tokens::*;
         for list in [BASE_DARK, TEXT_DARK, BASE_LIGHT, TEXT_LIGHT] {
@@ -1368,6 +1473,24 @@ mod tests {
         assert!((highest_opacity(true, 0.3) - 0.95 * 0.86).abs() < 1e-6);
         // The token layer of `--background-base-low` is the same number.
         assert!((overlay_opacity("--background-base-low", true).unwrap() - 0.95).abs() < 1e-6);
+    }
+
+    #[test]
+    fn plain_level_backgrounds_are_opaque_under_a_colour_theme() {
+        // `standardSidebarView_jnk11m`, `contentRegion_jnk11m` and `sidebar_cR4ic2` read the palette token itself,
+        // which a colour theme mixes with its base colour: opaque, unlike the translucent layer `overlay` gives.
+        for name in ["Sunset", "Mint Apple", "Citrus Sherbert"] {
+            for token in [
+                "--background-base-lowest",
+                "--background-base-lower",
+                "--background-base-low",
+            ] {
+                let mixed = mixed(token, swatch(name)).unwrap();
+                assert!((mixed.a - 1.).abs() < 1e-6, "{name} {token} {mixed:?}");
+                let layer = overlay_opacity(token, is_light(swatch(name))).unwrap();
+                assert!(layer < 1.);
+            }
+        }
     }
 
     #[test]
@@ -1454,5 +1577,27 @@ mod tests {
         );
         // The levels the token layer uses for a light preset.
         assert_eq!(overlay_opacity("--background-base-lower", true), Some(0.85));
+    }
+
+    /// The two layers of the themed fade make the surface at the mask's complement over any content: a band painted
+    /// over content `c` comes out `coverage * surface + (1 - coverage) * c`.
+    #[test]
+    fn fade_layers_mix_the_surface_by_the_mask() {
+        assert_eq!(fade_coverage(0., 16.), 0.);
+        assert_eq!(fade_coverage(8., 16.), 0.5);
+        assert_eq!(fade_coverage(40., 8.), 1.);
+        let (gradient, black) = (0.3_f32, 0.0_f32);
+        let level = 0.8;
+        let content = 0.9;
+        for coverage in [0., 0.25, 0.5, 0.75, 1.] {
+            let (a, b) = fade_opacities(coverage, level);
+            let painted = b * black + (1. - b) * (a * gradient + (1. - a) * content);
+            let surface = level * black + (1. - level) * gradient;
+            let wanted = coverage * surface + (1. - coverage) * content;
+            assert!(
+                (painted - wanted).abs() < 1e-5,
+                "{coverage}: {painted} vs {wanted}"
+            );
+        }
     }
 }

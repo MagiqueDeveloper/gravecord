@@ -419,6 +419,7 @@ impl Root {
             .map(|(index, thread)| {
                 let selected = self.channel == Some(thread.id);
                 let id = thread.id;
+                let parent = thread.parent_id;
                 let guild = self.guild;
                 let mentions = self.stores.read_states.mentions(id);
                 let unread = !thread.is_muted(now) && self.stores.is_unread(id);
@@ -517,11 +518,15 @@ impl Root {
                                 ),
                         ),
                     )
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        if let Some(guild) = guild {
+                    .on_click(cx.listener(move |this, event: &gpui::ClickEvent, _, cx| {
+                        if event.modifiers().shift {
+                            this.open_thread_full_view(id, cx);
+                        } else if this.channel == Some(parent) && this.threads_split_view() {
+                            this.open_thread_in_split_view(id, cx);
+                        } else if let Some(guild) = guild {
                             this.select(guild, Some(id));
+                            cx.notify();
                         }
-                        cx.notify();
                     }))
                     .into_any_element()
             })
@@ -1017,7 +1022,6 @@ impl Root {
     ) -> AnyElement {
         let id = thread.id;
         let parent = thread.parent_id;
-        let guild = self.guild;
         let has_faces = self
             .stores
             .thread_previews
@@ -1214,20 +1218,21 @@ impl Root {
             .bg(color("--background-surface-higher"))
             .cursor_pointer()
             .flex()
-            .on_click(cx.listener(move |this, _, _, cx| {
+            .on_click(cx.listener(move |this, event: &gpui::ClickEvent, _, cx| {
                 this.thread_browser = None;
                 this.thread_modal = false;
                 // From the Threads popout a thread of the channel in view opens beside it (`openThreadAsSidebar`);
-                // from All Active Threads it opens as the channel.
+                // from All Active Threads (or Shift+Click) it opens as the channel.
                 // With Open threads in split view off it opens as the channel too.
-                if !show_channel_name && this.channel == Some(parent) && this.threads_split_view() {
+                if !event.modifiers().shift
+                    && !show_channel_name
+                    && this.channel == Some(parent)
+                    && this.threads_split_view()
+                {
                     this.open_thread_side(id, cx);
                     return;
                 }
-                if let Some(guild) = guild {
-                    this.select(guild, Some(id));
-                }
-                cx.notify();
+                this.open_thread_full_view(id, cx);
             }))
             .on_mouse_up(
                 gpui::MouseButton::Right,

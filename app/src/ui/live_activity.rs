@@ -74,7 +74,7 @@ fn duration_text(seconds: i64, padded: bool) -> String {
         format!("{minutes}:{seconds:02}")
     }
 }
-fn elapsed(activity: &Value, now: i64) -> Option<String> {
+pub(super) fn elapsed(activity: &Value, now: i64) -> Option<String> {
     let start =
         millis(&activity["timestamps"]["start"]).or_else(|| millis(&activity["created_at"]))?;
     let end = millis(&activity["timestamps"]["end"]);
@@ -888,8 +888,20 @@ impl Root {
                 // picture for a console game.
                 let has_large = asset_url(activity, "large_image").is_some()
                     || application.and_then(|app| field(app, "icon")).is_some();
-                let art = asset_url(activity, "large_image")
-                    .and_then(|url| {
+                let activity_art = asset_url(activity, "large_image");
+                let detected_game = activity["type"].as_u64() == Some(0)
+                    && activity["flags"].as_u64().unwrap_or_default() & 256 == 0;
+                let game_art = detected_game.then(|| game_record.as_ref()
+                    .and_then(super::active_now::game_icon_url)).flatten();
+                if detected_game && game_record.is_none()
+                    && let Some(id) = app_id.map(str::to_owned)
+                {
+                    let root = cx.weak_entity();
+                    cx.defer(move |cx| {
+                        let _ = root.update(cx, |root, _| root.request_game_record(&id));
+                    });
+                }
+                let art = game_art.into_iter().chain(activity_art).find_map(|url| {
                         let cached = self.images.get(&url).cloned();
                         if cached.is_none() {
                             self.want_image(url.clone(), url, cx);
@@ -1594,6 +1606,7 @@ impl Root {
                 if large {
                     details = details.children(actions.take());
                 }
+                let card_hover = palette.token("--user-profile-overlay-background-hover");
                 let card = div()
                     .id(SharedString::from(format!(
                         "live-activity-{user}-{index}-{large}"
@@ -1603,6 +1616,16 @@ impl Root {
                     .p(px(if large { 12. } else { 8. }))
                     .rounded(px(if large { 12. } else { 8. }))
                     .bg(card_background)
+                    .when(!large && !bot, |card| {
+                        card.cursor_pointer()
+                            .hover(move |style| style.bg(card_hover))
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.profile = None;
+                                this.status_popout = None;
+                                this.open_full_profile_tab(user, super::full_profile::Tab::Activity, window, cx);
+                                cx.stop_propagation();
+                            }))
+                    })
                     .flex()
                     .flex_col()
                     .gap(px(8.))
@@ -1788,7 +1811,13 @@ impl Root {
                             })
                             .child(details),
                     )
-                    .children(actions);
+                    .children(actions.map(|actions| {
+                        div()
+                            .id(("activity-card-actions", index))
+                            .cursor_default()
+                            .on_click(|_, _, cx| cx.stop_propagation())
+                            .child(actions)
+                    }));
                 if stacked {
                     div()
                         .relative()

@@ -176,6 +176,7 @@ impl Root {
         cx: &mut gpui::Context<Self>,
     ) -> Option<AnyElement> {
         let (icons, remove_game) = self.better_activities_status(user, guild, place, tint, cx);
+        // Module 342312 gives the line no click of its own: a click on it is the row's (the member's popout, the DM).
         self.presence_line_inner(user, guild, true, line, tint, icons, remove_game)
     }
 
