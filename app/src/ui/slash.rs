@@ -1741,11 +1741,30 @@ impl Root {
         for (index, command) in list.commands.iter().enumerate() {
             if last != Some(group_key(command)) {
                 last = Some(group_key(command));
+                let group_start = index;
                 rail.push(
                     div()
+                        .id(("slash-rail", index))
                         .size(px(32.))
                         .mb(px(8.))
+                        .rounded(px(4.))
+                        .cursor_pointer()
+                        .hover(|style| style.bg(color("--interactive-background-hover")))
                         .child(self.command_icon(command, 32.))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _, _, cx| {
+                                if let Some(list) = this.slash.list.as_mut()
+                                    && !list.commands.is_empty()
+                                {
+                                    list.selected =
+                                        group_start.min(list.commands.len().saturating_sub(1));
+                                    list.scroll.scroll_to_item(list.selected);
+                                }
+                                cx.stop_propagation();
+                                cx.notify();
+                            }),
+                        )
                         .into_any_element(),
                 );
                 rows.push(
