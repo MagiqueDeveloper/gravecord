@@ -1124,15 +1124,32 @@ impl Root {
     fn profile_editor_banner_popout(&mut self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let geometry = self.profile_editor.as_ref()?.geometry;
         self.profile_editor.as_ref()?.banner_color.as_ref()?;
-        let x = if geometry.panel_over {
-            (geometry.width - geometry.panel_width - 280.).max(8.)
-        } else {
-            234.
+        // The layer fills the editor, so the popout is placed in the editor's own coordinates: 10px right of the
+        // Banner Color tile, level with its top (`animatorRight_98D4cN` in the banner-color capture).
+        let tile = self
+            .tip_anchors
+            .borrow()
+            .get("profile-editor-tile-banner")
+            .copied();
+        let (x, y) = match tile {
+            // The probe fills the tile inside its 1px border.
+            Some(tile) => banner_popout_origin(
+                (f32::from(tile.right()) + 1., f32::from(tile.top()) - 1.),
+                (geometry.left, geometry.top),
+                (geometry.width, geometry.height),
+            ),
+            None => (
+                if geometry.panel_over {
+                    (geometry.width - geometry.panel_width - 280.).max(8.)
+                } else {
+                    235.
+                },
+                (geometry.system_bar + 332.)
+                    .min(geometry.height - 260.)
+                    .max(8.),
+            ),
         };
-        let y = (geometry.system_bar + 332.)
-            .min(geometry.height - 260.)
-            .max(8.);
-        let popout = self.profile_editor_colour_popout(geometry.left + x, geometry.top + y, cx)?;
+        let popout = self.profile_editor_colour_popout(x, y, cx)?;
         Some(
             gpui::deferred(
                 div()
@@ -2137,9 +2154,33 @@ pub(super) fn profile_save_error_message(is_guild: bool, guild_tag_error: Option
     dc_intl::t("84MExs").to_owned()
 }
 
+/// The banner colour popout's origin in the editor's coordinates, from the tile's window-space top-right corner and the
+/// editor's window-space origin and size: 10px right of the tile and level with it, kept inside the editor.
+fn banner_popout_origin(
+    (tile_right, tile_top): (f32, f32),
+    (editor_left, editor_top): (f32, f32),
+    (editor_width, editor_height): (f32, f32),
+) -> (f32, f32) {
+    // `customColorPicker_BorJ2C` at 254x314 in the banner-color capture.
+    let (width, height) = (254., 314.);
+    let x = (tile_right + 10. - editor_left).min(editor_width - width).max(0.);
+    let y = (tile_top - editor_top).min(editor_height - height).max(0.);
+    (x, y)
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{profile_route, profile_save_error_message};
+    use super::{banner_popout_origin, profile_route, profile_save_error_message};
+
+    #[test]
+    fn banner_popout_sits_beside_its_tile() {
+        // The banner-color capture: tile [65, 365, 208, 42], editor [48, 0, 1184, 720], popout at 283,365.
+        let (x, y) = banner_popout_origin((273., 365.), (48., 0.), (1184., 720.));
+        assert_eq!((x + 48., y), (283., 365.));
+        // Near the editor's bottom the popout stays inside it.
+        let (_, y) = banner_popout_origin((273., 600.), (48., 0.), (1184., 720.));
+        assert_eq!(y, 720. - 314.);
+    }
 
     #[test]
     fn profile_save_notice_974504_error_precedence() {

@@ -12,6 +12,8 @@
 //! as en-US writes them whatever the locale, since the locale's currency patterns are not in the compiled ICU data.
 
 use super::Root;
+use super::client_theme::solid;
+use crate::parity::Parity;
 use crate::ui::nitro::{oklab, rgb};
 use crate::ui::{color, icon, tooltip};
 use dc_state::premium::{PremiumType, SubscribeCta, Subscription, sku};
@@ -471,7 +473,7 @@ impl Root {
             .rounded(px(16.))
             .border_1()
             .border_color(color("--border-subtle"))
-            .bg(color("--background-surface-high"))
+            .bg(solid("--background-surface-high"))
             .py(px(32.))
             .px(px(24.))
             .flex()
@@ -838,11 +840,12 @@ impl Root {
             .premium_subscription()
             .and_then(|subscription| self.manage_notice(&subscription, cx));
         // `container_yZ_lS-`: a column, 60px of padding under it, 90px of which the next box overlaps. The page sits
-        // 9px under the content's top and 1px in, as captured.
+        // 9px under the content's top (the setting's 8px padding under a 1px rule) and keeps the setting's 8px under
+        // it.
         div()
             .w_full()
             .pt(px(9.))
-            .pl(px(1.))
+            .pb(px(8.))
             .child(
                 div()
                     .w(px(696.))
@@ -856,6 +859,7 @@ impl Root {
                     // `heroWrapper_yZ_lS-` with `settingsContainer_7GLVMr`'s 24px under it.
                     .child(
                         div()
+                            .parity("nitro-hero")
                             .w_full()
                             .mb(px(24.))
                             .child(self.settings_nitro_hero(cx)),
@@ -863,6 +867,7 @@ impl Root {
                     // `premiumTierCardsContainerSettings_yZ_lS-` and `premiumCards_1nVkKR`: 60px under, cards 24px apart.
                     .child(
                         div()
+                            .parity("nitro-plans")
                             .w_full()
                             .max_w(px(824.))
                             .mb(px(60.))
@@ -874,6 +879,7 @@ impl Root {
                     // `perksContainer_hNerlt perkCardContainerSpacingSettings_yZ_lS-`.
                     .child(
                         div()
+                            .parity("nitro-perks")
                             .w_full()
                             .mb(px(60.))
                             .flex()
@@ -888,9 +894,17 @@ impl Root {
                                     .children(perk_rows),
                             ),
                     )
-                    .child(self.compare_table())
+                    .child(
+                        div()
+                            .parity("nitro-compare")
+                            .w_full()
+                            .child(self.compare_table()),
+                    )
                     // `footerSpacing_yZ_lS-`.
-                    .child(div().h(px(128.))),
+                    .child(div().h(px(128.)))
+                    // `wrapper_9n0AUP invisible_9n0AUP`: the sticky subscribe bar keeps its 72px in the flow while
+                    // hidden.
+                    .child(div().h(px(72.)).flex_none()),
             )
             .into_any_element()
     }
@@ -946,7 +960,7 @@ impl Root {
                 .max_w(px(1000.))
                 .p(px(8.))
                 .rounded(px(4.))
-                .bg(color("--background-base-lower"))
+                .bg(solid("--background-base-lower"))
                 .flex()
                 .items_center()
                 .child(div().flex_none().mr(px(6.)).child(icon(

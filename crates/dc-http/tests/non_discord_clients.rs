@@ -136,6 +136,10 @@ const IDENTITY_ALLOWED: &[(&str, &str)] = &[
         "the captcha page at https://discord.com/__gravecord/captcha, which solves Discord's hCaptcha as the          official client's page does: hCaptcha sees the same browser as the request that carries the token",
     ),
     (
+        "app/src/ui/rest_captcha.rs",
+        "the captcha page an authenticated REST request retries through, with the browser identity that request carries",
+    ),
+    (
         "crates/dc-gateway/src/lib.rs",
         "the gateway, gateway.discord.gg",
     ),

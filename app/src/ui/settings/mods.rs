@@ -3,6 +3,7 @@
 //! (headings, rows, switches, radio dots, buttons, tokens) so they read as part of it. The plugins are in
 //! `crate::plugins`.
 
+use super::client_theme::solid;
 use super::{ButtonKind, button, color, divider, mask_icon, render};
 use crate::plugins::{self, Def, Kind, ListField, ListFieldKind, Origin, PluginTag, Report};
 use crate::ui::{Root, motion, scrollbar};
@@ -1376,7 +1377,7 @@ impl Root {
             .rounded(px(8.))
             .border_1()
             .border_color(color("--border-subtle"))
-            .bg(color("--background-base-lower"))
+            .bg(solid("--background-base-lower"))
             .flex()
             .flex_col()
             .gap(px(16.))
@@ -1658,7 +1659,7 @@ impl Root {
                 .rounded(px(8.))
                 .border_1()
                 .border_color(color("--border-subtle"))
-                .bg(color("--background-base-low"))
+                .bg(solid("--background-base-low"))
                 .flex()
                 .flex_col()
                 .gap(px(8.))

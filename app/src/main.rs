@@ -368,7 +368,11 @@ fn initial_start() -> shell::Start {
                 return shell::Start::Token(token);
             }
         }
-        if let Some(path) = find_upwards("secrets.toml")
+        // `GRAVECORD_SECRETS=<path>` names the file, for a run started from a worktree that has none of its own.
+        let named = std::env::var_os("GRAVECORD_SECRETS")
+            .filter(|path| !path.is_empty())
+            .map(PathBuf::from);
+        if let Some(path) = named.or_else(|| find_upwards("secrets.toml"))
             && let Ok(token) = dc_proto::secrets::load(&path)
         {
             return shell::Start::Token(token);

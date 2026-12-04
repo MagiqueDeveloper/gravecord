@@ -384,15 +384,18 @@ impl Root {
                 .child(body)
                 // The DM's header is the call's `topControls` (`renderExternalHeader`, module 540462): with video in the
                 // call it fades out and 8px up when idle (`idle: !forceShowControls && inCall && layout != MINIMUM`).
-                .child({
-                    let t = self.call_idle_t(!(video && in_call) || self.controls_shown());
-                    div()
-                        .absolute()
-                        .top(px(-8. * (1. - t)))
-                        .left_0()
-                        .right_0()
-                        .opacity(t)
-                        .child(header)
+                // `NO_CHAT` has no external header: the call view draws its own (module 681281).
+                .when(!no_chat, |this| {
+                    this.child({
+                        let t = self.call_idle_t(!(video && in_call) || self.controls_shown());
+                        div()
+                            .absolute()
+                            .top(px(-8. * (1. - t)))
+                            .left_0()
+                            .right_0()
+                            .opacity(t)
+                            .child(header)
+                    })
                 })
                 // `renderBottomCenter`: outside the call the tray of module 105225 is the join buttons, in the voice
                 // and the video mode alike.

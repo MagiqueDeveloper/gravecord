@@ -1384,10 +1384,13 @@ impl Root {
                     || self.appearance_switch_disabled(key)
                     || (*key == crate::sounds::SELECTED_CHANNEL
                         && crate::sounds::switch_value(crate::sounds::DISABLE_ALL) == Some(true));
+                // "Enable High Contrast Mode" carries a NEW badge until its dismissible content is dismissed
+                // (`getDismissibleBadges`, module 158935).
+                let badge = *badge || (*key == "high_contrast_mode" && self.high_contrast_badge());
                 let row = self.switch_row(
                     key,
                     label,
-                    *badge,
+                    badge,
                     self.messaging_description(key).unwrap_or(description),
                     on,
                     disabled,

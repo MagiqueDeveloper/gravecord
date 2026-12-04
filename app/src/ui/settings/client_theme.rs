@@ -348,6 +348,96 @@ pub(in crate::ui) fn token_cover(name: &str, radius: f32) -> Option<AnyElement> 
     cover_with(radius, 0., opacity, opacity)
 }
 
+/// What a page's 1px top border (`border-top: 1px solid var(--app-frame-border)`) lies on. The border alone is
+/// translucent, and under a colour theme nothing covers the window's gradient in the content column: over it, the
+/// border came out as a bright line under the title bar.
+#[derive(Clone, Copy)]
+pub(in crate::ui) enum BorderOver {
+    /// The element's own background, already painted under the row.
+    Painted,
+    /// The chat's surface (`.chat_z_gUBg`, 264141; `.container_zrUwGA`, 599618): `--background-gradient-chat`, else
+    /// `--background-base-lowest`.
+    Chat,
+    /// The chat's surface on a page whose own colour is `--background-base-lower` without a theme
+    /// (`.container_nMe-a6`, dda4d7: `background-color: var(--background-gradient-chat, var(--background-base-lower))`).
+    ChatOnLower,
+    /// No background of the page: the window's own, `.bg_Fd0FEH` (555956):
+    /// `var(--background-gradient-app-frame, var(--background-base-lowest))` (`.container_I4BhVZ`, 228393).
+    Frame,
+}
+
+/// `--custom-background-gradient-higher-opacity`, the app frame's (`--custom-background-gradient-opacity-app-frame`)
+/// of `.custom-client-theme` (419070): dark `0.42 + amount * 0.4 * 0.7`, light `0.325 + amount * 0.5 * 0.65`.
+fn frame_opacity(light: bool, amount: f32) -> f32 {
+    if light {
+        0.325 + amount * 0.5 * 0.65
+    } else {
+        0.42 + amount * 0.4 * 0.7
+    }
+}
+
+/// `--background-gradient-app-frame` over the bare window gradient while a colour theme is on: what the window shows
+/// where no surface of a page lies (`.bg_Fd0FEH`, 555956). `None` without a colour theme.
+pub(in crate::ui) fn app_frame_layer() -> Option<Rgba> {
+    let swatch = active()?;
+    let light = is_light(swatch);
+    Some(layer(
+        frame_opacity(light, custom_mix_amount().unwrap_or(1.)),
+        light,
+    ))
+}
+
+/// A header bar's background, `.themed_ybUK7Z` (436803): `--background-gradient-lower` in a dark theme,
+/// `--background-gradient-lowest` in a light one (a chat's own header points that at `--background-gradient-chat`,
+/// 264141, the same value under a client theme). Under `.custom-client-theme` (419070) both are the window's gradient
+/// under `0.51 + amount * 0.4 * 0.85`, darker than the chat surface below the header in a dark theme. Without a colour
+/// theme, `--__header-bar-background`: `--background-base-lower`.
+pub(in crate::ui) fn header_bar_background() -> Rgba {
+    match active() {
+        Some(swatch) => layer(
+            header_bar_opacity(custom_mix_amount().unwrap_or(1.)),
+            is_light(swatch),
+        ),
+        None => color("--background-base-lower"),
+    }
+}
+
+fn header_bar_opacity(amount: f32) -> f32 {
+    0.51 + amount * 0.4 * 0.85
+}
+
+fn border_surface(over: BorderOver) -> Option<Rgba> {
+    let themed = active().is_some();
+    match over {
+        BorderOver::Painted => None,
+        BorderOver::Chat if themed => Some(color("--background-base-lower")),
+        BorderOver::Chat => Some(color("--background-base-lowest")),
+        BorderOver::ChatOnLower => Some(color("--background-base-lower")),
+        BorderOver::Frame => app_frame_layer().or_else(|| Some(color("--background-base-lowest"))),
+    }
+}
+
+/// The 1px top border of a page beside the channel list as a row in the flow, over `over`. The border is a fill of
+/// its own over the background: the quad shader mirrors a pixel about the quad's centre to pick its border, so a 1px
+/// quad's single row reads the bottom border (none).
+pub(in crate::ui) fn frame_border_row(over: BorderOver) -> gpui::Div {
+    div()
+        .flex_none()
+        .h(px(1.))
+        .when_some(border_surface(over), |row, surface| row.bg(surface))
+        .child(div().size_full().bg(color("--app-frame-border")))
+}
+
+/// The same border laid over the top row of a positioned parent (its padding box), for a page that keeps the row as
+/// 1px of top padding.
+pub(in crate::ui) fn frame_border_overlay(over: BorderOver) -> gpui::Div {
+    frame_border_row(over)
+        .absolute()
+        .top_0()
+        .left_0()
+        .right_0()
+}
+
 /// `.custom-theme-background .panels_pog62O { border-color: var(--app-frame-border) }`: the user panel's border while
 /// a colour theme is on, `--border-muted` otherwise.
 pub(in crate::ui) fn panels_border() -> &'static str {
@@ -532,10 +622,11 @@ fn backdrop_shades(
     light: bool,
     amount: f32,
 ) -> [Shade; 3] {
-    let (frame, side) = if light {
-        (0.325 + amount * 0.5 * 0.65, 0.42 + amount * 0.4 * 0.7)
+    let frame = frame_opacity(light, amount);
+    let side = if light {
+        0.42 + amount * 0.4 * 0.7
     } else {
-        (0.42 + amount * 0.4 * 0.7, 0.45 + amount * 0.4 * 0.75)
+        0.45 + amount * 0.4 * 0.75
     };
     let below_title = (height - title_h).max(0.);
     [
@@ -1003,6 +1094,50 @@ impl Root {
         cx.notify();
     }
 
+    /// Capture only: a colour theme on screen for this run, nothing saved or sent. `preset <name or id>`,
+    /// `custom <rrggbb[,rrggbb...]> <angle> <base mix> dark|light`, `off`. Run it after the start has settled: a later
+    /// change of the account's theme puts the saved one back.
+    #[cfg(feature = "capture")]
+    pub(crate) fn script_client_theme(&mut self, words: &[&str]) -> String {
+        match words {
+            ["off"] => {
+                show_preset(None);
+                set_theme(Theme::Darker);
+                "off".to_owned()
+            }
+            ["preset", name @ ..] if !name.is_empty() => {
+                let name = name.join(" ");
+                let id = name.parse::<u64>().ok().or_else(|| preset_id(&name));
+                let Some(index) = id.and_then(swatch_of_preset) else {
+                    return format!("no preset {name}");
+                };
+                set_theme(base_of(&SWATCHES[index]));
+                show_preset(id);
+                format!("preset {}", SWATCHES[index].name)
+            }
+            ["custom", colours, angle, base_mix, mode] => {
+                let colors: Result<Vec<u32>, _> = colours
+                    .split(',')
+                    .map(|hex| u32::from_str_radix(hex.trim_start_matches('#'), 16))
+                    .collect();
+                let (Ok(colors), Ok(angle), Ok(base_mix)) =
+                    (colors, angle.parse::<f32>(), base_mix.parse::<f32>())
+                else {
+                    return "cannot read the custom theme".to_owned();
+                };
+                show_custom(&Custom {
+                    colors,
+                    angle,
+                    base_mix,
+                    light: *mode == "light",
+                });
+                format!("custom {colours} {angle} {base_mix} {mode}")
+            }
+            _ => "usage: client-theme preset <name|id> | custom <rrggbb,...> <angle> <base mix> dark|light | off"
+                .to_owned(),
+        }
+    }
+
     /// Every frame: the theme rules of `theme_state` put the palette and colour theme on screen.
     pub(in crate::ui) fn sync_client_theme(&mut self) {
         HIGH_CONTRAST.store(self.pref_on("high_contrast_mode", false), Ordering::Relaxed);
@@ -1451,6 +1586,20 @@ mod tests {
             assert_eq!(shades[1].x + shades[1].w, shades[2].x);
             assert_eq!(shades[2].x + shades[2].w, 375.);
         }
+    }
+
+    #[test]
+    fn a_header_bar_lies_under_the_lower_layer_not_the_chat_one() {
+        // A custom theme of #5865f2 at base mix 74: the official Friends header is (29,33,79), the chat surface under
+        // it (32,37,88).
+        let amount = (30. + 0.7 * (100. - 74.)) / 100.;
+        // `layer` keeps the opacity as an 8-bit alpha.
+        let over = |opacity: f32| {
+            let alpha = (opacity * 255.).round() / 255.;
+            [88., 101., 242.].map(|c: f32| (c * (1. - alpha)).round() as u8)
+        };
+        assert_eq!(over(header_bar_opacity(amount)), [29, 33, 79]);
+        assert_eq!(over(0.48 + amount * 0.4 * 0.8), [32, 37, 88]);
     }
 
     #[test]

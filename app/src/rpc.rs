@@ -42,6 +42,14 @@ pub fn set_party_privacy(friends: bool, voice: bool) {
     PARTY_VOICE.store(voice, Ordering::Relaxed);
 }
 
+/// The two party privacy settings: (friends, voice channel).
+pub fn party_privacy() -> (bool, bool) {
+    (
+        PARTY_FRIENDS.load(Ordering::Relaxed),
+        PARTY_VOICE.load(Ordering::Relaxed),
+    )
+}
+
 struct Rest(Arc<Client>);
 
 impl Directory for Rest {

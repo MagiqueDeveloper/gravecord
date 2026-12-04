@@ -866,6 +866,17 @@ impl Root {
         cx.notify();
     }
 
+    /// Capture only: the New Thread panel beside the open channel, as the threads popout's Create button opens it.
+    #[cfg(feature = "capture")]
+    pub(crate) fn script_new_thread(&mut self, window: &mut Window, cx: &mut Context<Self>) -> String {
+        self.open_new_thread(window, cx);
+        if self.new_thread.is_some() {
+            "new-thread: open".to_owned()
+        } else {
+            "new-thread: no channel".to_owned()
+        }
+    }
+
     pub(super) fn open_new_thread(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(parent) = self.channel else {
             return;
@@ -1777,6 +1788,7 @@ impl Root {
     /// bottom the thread icon, Thread Name, Private Thread and the first message's composer.
     pub(super) fn new_thread_panel(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let form = self.new_thread.as_ref()?;
+        let themed = super::settings::client_theme::active().is_some();
         let private = form.private;
         let from_message = form.starter.is_some();
         let starter = form.starter.as_ref().map(|message| {
@@ -1825,24 +1837,47 @@ impl Root {
                 .flex_none()
                 .w(px(480.))
                 .h_full()
-                .rounded_tl(px(12.))
-                .border_t_1()
-                .border_l_1()
                 // `container_FrbQJp`: the same border colour as the chat column's and the channel list's, over the
                 // page behind it (the capture's border pixels are the colour over the page, not over the panel).
+                .when(!themed, |panel| {
+                    panel.rounded_tl(px(12.)).border_t_1().border_l_1()
+                })
                 .border_color(color("--background-mod-subtle"))
                 .relative()
                 .flex()
                 .flex_col()
-                .child(
-                    div()
-                        .absolute()
-                        .top_0()
-                        .left_0()
-                        .size_full()
-                        .rounded_tl(px(11.))
-                        .bg(color("--background-base-lower")),
-                )
+                // Under a colour theme nothing covers the window's gradient behind the panel: the panel is
+                // `--background-gradient-app-frame` (189908), and so is the window around its rounded corner
+                // (`.bg_Fd0FEH`), so the fill is square and the border with its corner is laid over it.
+                .when(themed, |panel| {
+                    panel
+                        .pt(px(1.))
+                        .pl(px(1.))
+                        .when_some(
+                            super::settings::client_theme::app_frame_layer(),
+                            |panel, frame| panel.bg(frame),
+                        )
+                        .child(
+                            div()
+                                .absolute()
+                                .inset_0()
+                                .rounded_tl(px(12.))
+                                .border_t_1()
+                                .border_l_1()
+                                .border_color(color("--background-mod-subtle")),
+                        )
+                })
+                .when(!themed, |panel| {
+                    panel.child(
+                        div()
+                            .absolute()
+                            .top_0()
+                            .left_0()
+                            .size_full()
+                            .rounded_tl(px(11.))
+                            .bg(color("--background-base-lower")),
+                    )
+                })
                 .child(
                     div()
                         .h(px(49.))

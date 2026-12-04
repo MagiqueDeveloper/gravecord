@@ -423,10 +423,10 @@ impl Root {
         }
         let palette = self.profile_palette(user.id, self.guild, false);
         let themed = palette.theme.is_some();
-        let light = palette
-            .theme
-            .as_ref()
-            .is_some_and(super::profile_theme::ProfileTheme::light);
+        let light = palette.theme.as_ref().map_or(
+            super::theme() == dc_tokens::Theme::Light,
+            super::profile_theme::ProfileTheme::light,
+        );
         let strong: Hsla = palette.text;
         let default: Hsla = palette.token("--text-default").into();
         let subtle: Hsla = palette.subtle;
@@ -543,8 +543,8 @@ impl Root {
             .size(px(32.))
             .rounded_full()
             .border_1()
-            .border_color(hsla(0., 0., 1., 0.08))
-            .bg(hsla(0., 0., 0., 0.56))
+            .border_color(color("--opacity-white-8"))
+            .bg(color("--control-overlay-secondary-background-default"))
             .flex()
             .items_center()
             .justify_center()
@@ -806,22 +806,7 @@ impl Root {
                 inset: false,
             }]
         } else {
-            vec![
-                BoxShadow {
-                    color: hsla(0., 0., if light { 0. } else { 1. }, 0.08),
-                    offset: point(px(0.), px(0.)),
-                    blur_radius: px(0.),
-                    spread_radius: px(1.),
-                    inset: false,
-                },
-                BoxShadow {
-                    color: hsla(0., 0., 0., 0.24),
-                    offset: point(px(0.), px(12.)),
-                    blur_radius: px(24.),
-                    spread_radius: px(0.),
-                    inset: false,
-                },
-            ]
+            vec![super::shadow_border_in(light), super::shadow_high_in(light)]
         };
         let card = div()
             .id("profile-popout")

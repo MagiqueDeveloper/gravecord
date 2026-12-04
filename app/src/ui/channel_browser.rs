@@ -67,6 +67,12 @@ fn browser_header(guild: &Guild) -> gpui::Div {
         .parity_below("browser-header", 1.)
         .h(px(50.))
         .flex_none()
+        .relative()
+        .pt(px(1.))
+        // `.header_xTP3zy` (`container_ybUK7Z`): a 1px `--app-frame-border` top border over the page's background.
+        .child(super::settings::client_theme::frame_border_overlay(
+            super::settings::client_theme::BorderOver::Painted,
+        ))
         .px(px(20.))
         .border_b_1()
         .border_color(color("--border-subtle"))

@@ -3718,6 +3718,23 @@ impl Stores {
         patch
     }
 
+    /// `textAndImages.diversitySurrogate.value` (`EmojiStore.diversitySurrogate`): `None` when the account never chose a
+    /// default skin tone, empty for the default tone.
+    pub fn diversity_surrogate(&self) -> Option<&str> {
+        settings::diversity_surrogate_in(&self.settings_raw)
+    }
+
+    /// Sets the default skin tone: the new value shows at once and the PATCH body value (the whole `text_and_images`
+    /// message) comes back, empty until the account's settings have arrived.
+    pub fn set_diversity_surrogate(&mut self, surrogate: &str) -> String {
+        if !self.settings_loaded {
+            return String::new();
+        }
+        let (patch, updated) = settings::set_diversity_surrogate(&self.settings_raw, surrogate);
+        self.settings_raw = updated;
+        patch
+    }
+
     /// `voiceAndVideo.videoBackgroundFilterDesktop` as the account holds it, `None` when no member is set.
     pub fn video_background(&self) -> Option<settings::VideoBackgroundFilter> {
         settings::video_background_in(&self.settings_raw)

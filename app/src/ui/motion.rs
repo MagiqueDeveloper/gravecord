@@ -2058,7 +2058,7 @@ pub fn driver() -> AnyElement {
     gpui::deferred(
         canvas(
             |_, _, _| (),
-            |_, _, window, _| {
+            |_, _, window, cx| {
                 ghosts_step(window);
                 let root = window.current_view();
                 let wake = with(|motion| {
@@ -2076,13 +2076,13 @@ pub fn driver() -> AnyElement {
                 match wake {
                     RootWake::None => {}
                     // Only the main view's own drawing moves: its regions keep their frames.
-                    RootWake::Main => window.on_next_frame(|_, cx| super::regions::wake_main(cx)),
+                    RootWake::Main => paced(window, cx, super::regions::wake_main),
                     // The main view's notify redraws every region (they observe it).
-                    RootWake::Root => window.request_animation_frame(),
-                    RootWake::Everywhere => {
-                        window.request_animation_frame();
-                        window.on_next_frame(|_, cx| super::regions::notify_all(cx));
-                    }
+                    RootWake::Root => paced(window, cx, super::regions::notify_root),
+                    RootWake::Everywhere => paced(window, cx, |cx| {
+                        super::regions::notify_root(cx);
+                        super::regions::notify_all(cx);
+                    }),
                 }
             },
         )
@@ -2091,6 +2091,53 @@ pub fn driver() -> AnyElement {
     )
     .with_priority(usize::MAX)
     .into_any_element()
+}
+
+/// Runs `wake` on the next tick of the shared frame clock (the grid of `gif_tiles::shared_epoch` at the refresh
+/// interval of the window's display, 60 a second when the display does not say): a moving thing is drawn no more
+/// often than the display shows frames, however fast the platform hands out frame callbacks, and every animation of
+/// the window wakes on the same ticks.
+fn paced(
+    window: &mut gpui::Window,
+    cx: &mut gpui::App,
+    wake: impl FnOnce(&mut gpui::App) + 'static,
+) {
+    let wait = until_tick(
+        window.refresh_interval(cx),
+        super::gif_tiles::shared_epoch(),
+        Instant::now(),
+    );
+    window
+        .spawn(cx, async move |cx| {
+            cx.background_executor().timer(wait).await;
+            let _ = cx.update(|_, cx| wake(cx));
+        })
+        .detach();
+}
+
+/// Redraws the main view alone (none of its regions) on the next tick of the shared frame clock: for something the
+/// main view paints by itself frame by frame.
+pub(crate) fn wake_main_paced(window: &mut gpui::Window, cx: &mut gpui::App) {
+    if is_frozen() {
+        return;
+    }
+    paced(window, cx, super::regions::wake_main);
+}
+
+/// The time from `now` to the next tick of the grid that starts at `epoch` and steps by the display's refresh
+/// interval (16.67 ms when unknown, never under 4 ms).
+fn until_tick(
+    interval: Option<std::time::Duration>,
+    epoch: Instant,
+    now: Instant,
+) -> std::time::Duration {
+    let step = interval
+        .filter(|interval| *interval >= std::time::Duration::from_millis(4))
+        .unwrap_or(std::time::Duration::from_nanos(16_666_667))
+        .as_nanos();
+    let since = now.saturating_duration_since(epoch).as_nanos();
+    let next = (since / step + 1) * step;
+    std::time::Duration::from_nanos((next - since) as u64)
 }
 
 /// What the main view's driver asks for after a frame.
@@ -2104,6 +2151,41 @@ enum RootWake {
     Root,
     /// Something drawn where no view was known moves: every view.
     Everywhere,
+}
+
+#[cfg(test)]
+mod pacing_tests {
+    use super::until_tick;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn a_wake_waits_for_the_next_tick_of_the_display() {
+        let epoch = Instant::now();
+        let hz60 = Some(Duration::from_nanos(16_666_667));
+        assert_eq!(
+            until_tick(hz60, epoch, epoch + Duration::from_millis(10)),
+            Duration::from_nanos(6_666_667)
+        );
+        // On a tick the wake goes to the next one: never two frames in one refresh.
+        assert_eq!(
+            until_tick(hz60, epoch, epoch),
+            Duration::from_nanos(16_666_667)
+        );
+        // An unknown or implausible interval counts as 60 a second.
+        assert_eq!(
+            until_tick(None, epoch, epoch),
+            Duration::from_nanos(16_666_667)
+        );
+        assert_eq!(
+            until_tick(Some(Duration::from_millis(1)), epoch, epoch),
+            Duration::from_nanos(16_666_667)
+        );
+        let hz144 = Some(Duration::from_nanos(6_944_444));
+        assert_eq!(
+            until_tick(hz144, epoch, epoch),
+            Duration::from_nanos(6_944_444)
+        );
+    }
 }
 
 fn root_wake(live: bool, everywhere: bool, root_active: bool, root_local: bool) -> RootWake {
@@ -2125,7 +2207,7 @@ fn root_wake(live: bool, everywhere: bool, root_active: bool, root_local: bool) 
 pub fn region_driver() -> AnyElement {
     canvas(
         |_, _, _| (),
-        |_, _, window, _| {
+        |_, _, window, cx| {
             let view = window.current_view();
             let want = with(|motion| {
                 let want = motion.wants_frame(view) && motion.frozen.is_none();
@@ -2135,7 +2217,7 @@ pub fn region_driver() -> AnyElement {
                 want
             });
             if want {
-                window.request_animation_frame();
+                paced(window, cx, move |cx| cx.notify(view));
             }
         },
     )

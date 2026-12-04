@@ -7,6 +7,7 @@ use super::{Kind, Mode, Open, text};
 use crate::parity::Parity;
 use crate::ui::modal::{self, Tone};
 use crate::ui::motion::Posed as _;
+use crate::ui::settings::client_theme::solid;
 use crate::ui::{Root, color, icon};
 use dc_state::User;
 use gpui::{
@@ -214,7 +215,7 @@ impl Root {
             .w(px(if wide { 224. } else { width }))
             .h(px(if wide { 42. } else { 80. }))
             .rounded(px(if wide { 8. } else { 4. }))
-            .when(!wide, |this| this.bg(color("--background-base-lowest")))
+            .when(!wide, |this| this.bg(solid("--background-base-lowest")))
             .when(kind == Kind::Decoration, |this| {
                 this.flex()
                     .items_center()
@@ -403,7 +404,7 @@ impl Root {
             .h(px(80.))
             .flex_none()
             .rounded(px(4.))
-            .bg(color("--background-base-lowest"))
+            .bg(solid("--background-base-lowest"))
             .when(selected, |this| {
                 this.border_2().border_color(color("--border-focus"))
             })
@@ -614,7 +615,7 @@ impl Root {
             .w(px(width))
             .h(px(height))
             .rounded(px(12.))
-            .bg(color("--background-surface-high"))
+            .bg(solid("--background-surface-high"))
             .border_1()
             .border_color(color("--border-subtle"))
             .flex()
@@ -870,7 +871,7 @@ impl Root {
                     .h(px(190.))
                     .flex_none()
                     .rounded(px(8.))
-                    .bg(color("--background-base-lower"))
+                    .bg(solid("--background-base-lower"))
                     .overflow_hidden()
                     .flex()
                     .flex_col()
@@ -941,7 +942,7 @@ impl Root {
                             .w(px(208.))
                             .h(px(208.))
                             .rounded(px(8.))
-                            .bg(color("--background-base-lowest"))
+                            .bg(solid("--background-base-lowest"))
                             .flex()
                             .items_center()
                             .justify_center()
@@ -956,7 +957,7 @@ impl Root {
                             .w(px(56.))
                             .h(px(208.))
                             .rounded(px(8.))
-                            .bg(color("--background-base-lowest"))
+                            .bg(solid("--background-base-lowest"))
                             .flex()
                             .flex_col()
                             .items_center()
@@ -1023,7 +1024,7 @@ impl Root {
                     .overflow_hidden()
                     .border_1()
                     .border_color(color("--border-subtle"))
-                    .bg(color("--background-base-low"))
+                    .bg(solid("--background-base-low"))
                     .child(div().h(px(105.)).bg(rgba(0x5c64f4ff)))
                     .child(
                         div()
@@ -1032,7 +1033,7 @@ impl Root {
                             .top(px(55.))
                             .size(px(92.))
                             .rounded_full()
-                            .bg(color("--background-base-low"))
+                            .bg(solid("--background-base-low"))
                             .p(px(6.))
                             .child(
                                 div()

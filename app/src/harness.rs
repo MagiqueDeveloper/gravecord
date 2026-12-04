@@ -494,10 +494,16 @@ pub async fn run(
                 });
                 let _ = writeln!(output, "{note:?}");
             }
-            // Capture only: `profile-popout <user id>` opens that person's popout as if their name at 400,80 was pressed.
-            ["profile-popout", user] => {
+            // Capture only: `profile-popout <user id> [x y width height]` opens that person's popout as if their name
+            // at those bounds (400,80 40x20 when left out) was pressed.
+            ["profile-popout", user, rest @ ..] => {
                 let user = user.parse::<u64>().unwrap_or(0);
-                let note = root.update(cx, |root, cx| root.script_profile_popout(user, cx));
+                let bounds: Vec<f32> = rest.iter().filter_map(|value| value.parse().ok()).collect();
+                let anchor = match bounds.as_slice() {
+                    [x, y, width, height] => Some((*x, *y, *width, *height)),
+                    _ => None,
+                };
+                let note = root.update(cx, |root, cx| root.script_profile_popout(user, anchor, cx));
                 let _ = writeln!(output, "{note}");
             }
             // Capture only: `menu-run <row label with _ for spaces>` runs a row of the open message menu.
@@ -1442,6 +1448,16 @@ pub async fn run(
                     std::sync::atomic::Ordering::Relaxed,
                 );
             }
+            // A colour theme on screen for this run only, as the Appearance page would draw it (nothing is saved).
+            ["client-theme", rest @ ..] => {
+                let line = root.update(cx, |root, cx| {
+                    let line = root.script_client_theme(rest);
+                    cx.refresh_windows();
+                    cx.notify();
+                    line
+                });
+                let _ = writeln!(output, "client-theme: {line}");
+            }
             // A preference of the proto settings, read as the account holds it, or changed as its row would.
             ["pref", rest @ ..] => {
                 let line = root.update(cx, |root, cx| {
@@ -1716,11 +1732,16 @@ pub async fn run(
                 let line = root.update(cx, |root, cx| root.script_server_shop(&arg, cx));
                 let _ = writeln!(output, "{line}");
             }
-            // `onboarding-flow [cover|connections|prompt|rules]`: Member-facing Server Onboarding flow (215764).
+            // `onboarding-flow [cover|connections|prompt|dropdown|dropdown-open|rules]`: the member onboarding flow
+            // (215764) of the open server on that step (`ui/member_onboarding.rs`), in memory.
             ["onboarding-flow", rest @ ..] => {
                 let arg = rest.join(" ");
-                let line = root.update(cx, |root, cx| root.script_onboarding_flow(&arg, cx));
-                let _ = writeln!(output, "{line}");
+                let line = cx.update(|cx| {
+                    window.update(cx, |_, window, cx| {
+                        root.update(cx, |root, cx| root.script_onboarding_flow(&arg, window, cx))
+                    })
+                });
+                let _ = writeln!(output, "{line:?}");
             }
             // `nitro-referral [select|remind|sent|error|rowerr|bannererr]`: Share Nitro Trial Friend Picker (581846).
             ["nitro-referral", rest @ ..] => {
@@ -3397,6 +3418,10 @@ pub async fn run(
                     .unwrap_or_else(|_| "template-accept: window closed".to_owned());
                 let _ = writeln!(output, "{msg}");
             }
+            ["shop-countdown", seconds] => {
+                let msg = root.update(cx, |root, cx| root.script_shop_countdown(seconds, cx));
+                let _ = writeln!(output, "{msg}");
+            }
             ["shop-error", rest @ ..] => {
                 let arg = rest.join(" ");
                 let msg = root.update(cx, |root, cx| root.script_shop_error(&arg, cx));
@@ -3622,6 +3647,14 @@ pub async fn run(
                         root.update(cx, |root, cx| root.script_share_moment(&arg, window, cx))
                     })
                     .unwrap_or_else(|_| "share-moment: window closed".to_owned());
+                let _ = writeln!(output, "{msg}");
+            }
+            ["new-thread"] => {
+                let msg = window
+                    .update(cx, |_, window, cx| {
+                        root.update(cx, |root, cx| root.script_new_thread(window, cx))
+                    })
+                    .unwrap_or_else(|_| "new-thread: window closed".to_owned());
                 let _ = writeln!(output, "{msg}");
             }
             ["share-custom-theme", rest @ ..] => {

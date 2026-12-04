@@ -9,6 +9,7 @@ use gpui::{
 };
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
 use std::time::Duration;
 
 /// `GET /guilds/{id}/onboarding`, the key the channel browser and the onboarding flow share.
@@ -26,6 +27,11 @@ const EMOJI_SIZE: f32 = 22.;
 
 /// `ME.MULTIPLE_CHOICE` of module 539916 (`DROPDOWN` is 1).
 const MULTIPLE_CHOICE: u64 = 0;
+/// `ME.DROPDOWN`: the question shows the combobox instead of the option buttons.
+pub(super) const DROPDOWN: u64 = 1;
+
+/// What a dropdown question does with one answer: the option, and whether it is now selected.
+pub(super) type OnSelect = Rc<dyn Fn(&mut Root, Id, bool, &mut Context<Root>)>;
 
 /// An option's emoji: `emoji` (`{id, name, animated}`) as module 539916 `I` reads it, or the flat
 /// `emoji_id`/`emoji_name`/`emoji_animated` fields that module 539916 `SA` also writes.
@@ -315,6 +321,12 @@ pub(super) struct Store {
     save_guild: Option<Id>,
     /// The server whose Channels & Roles Customize tab was drawn last, for its mount and unmount effects.
     pub mounted: Option<Id>,
+    /// `MemberVerificationFormStore` (60175) as the onboarding flow reads it: each server's join form
+    /// (`version`, `form_fields`), an empty one after a failed fetch.
+    pub verification_forms: HashMap<Id, Value>,
+    /// `getInviteKeyForGuildId` of `InviteStore` (299091): the key of the invite last resolved or accepted for each
+    /// server.
+    pub invite_keys: HashMap<Id, String>,
 }
 
 impl Store {
@@ -325,6 +337,11 @@ impl Store {
                 .fetched_at
                 .get(&guild)
                 .is_none_or(|at| now - at > REFETCH_MS)
+    }
+
+    /// `isLoading` of 591552 for one server.
+    pub(super) fn is_loading(&self, guild: Id) -> bool {
+        self.loading.contains(&guild)
     }
 
     pub(super) fn fetch_started(&mut self, guild: Id) {
@@ -770,6 +787,17 @@ impl Root {
         emoji: &OptionEmoji,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
+        self.onboarding_option_emoji_spaced(option, emoji, 12., cx)
+    }
+
+    /// [`Self::onboarding_option_emoji`] with `gap` after it (none in the combobox's leading box).
+    pub(super) fn onboarding_option_emoji_spaced(
+        &self,
+        option: Id,
+        emoji: &OptionEmoji,
+        gap: f32,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
         let known_animated = emoji.id.is_some_and(|id| {
             self.stores
                 .guilds
@@ -785,7 +813,7 @@ impl Root {
             .id(SharedString::from(hover_key.clone()))
             .flex_none()
             .self_center()
-            .mr(px(12.))
+            .mr(px(gap))
             .size(px(EMOJI_SIZE))
             .when(emoji.animated || known_animated, |this| {
                 this.on_hover(self.avatar_hover(hover_key.clone(), cx))
@@ -825,6 +853,71 @@ impl Root {
                     .into_any_element()
             }
         })
+    }
+
+    /// A DROPDOWN question (module 839447 over the design-system combobox): each option by its title, its emoji
+    /// before it (`renderOptionPrefix`), and, for an option with an emoji, the suffix (`suffix_WpMpCz`) with the NEW
+    /// badge of an unseen option when `can_be_new`. The member count of the suffix (`memberCount_WpMpCz`) stays at
+    /// opacity 0 in this list (only `[data-searchable-select-option]` rows show it), so it is not drawn. A change
+    /// asks `on_select` for each answer that changes, as `el` of 215764 and `np` of 624186 do.
+    pub(super) fn onboarding_question_dropdown(
+        &self,
+        key: String,
+        prompt: &Prompt,
+        answered: &[Id],
+        can_be_new: bool,
+        on_select: OnSelect,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let options = prompt
+            .options
+            .iter()
+            .map(|option| {
+                let has_emoji = option
+                    .emoji
+                    .as_ref()
+                    .is_some_and(|emoji| emoji.id.is_some() || emoji.name.is_some());
+                let leading = option
+                    .emoji
+                    .as_ref()
+                    .filter(|_| has_emoji)
+                    .and_then(|emoji| self.onboarding_option_emoji_spaced(option.id, emoji, 0., cx));
+                let trailing = (has_emoji && can_be_new && option.is_unseen).then(|| {
+                    div()
+                        .flex()
+                        .gap(px(4.))
+                        .child(div().self_start().flex().child(super::settings::new_badge()))
+                        .into_any_element()
+                });
+                super::ds::combobox::ComboOption {
+                    id: option.id,
+                    label: option.title.clone(),
+                    leading,
+                    trailing,
+                }
+            })
+            .collect();
+        let selected: Vec<Id> = prompt
+            .options
+            .iter()
+            .map(|option| option.id)
+            .filter(|id| answered.contains(id))
+            .collect();
+        let before = selected.clone();
+        self.combobox(
+            super::ds::combobox::Spec {
+                key: key.into(),
+                options,
+                selected,
+                required: false,
+                on_change: Rc::new(move |this, next, cx| {
+                    for (option, on) in super::ds::combobox::changes(&before, &next) {
+                        on_select(this, option, on, cx);
+                    }
+                }),
+            },
+            cx,
+        )
     }
 
     /// `OnboardingOptionButton` (module 164048, CSS 455168) without its member count (`hideMemberCount`): the emoji,
@@ -1462,6 +1555,36 @@ mod tests {
         let onboarding = store.guilds[&7].responses_body(true, 1);
         assert_eq!(onboarding["onboarding_responses"], json!(["11", "12"]));
         assert_eq!(onboarding["onboarding_prompts_seen"], json!({ "1": 1 }));
+    }
+
+    #[test]
+    fn a_dropdown_answers_through_the_combobox_as_215764_does() {
+        use super::super::ds::combobox::{changes, picked, removed};
+        let mut store = Store::default();
+        store.fetched(7, &wire(), 0);
+        let order: Vec<Id> = store.guilds[&7]
+            .prompt(2)
+            .map(|prompt| prompt.options.iter().map(|option| option.id).collect())
+            .unwrap_or_default();
+        let choose = |store: &mut Store, next: fn(&[Id], &[Id]) -> Option<Vec<Id>>| {
+            let answered = store.guilds[&7].responses_for_prompt(2);
+            let next = next(&order, &answered).unwrap_or_default();
+            for (option, on) in changes(&answered, &next) {
+                store.select_option(7, 2, option, on);
+            }
+        };
+        choose(&mut store, |order, answered| picked(order, answered, 21, false));
+        assert_eq!(store.guilds[&7].responses_for_prompt(2), vec![21]);
+        // The combobox adds 22 next to 21; the single-select prompt keeps 22 alone.
+        choose(&mut store, |order, answered| picked(order, answered, 22, false));
+        assert_eq!(store.guilds[&7].responses_for_prompt(2), vec![22]);
+        let body = store.guilds[&7].responses_body(false, 1);
+        assert_eq!(body["onboarding_responses"], json!(["11", "22"]));
+        // A tag's remove deselects it.
+        choose(&mut store, |_, answered| removed(answered, 22, false));
+        assert!(store.guilds[&7].responses_for_prompt(2).is_empty());
+        let body = store.guilds[&7].responses_body(false, 1);
+        assert_eq!(body["onboarding_responses"], json!(["11"]));
     }
 
     #[test]

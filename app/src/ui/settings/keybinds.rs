@@ -6,6 +6,7 @@
 //! A keybind is acted on from two places: the system-wide hook (`dc_hotkey`, never started in a harness run) and
 //! the keys of the window itself, so the same decision runs in both and a script can prove it.
 
+use super::client_theme::solid;
 use super::model::Choice;
 use super::render::{plain_switch, select_field_open};
 use super::voice::{
@@ -693,8 +694,8 @@ impl Root {
                     .p(px(8.))
                     .rounded(px(4.))
                     .border_1()
-                    .border_color(color("--background-base-lowest"))
-                    .bg(color("--background-base-lower"))
+                    .border_color(solid("--background-base-lowest"))
+                    .bg(solid("--background-base-lower"))
                     .text_size(px(16.))
                     .line_height(px(20.))
                     .text_color(color("--text-default"))

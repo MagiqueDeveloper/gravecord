@@ -7,6 +7,7 @@
 //! The open FAQ answer's height is estimated. The three "Learn more" links (header, Nitro banner, FAQ answer) open the `GUILD_BOOSTING_FAQ` article.
 
 use super::Root;
+use super::client_theme::solid;
 use crate::ui::nitro::{oklab, rgb};
 use crate::ui::{color, icon};
 use dc_state::Id;
@@ -46,10 +47,10 @@ const TABLE: [(&str, [&str; 3], f32); 12] = [
     ("Upload Size Limit", ["10MB", "50MB", "100MB"], 53.),
     ("Video Stage Seats", ["50", "150", "300"], 53.),
     ("Animated Server Icon", ["", "", ""], 73.),
-    ("Server Invite Background", ["", "", ""], 75.),
+    ("Server Invite Background", ["", "", ""], 73.),
     ("Server Banner", ["-", "Static", "Animated"], 57.),
     ("Custom Role Icons", ["-", "", ""], 57.),
-    ("Custom Invite Link", ["-", "-", ""], 57.),
+    ("Custom Invite Link", ["-", "-", ""], 56.),
 ];
 
 /// The level columns' centres, from the capture.
@@ -147,6 +148,13 @@ fn answer_lines(chars: usize) -> f32 {
 }
 
 /// "gravecord fixture" as "gf": the first letter of each word.
+/// Where the closed FAQ list ends: 48px under its heading, nine 46px questions (`listItem_EVXXpI`: 12px padding and a
+/// 1px border around a 20px line) 4px apart.
+fn faq_list_bottom(faq_head: f32) -> f32 {
+    let count = FAQ.len() as f32;
+    faq_head + 48. + count * 46. + (count - 1.) * 4.
+}
+
 fn acronym(name: &str) -> String {
     name.split_whitespace()
         .filter_map(|word| word.chars().next())
@@ -172,7 +180,7 @@ impl Root {
             .rounded(px(8.))
             .border_1()
             .border_color(color("--border-subtle"))
-            .bg(color("--background-surface-high"))
+            .bg(solid("--background-surface-high"))
             .child(
                 at(13., 12.)
                     .size(px(40.))
@@ -297,7 +305,8 @@ impl Root {
                     ),
             );
         // The Nitro banner is for accounts without Nitro; for subscribers, show real boost slots.
-        let mut slots_end_y = 211. + 78.;
+        // The banner (`banner_tWF9s9`, 66px) ends 8px above where a slot list would continue.
+        let mut slots_end_y = 211. + 66. + 8.;
         if !subscriber {
             page = page.child(
                 at(0., 211.)
@@ -438,7 +447,7 @@ impl Root {
                         .rounded(px(8.))
                         .border_1()
                         .border_color(color("--border-subtle"))
-                        .bg(color("--background-surface-high"))
+                        .bg(solid("--background-surface-high"))
                         .child(
                             at(14., 13.)
                                 .size(px(40.))
@@ -568,7 +577,7 @@ impl Root {
                             .rounded(px(8.))
                             .border_1()
                             .border_color(color("--border-subtle"))
-                            .bg(color("--background-surface-high"))
+                            .bg(solid("--background-surface-high"))
                             .flex()
                             .items_center()
                             .justify_between()
@@ -619,7 +628,7 @@ impl Root {
             600.,
             "--text-strong",
         )));
-        let mut top = servers_y + 37.;
+        let mut top = servers_y + 36.;
         for guild in &self.stores.guilds {
             page = page.child(self.boost_server_row(
                 guild.id,
@@ -685,7 +694,7 @@ impl Root {
             row += step;
         }
         // Recognition cards and the FAQ follow the table.
-        let cards_head = row + 14.;
+        let cards_head = row + 16.;
         page = page.child(at(0., cards_head).child(text(
             dc_intl::tr("Give your community a Boost & be recognized"),
             24.,
@@ -703,7 +712,7 @@ impl Root {
                     .rounded(px(16.))
                     .border_1()
                     .border_color(color("--border-subtle"))
-                    .bg(color("--background-surface-high"))
+                    .bg(solid("--background-surface-high"))
                     .child(at(0., 62.).w(px(340.)).flex().justify_center().child(text(
                         dc_intl::tr(label),
                         14.,
@@ -744,7 +753,7 @@ impl Root {
                     } else {
                         "--border-subtle"
                     }))
-                    .bg(color(if expanded {
+                    .bg(solid(if expanded {
                         "--background-surface-highest"
                     } else {
                         "--background-surface-high"
@@ -812,7 +821,7 @@ impl Root {
             );
         }
         page = page.child(list);
-        let total_height = faq_head + 48. + (FAQ.len() as f32) * 56. + open_extra + 64.;
+        let total_height = faq_list_bottom(faq_head) + open_extra + 8.;
         page.h(px(total_height)).into_any_element()
     }
 }
@@ -825,5 +834,14 @@ mod tests {
     fn the_banner_link_is_its_learn_more() {
         assert_eq!(&BANNER_LINE[banner_link()], "Learn more");
         assert!(BOOSTING_ARTICLE.ends_with("/articles/360028038352"));
+    }
+
+    #[test]
+    fn the_table_and_faq_match_the_capture() {
+        // `row_twYJsJ` under the 75px header: 591.6..1278.6 of the page in the server-boost capture.
+        let rows: f32 = TABLE.iter().map(|(_, _, step)| step).sum();
+        assert_eq!(rows, 687.);
+        // `list_eICevE`: 446px tall, 48px under the heading at 1594.6.
+        assert_eq!(faq_list_bottom(0.) - 48., 446.);
     }
 }

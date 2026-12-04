@@ -511,6 +511,34 @@ impl Root {
 /// the entry; `accessibility-darker-cozy`, with the page open, does not): it goes once the page has been opened.
 static ACCESSIBILITY_SEEN: AtomicBool = AtomicBool::new(false);
 
+/// `ACCESSIBILITY_HIGH_CONTRAST_MODE_NEW_BADGE` (module 554146): the dismissible content behind the NEW badge of the
+/// High Contrast row and of the Accessibility sidebar entry (`getDismissibleBadges`, module 158935).
+const HIGH_CONTRAST_BADGE: u16 = 583;
+
+impl Root {
+    /// The badge shows for as long as the account has not dismissed its content (`useDismissibleContent` of module
+    /// 263775).
+    pub(super) fn high_contrast_badge(&self) -> bool {
+        !self.stores.content_dismissed(HIGH_CONTRAST_BADGE)
+    }
+
+    /// `markAsDismissed` of module 466448: leaving the sidebar item the badge sits on, or closing settings, dismisses
+    /// the content.
+    fn dismiss_high_contrast_badge_on_leave(&mut self) {
+        let on_page = self
+            .settings
+            .as_ref()
+            .is_some_and(|open| open.page == Page::Accessibility);
+        if !on_page || self.stores.content_dismissed(HIGH_CONTRAST_BADGE) {
+            return;
+        }
+        let patch = self.stores.dismiss_content(HIGH_CONTRAST_BADGE);
+        if !patch.is_empty() && !crate::storage::settings_writes_blocked() {
+            self.send_proto_patch(patch);
+        }
+    }
+}
+
 /// The Account page lists its own anchors; every other page lists its titled sections.
 fn anchors_of(entry: &Entry) -> Vec<Anchor> {
     if !entry.anchors.is_empty() {
@@ -1191,6 +1219,7 @@ impl Root {
     }
 
     pub(super) fn open_settings(&mut self, cx: &mut Context<Self>) {
+        self.dismiss_high_contrast_badge_on_leave();
         self.full_profile = None;
         self.profile_editor = None;
         self.profile = None;
@@ -1276,6 +1305,7 @@ impl Root {
     /// Closes settings. The layer's exit (opacity to 0, scale to 1.1) is drawn from a copy of its last frame by
     /// `motion::driver`.
     pub(super) fn close_settings(&mut self, cx: &mut Context<Self>) {
+        self.dismiss_high_contrast_badge_on_leave();
         self.settings = None;
         self.close_plugin_filter();
         self.settings_extra.authorized_apps_query.clear();
@@ -1291,6 +1321,9 @@ impl Root {
     /// 12px of padding; its subnav has no height yet). The open page's item goes to its first category, gliding.
     fn settings_nav_clicked(&mut self, page: Page, icon: &'static str) {
         self.settings_extra.panel = None;
+        if page != Page::Accessibility {
+            self.dismiss_high_contrast_badge_on_leave();
+        }
         let Some(open) = self.settings.as_mut() else {
             return;
         };
@@ -1393,7 +1426,8 @@ impl Root {
         }
         let new_badge_after = entry.page == Page::Accessibility
             && !active
-            && !ACCESSIBILITY_SEEN.load(Ordering::Relaxed);
+            && !ACCESSIBILITY_SEEN.load(Ordering::Relaxed)
+            && self.high_contrast_badge();
         // Every page's categories: the open page's list is drawn, and the one of the page just left while it
         // closes.
         let anchors = anchors_of(entry);
@@ -2835,7 +2869,7 @@ impl Root {
                                     .min_w(px(300.))
                                     .max_w(px(728.))
                                     .ml(px(nudge))
-                                    .my(px(64.))
+                                    .my(px(panel_margin_block(viewport_width)))
                                     .px(px(16.))
                                     // `panel_nNq2Vb` clips what the Theme fieldset's min-content width pushes
                                     // past its right edge (the 200% captures).
@@ -3310,6 +3344,15 @@ fn panel_inner_width(viewport_width: f32) -> f32 {
 /// (max-width: 1080px)` of `modal__F9ieB`: no border, no radius, no margin).
 pub(super) const FULL_WINDOW_MODAL: f32 = 1080.;
 
+/// `margin-block` of `panel_nNq2Vb`: `var(--space-64)`, `var(--space-80)` while the window is 1080px wide or less.
+fn panel_margin_block(viewport_width: f32) -> f32 {
+    if viewport_width <= FULL_WINDOW_MODAL {
+        80.
+    } else {
+        64.
+    }
+}
+
 /// `--custom-viewport-padding` of `modal__F9ieB`: 40, and the 32px top bar more above 1600 CSS pixels.
 fn modal_padding(viewport_width: f32) -> f32 {
     if viewport_width > 1600. { 72. } else { 40. }
@@ -3362,7 +3405,19 @@ fn mask_phone(phone: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{age_gated_article, devices, mask_email, mask_phone, run_ranges, scroll_thumb};
+    use super::{
+        age_gated_article, devices, mask_email, mask_phone, panel_margin_block, run_ranges,
+        scroll_thumb,
+    };
+
+    /// `.panel_nNq2Vb` keeps 64px above and below, 80px from a 1080px wide window down.
+    #[test]
+    fn the_panel_margin_follows_the_window_width() {
+        assert_eq!(panel_margin_block(1280.), 64.);
+        assert_eq!(panel_margin_block(1081.), 64.);
+        assert_eq!(panel_margin_block(1080.), 80.);
+        assert_eq!(panel_margin_block(800.), 80.);
+    }
 
     /// The Members table's sideways bar: 844 of 1000 shows 712 of thumb, at the start and at the end.
     #[test]

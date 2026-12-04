@@ -321,24 +321,37 @@ impl Root {
         let answered = entry.map_or_else(Vec::new, |entry| entry.responses_for_prompt(prompt.id));
         let picked = browser.picked.get(&prompt.id).cloned().unwrap_or_default();
         let refused = browser.refused.contains(&prompt.id);
-        let rows = prompt.options.len().div_ceil(columns as usize).max(1) as u16;
-        // GAP: a DROPDOWN prompt (`np`, the multi-select of module 839447) is shown with the option buttons of a
-        // MULTIPLE_CHOICE prompt; the answers and what they send are the same.
         let guild_id = guild.id;
         let prompt_id = prompt.id;
-        let mut grid = div().grid().grid_cols(columns).grid_rows(rows).gap(px(8.));
-        for option in &prompt.options {
-            let option_id = option.id;
-            grid = grid.child(self.onboarding_option_button(
-                option,
-                answered.contains(&option.id),
+        // `np`: a DROPDOWN prompt has the combobox of module 839447 (`canBeNew: !isNew`) where `nf` has the options.
+        let grid: AnyElement = if prompt.kind == onboarding_prompts::DROPDOWN {
+            self.onboarding_question_dropdown(
+                format!("customize-dropdown:{prompt_id}"),
+                prompt,
+                &answered,
                 !prompt.is_new,
-                move |this, selected, cx| {
-                    this.customize_option_selected(guild_id, prompt_id, option_id, selected, cx)
-                },
+                std::rc::Rc::new(move |this, option, selected, cx| {
+                    this.customize_option_selected(guild_id, prompt_id, option, selected, cx)
+                }),
                 cx,
-            ));
-        }
+            )
+        } else {
+            let rows = prompt.options.len().div_ceil(columns as usize).max(1) as u16;
+            let mut grid = div().grid().grid_cols(columns).grid_rows(rows).gap(px(8.));
+            for option in &prompt.options {
+                let option_id = option.id;
+                grid = grid.child(self.onboarding_option_button(
+                    option,
+                    answered.contains(&option.id),
+                    !prompt.is_new,
+                    move |this, selected, cx| {
+                        this.customize_option_selected(guild_id, prompt_id, option_id, selected, cx)
+                    },
+                    cx,
+                ));
+            }
+            grid.into_any_element()
+        };
         let help = self.onboarding_help_runs(guild, prompt, &picked);
         prompt_card()
             .when(prompt.is_new, |card| {

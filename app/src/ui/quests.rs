@@ -47,6 +47,14 @@ const CURRENT_KEY: &str = "quests:current";
 const CLAIMED_KEY: &str = "quests:claimed";
 const BALANCE_KEY: &str = "quests:balance";
 pub(super) const DECISION_KEY: &str = "quests:decision";
+/// The Quest Home hero's decision (`QUESTS_FETCH_QUEST_HOME_HERO`), and its picture.
+const HOME_HERO_KEY: &str = "quests:home-hero";
+pub(super) const HOME_HERO_POSTER_KEY: &str = "quests:home-hero-poster";
+/// `ey` of module 153229: the hero is asked for again after five minutes.
+const HOME_HERO_REFRESH: std::time::Duration = std::time::Duration::from_secs(5 * 60);
+/// `.asset_-l8fcd`: at least 1234 wide (`min-width` over `max-width: 100%`), at least the hero's height, against
+/// the hero's right edge and centred on its height.
+const HOME_HERO_ASSET_MIN_WIDTH: f32 = 1234.;
 const CLAIMED_IMAGE: &str = "quests:claimed-art";
 /// `sX`: the empty Claimed Quests art, 415 by 200, dark (module 317017) and light (module 826223).
 const CLAIMED_ART_DARK: &str = "https://discord.com/assets/4e11cf8e80a816c6.svg";
@@ -176,6 +184,9 @@ pub(super) struct State {
     /// The hero video was asked for, and the size of its first frame once decoded.
     pub hero_requested: bool,
     pub hero_size: Option<(u32, u32)>,
+    /// The Quest Home hero of the last decision (module 153229 `V`), and when it was asked for.
+    pub home_hero: Option<dc_state::quests::HomeHero>,
+    pub home_hero_at: Option<std::time::Instant>,
     /// The claimed card under the pointer (`hovered_HjAsMI`).
     pub claimed_hover: Option<String>,
     /// Quest Home tile under the pointer (module 793217).
@@ -224,6 +235,8 @@ impl Default for State {
             currency: VirtualCurrencyStore::default(),
             hero_requested: false,
             hero_size: None,
+            home_hero: None,
+            home_hero_at: None,
             claimed_hover: None,
             hovered_tile: None,
             open_platform_selector: None,
@@ -266,6 +279,20 @@ fn filters_label(selected: usize) -> String {
 
 /// `object-fit: cover` with an `object-position`: where a picture of `size` lands in a box, as left, top, width and
 /// height in pixels. The picture scales until it covers the box; the overflow is shifted by the position's fractions.
+/// The box of `.asset_-l8fcd` in a hero of `area` for a picture of `size`: as wide as its 1234px minimum (its
+/// `max-width: 100%` is below it and gives way), as tall as the picture at that width or the hero, whichever is more;
+/// against the hero's right edge (`inset-inline-end: 0`), centred on its height (`top: 50%; translateY(-50%)`).
+fn home_hero_asset_box(size: (u32, u32), area: (f32, f32)) -> (f32, f32, f32, f32) {
+    let width = HOME_HERO_ASSET_MIN_WIDTH;
+    let natural = if size.0 > 0 {
+        width * size.1 as f32 / size.0 as f32
+    } else {
+        area.1
+    };
+    let height = natural.max(area.1);
+    (area.0 - width, (area.1 - height) / 2., width, height)
+}
+
 fn cover_at(size: (u32, u32), area: (f32, f32), position: (f32, f32)) -> (f32, f32, f32, f32) {
     let (width, height) = (size.0 as f32, size.1 as f32);
     let scale = (area.0 / width).max(area.1 / height);
@@ -324,7 +351,7 @@ fn tile_shows_external_cta(state: QuestCtaState, quest: &Quest) -> bool {
 }
 
 /// Reverts an optimistic `claimed_at` update and flips an open reward modal for `qid` to `Error` on claim failure.
-fn rollback_quest_claim(
+pub(super) fn rollback_quest_claim(
     quests: &mut [Quest],
     reward_modal: &mut Option<super::quest_reward_modal::QuestRewardModalState>,
     qid: &str,
@@ -452,6 +479,15 @@ impl Root {
                 key: HERO_VIDEO_KEY.to_owned(),
                 url: HERO_VIDEO.to_owned(),
             });
+        }
+        if self
+            .quests
+            .home_hero_at
+            .is_none_or(|at| at.elapsed() >= HOME_HERO_REFRESH)
+            && !super::plugin_hooks::questify::blocks_quest_fetch()
+        {
+            self.quests.home_hero_at = Some(std::time::Instant::now());
+            self.quests_fetch(HOME_HERO_KEY, &dc_state::quests::home_hero_route());
         }
         if self.quests.currency.should_fetch() {
             self.quests_fetch(BALANCE_KEY, dc_state::quests::BALANCE_ROUTE);
@@ -642,6 +678,19 @@ impl Root {
                     .detach();
                 }
                 cx.notify();
+            }
+            HOME_HERO_KEY => {
+                let hero = (!failed)
+                    .then(|| dc_state::quests::HomeHero::from_decisions(&body))
+                    .flatten();
+                if hero != self.quests.home_hero {
+                    if let Some(hero) = &hero {
+                        self.requested.remove(HOME_HERO_POSTER_KEY);
+                        self.request_image(HOME_HERO_POSTER_KEY.to_owned(), hero.poster());
+                    }
+                    self.quests.home_hero = hero;
+                    cx.notify();
+                }
             }
             BALANCE_KEY if failed => self.quests.currency.fail(),
             BALANCE_KEY => {
@@ -1289,23 +1338,27 @@ impl Root {
             let frame = cx
                 .background_executor()
                 .spawn(async move {
-                    let (width, height) = image::ImageReader::new(std::io::Cursor::new(&bytes))
+                    let reader = image::ImageReader::new(std::io::Cursor::new(&bytes))
                         .with_guessed_format()
-                        .map_err(|error| error.to_string())?
+                        .map_err(|error| error.to_string())?;
+                    let format = match reader.format() {
+                        Some(image::ImageFormat::WebP) => gpui::ImageFormat::Webp,
+                        Some(image::ImageFormat::Jpeg) => gpui::ImageFormat::Jpeg,
+                        Some(image::ImageFormat::Gif) => gpui::ImageFormat::Gif,
+                        _ => gpui::ImageFormat::Png,
+                    };
+                    let (width, height) = reader
                         .into_dimensions()
                         .map_err(|error| error.to_string())?;
-                    Ok::<_, String>((bytes, width, height))
+                    Ok::<_, String>((bytes, format, width, height))
                 })
                 .await;
             let _ = this.update(cx, |this, cx| {
                 match frame {
-                    Ok((png, width, height)) => {
+                    Ok((bytes, format, width, height)) => {
                         this.images.insert(
                             HERO_FRAME.to_owned(),
-                            std::sync::Arc::new(gpui::Image::from_bytes(
-                                gpui::ImageFormat::Png,
-                                png,
-                            )),
+                            std::sync::Arc::new(gpui::Image::from_bytes(format, bytes)),
                         );
                         this.quests.hero_size = Some((width, height));
                     }
@@ -2623,7 +2676,12 @@ impl Root {
             .flex_1()
             .min_w(px(0.))
             .h_full()
+            .relative()
             .pt(px(1.))
+            // `.container_ZTJWQo` (620241): the 1px top border with no background of its own.
+            .child(super::settings::client_theme::frame_border_overlay(
+                super::settings::client_theme::BorderOver::Frame,
+            ))
             .child(
                 div()
                     .relative()
@@ -2832,20 +2890,46 @@ impl Root {
             .get("quests-hero")
             .map_or(857., |bounds| f32::from(bounds.size.width))
             - 2.;
+        let home_hero = self.quests.home_hero.clone();
         let picture = self
             .images
             .get(HERO_FRAME)
             .cloned()
             .zip(self.quests.hero_size)
             .map(|(image, size)| {
-                let (left, top, picture_width, picture_height) =
-                    cover_at(size, (width, HERO_HEIGHT - 2.), (0.75, 0.5));
+                let (left, top, picture_width, picture_height) = match &home_hero {
+                    // `.asset_-l8fcd` (module 886328 `s4`): its box against the right edge, the picture covering it.
+                    Some(_) => {
+                        let (box_left, box_top, box_width, box_height) =
+                            home_hero_asset_box(size, (width, HERO_HEIGHT - 2.));
+                        let (left, top, w, h) = cover_at(size, (box_width, box_height), (0.5, 0.5));
+                        (box_left + left, box_top + top, w, h)
+                    }
+                    None => cover_at(size, (width, HERO_HEIGHT - 2.), (0.75, 0.5)),
+                };
                 img(image)
                     .absolute()
                     .left(px(left))
                     .top(px(top))
                     .w(px(picture_width))
                     .h(px(picture_height))
+                    .into_any_element()
+            });
+        // The hero's video over its still (`eF.N` with `showVideo`), playing while in view in the focused window.
+        let video = home_hero
+            .as_ref()
+            .and_then(|hero| hero.hero_video.clone())
+            .zip(self.quests.hero_size)
+            .map(|(url, size)| {
+                let (left, top, box_width, box_height) =
+                    home_hero_asset_box(size, (width, HERO_HEIGHT - 2.));
+                div()
+                    .absolute()
+                    .left(px(left))
+                    .top(px(top))
+                    .w(px(box_width))
+                    .h(px(box_height))
+                    .child(self.quests_hero_video(&url, (box_width, box_height)))
             });
         let background = div()
             .absolute()
@@ -2854,6 +2938,7 @@ impl Root {
             .overflow_hidden()
             .bg(gpui::black())
             .children(picture)
+            .children(video)
             // `backgroundOverlay_-l8fcd:after`: the page colour (black in this scope) fading out over 600px.
             .child(
                 div()

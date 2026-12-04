@@ -2310,15 +2310,17 @@ mod navigation_tests {
 
     #[gpui::test]
     fn enter_submit_does_not_emit_edited_after_submit(cx: &mut gpui::TestAppContext) {
-        let mut style = editor_style();
-        style.single_line = true;
-        let window = cx.add_window(|_, cx| Editor::new(style, cx));
+        let window = cx.add_window(|_, cx| {
+            let mut editor = Editor::new(style(), cx);
+            editor.set_single_line(true);
+            editor
+        });
         let editor = window.root(cx).unwrap();
         let events: std::rc::Rc<std::cell::RefCell<Vec<&'static str>>> = Default::default();
         let recorded = events.clone();
         let _sub = window
             .update(cx, |_, _, cx| {
-                cx.subscribe(&editor, move |_, event, _| match event {
+                cx.subscribe(&editor, move |_, _, event, _| match event {
                     EditorEvent::Submit(_) => recorded.borrow_mut().push("submit"),
                     EditorEvent::Edited => recorded.borrow_mut().push("edited"),
                     EditorEvent::Cancel => recorded.borrow_mut().push("cancel"),

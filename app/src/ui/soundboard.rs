@@ -9,7 +9,9 @@
 //! speaker at `min(soundVolume * M(soundboardVolume) / 100 * min(outputVolume / 100, 1), 1)`.
 //!
 //! The TIP line names the Open Soundboard (Hold) keybind and opens the Soundboard Keybind modal (module 29681); the
-//! wheel it opens over the game is `overlay_wheel.rs`. Left out, as the build has no dump or no counterpart: Frequently Used and the sticky section headers, the sound button's locked-click
+//! wheel it opens over the game is `overlay_wheel.rs`. The picker opens with the call's server's Top Sounds
+//! (`GET /guilds/{id}/top-soundboard-sounds`, kept a day), then Favorites and Frequently Used (this session's most played
+//! sounds, the stand-in for the played-sound frecency). Left out, as the build has no dump or no counterpart: the sticky section headers, the sound button's locked-click
 //! upsell modal, the tooltip delay (app tooltips open at once), and a per-user "mute soundboard" (no setting for it).
 
 use super::audio_menu::volume_to_slider;
@@ -37,6 +39,12 @@ use tracing::{debug, warn};
 pub(super) const DISCORD: &str = "0";
 const DEFAULTS_KEY: &str = "soundboard:defaults";
 const SENT_KEY: &str = "soundboard:sent";
+/// The fetch key of a guild's top sounds (`soundboard:top:{guild}`).
+const TOP_FETCH_PREFIX: &str = "soundboard:top:";
+/// Where `TopSoundboardSoundStore` persists (`persistKey`).
+const TOP_SOUNDS_KEY: &str = "TopSoundboardSoundStore";
+/// `topSoundsTTL`: a day after the fetch.
+const TOP_SOUNDS_TTL: Duration = Duration::from_secs(24 * 60 * 60);
 const UPSELL_DISMISSED: &str = "soundboard.upsell_dismissed";
 const FAVORITES: &str = "soundboard.favorites";
 const CDN: &str = "https://cdn.discordapp.com/soundboard-sounds/";
@@ -211,7 +219,10 @@ pub(super) fn access(sound: &Sound, ctx: &Ctx) -> Access {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum Kind {
+    /// `TOP_SOUNDS`: the call's server's most played sounds.
+    TopSounds(Id),
     Favorites,
+    FrequentlyUsed,
     Guild(Id),
     Discord,
     Search,
@@ -229,7 +240,9 @@ pub(super) struct Section {
 impl Section {
     fn key(&self) -> String {
         match &self.kind {
+            Kind::TopSounds(guild) => format!("top-sounds:{guild}"),
             Kind::Favorites => "favorites".to_owned(),
+            Kind::FrequentlyUsed => "frequently-used".to_owned(),
             Kind::Guild(guild) => format!("guild:{guild}"),
             Kind::Discord => "discord".to_owned(),
             Kind::Search => "search".to_owned(),
@@ -487,6 +500,187 @@ pub(super) fn sections(
     out
 }
 
+/// The picker's Frequently Used section (module 327289 `x` and `eR`): the first three frequently played sounds that are
+/// not favourites, from the servers listed and the defaults, in play order. It goes after Favorites.
+pub(super) fn with_frequently_used(
+    mut sections: Vec<Section>,
+    guilds: &[(Id, String)],
+    sounds: &HashMap<Id, Vec<Sound>>,
+    defaults: &[Sound],
+    favorites: &[String],
+    frequently_used: &[String],
+) -> Vec<Section> {
+    let wanted: Vec<&String> = frequently_used
+        .iter()
+        .filter(|id| !favorites.contains(id))
+        .take(3)
+        .collect();
+    let found: Vec<Sound> = wanted
+        .into_iter()
+        .filter_map(|id| {
+            defaults
+                .iter()
+                .chain(
+                    guilds
+                        .iter()
+                        .flat_map(|(guild, _)| sounds.get(guild).into_iter().flatten()),
+                )
+                .find(|sound| &sound.id == id)
+                .cloned()
+        })
+        .collect();
+    if found.is_empty() {
+        return sections;
+    }
+    let at = usize::from(
+        sections
+            .first()
+            .is_some_and(|first| first.kind == Kind::Favorites),
+    );
+    sections.insert(
+        at,
+        Section {
+            kind: Kind::FrequentlyUsed,
+            title: dc_intl::t("+cGVV6").to_owned(),
+            sounds: found,
+            add: None,
+        },
+    );
+    sections
+}
+
+/// The picker's Top Sounds section (module 327289): the first three of the call's server's top sound ids that are among
+/// that server's sounds, in rank order, ahead of every other section ("Top Sounds in {guildName}", `GXs41w`).
+pub(super) fn with_top_sounds(
+    mut sections: Vec<Section>,
+    guild: Option<(Id, &str)>,
+    sounds: &HashMap<Id, Vec<Sound>>,
+    top_sound_ids: &[String],
+) -> Vec<Section> {
+    let Some((guild, name)) = guild else {
+        return sections;
+    };
+    let own = sounds.get(&guild).map(Vec::as_slice).unwrap_or_default();
+    let found: Vec<Sound> = top_sound_ids
+        .iter()
+        .take(3)
+        .filter_map(|id| own.iter().find(|sound| &sound.id == id).cloned())
+        .collect();
+    if found.is_empty() {
+        return sections;
+    }
+    sections.insert(
+        0,
+        Section {
+            kind: Kind::TopSounds(guild),
+            title: dc_intl::format("GXs41w", &[("guildName", name.into())]),
+            sounds: found,
+            add: None,
+        },
+    );
+    sections
+}
+
+/// The body of `GET /guilds/{id}/top-soundboard-sounds` as `TOP_SOUNDBOARD_SOUNDS_FETCH_SUCCESS` carries it
+/// (`topSoundsMetadata`): `items` as `{soundId: sound_id, rank: sound_rank}`, lowest rank first.
+pub(super) fn top_sounds_metadata(body: &Value) -> Vec<(String, i64)> {
+    let mut items: Vec<(String, i64)> = body["items"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|item| {
+            Some((
+                sound_id_of(&item["sound_id"])?,
+                item["sound_rank"].as_i64().unwrap_or(0),
+            ))
+        })
+        .collect();
+    items.sort_by_key(|(_, rank)| *rank);
+    items
+}
+
+/// `TopSoundboardSoundStore` (module 125831): the persisted top sound ids by guild and which guilds are being fetched.
+#[derive(Default)]
+pub(crate) struct TopSoundboardSoundStore {
+    top_soundboard_sounds_by_guild_id: HashMap<Id, Vec<String>>,
+    is_fetching: HashSet<Id>,
+}
+
+impl TopSoundboardSoundStore {
+    fn load() -> Self {
+        let stored: HashMap<String, Vec<String>> = crate::storage::get(TOP_SOUNDS_KEY)
+            .and_then(|value| serde_json::from_value(value).ok())
+            .unwrap_or_default();
+        Self {
+            top_soundboard_sounds_by_guild_id: stored
+                .into_iter()
+                .filter_map(|(guild, ids)| Some((guild.parse().ok()?, ids)))
+                .collect(),
+            is_fetching: HashSet::new(),
+        }
+    }
+
+    pub(super) fn get_top_soundboard_sound_ids_by_guild_id(&self, guild: Id) -> Option<&[String]> {
+        self.top_soundboard_sounds_by_guild_id
+            .get(&guild)
+            .map(Vec::as_slice)
+    }
+
+    pub(super) fn get_is_fetching(&self, guild: Id) -> bool {
+        self.is_fetching.contains(&guild)
+    }
+
+    /// `TOP_SOUNDBOARD_SOUNDS_FETCH`.
+    fn fetch(&mut self, guild: Id) {
+        self.is_fetching.insert(guild);
+    }
+
+    /// `TOP_SOUNDBOARD_SOUNDS_FETCH_SUCCESS`; true when the stored ids changed and should be persisted.
+    fn fetch_success(&mut self, guild: Id, sound_ids: Vec<String>) -> bool {
+        self.is_fetching.remove(&guild);
+        self.top_soundboard_sounds_by_guild_id
+            .insert(guild, sound_ids.clone())
+            .is_none_or(|before| before != sound_ids)
+    }
+
+    /// `TOP_SOUNDBOARD_SOUNDS_FETCH_FAILURE`.
+    fn fetch_failure(&mut self, guild: Id) {
+        self.is_fetching.remove(&guild);
+    }
+
+    /// `LOGOUT`: back to the initial state, nothing being fetched.
+    fn logout(&mut self) {
+        self.top_soundboard_sounds_by_guild_id.clear();
+        self.is_fetching.clear();
+    }
+
+    fn persist(&self) {
+        let stored: HashMap<String, &Vec<String>> = self
+            .top_soundboard_sounds_by_guild_id
+            .iter()
+            .map(|(guild, ids)| (guild.to_string(), ids))
+            .collect();
+        crate::storage::set(TOP_SOUNDS_KEY, json!(stored));
+    }
+}
+
+/// `SoundboardStore`'s top sounds of a guild (`getTopSoundboardSoundsMetadata`): the ids of the last fetch and when
+/// they go stale (`topSoundsTTL`, a day after it).
+#[derive(Clone, Debug)]
+pub(super) struct TopSoundsMetadata {
+    pub sound_ids: Vec<String>,
+    pub top_sounds_ttl: Instant,
+}
+
+/// Module 327289's fetch check: none while fresh metadata is held or a fetch is under way.
+pub(super) fn should_fetch_top_sounds(
+    metadata: Option<&TopSoundsMetadata>,
+    fetching: bool,
+    now: Instant,
+) -> bool {
+    metadata.is_none_or(|metadata| now >= metadata.top_sounds_ttl) && !fetching
+}
+
 /// Every pixel the sections' tops sit below the list's top.
 pub(super) fn tops(sections: &[Section], collapsed: &HashSet<String>) -> Vec<f32> {
     let mut at = 0.;
@@ -686,6 +880,9 @@ pub(crate) struct Board {
     gift_tip_closed: bool,
     upsell_dismissed: bool,
     favorites: Vec<String>,
+    /// `getTopSoundboardSoundsMetadata`: the top sounds fetched this session, by guild.
+    top_sounds: HashMap<Id, TopSoundsMetadata>,
+    pub(super) top_store: TopSoundboardSoundStore,
     /// Module 782618 / 453997: played sound usage counts for "Frequently Used" quick-access ranking.
     usage_counts: HashMap<String, u32>,
     collapsed: HashSet<String>,
@@ -705,8 +902,71 @@ impl Board {
             favorites: crate::storage::get(FAVORITES)
                 .and_then(|value| serde_json::from_value(value).ok())
                 .unwrap_or_default(),
+            top_store: TopSoundboardSoundStore::load(),
             ..Self::default()
         }
+    }
+
+    pub(super) fn get_top_soundboard_sounds_metadata(
+        &self,
+        guild: Id,
+    ) -> Option<&TopSoundsMetadata> {
+        self.top_sounds.get(&guild)
+    }
+
+    /// `getTopSoundboardSoundIds`: this session's fetch, else the persisted ids, else none.
+    pub(super) fn get_top_soundboard_sound_ids(&self, guild: Option<Id>) -> &[String] {
+        let Some(guild) = guild else {
+            return &[];
+        };
+        self.top_sounds
+            .get(&guild)
+            .map(|metadata| metadata.sound_ids.as_slice())
+            .or_else(|| {
+                self.top_store
+                    .get_top_soundboard_sound_ids_by_guild_id(guild)
+            })
+            .unwrap_or_default()
+    }
+
+    /// `LOGOUT` in `SoundboardStore` and `TopSoundboardSoundStore` (modules 209932 and 125831): every server's sounds,
+    /// the top sounds, what is playing and the played-sound history go, and the defaults and servers are fetched
+    /// again; favourites stay (they come with the settings).
+    fn logout(&mut self) {
+        self.defaults.clear();
+        self.guilds.clear();
+        self.top_sounds.clear();
+        self.playing.clear();
+        self.user_playing.clear();
+        self.usage_counts.clear();
+        self.defaults_requested = false;
+        self.requested.clear();
+        self.top_store.logout();
+    }
+
+    /// `GUILD_DELETE` in `SoundboardStore`: the server's sounds and its top sounds go.
+    pub(super) fn guild_delete(&mut self, guild: Id) {
+        self.guilds.remove(&guild);
+        self.top_sounds.remove(&guild);
+    }
+
+    /// `TOP_SOUNDBOARD_SOUNDS_FETCH_SUCCESS` in both stores; true when the persisted ids changed.
+    fn top_sounds_fetched(
+        &mut self,
+        guild: Id,
+        metadata: Vec<(String, i64)>,
+        now: Instant,
+    ) -> bool {
+        let sound_ids: Vec<String> = metadata.into_iter().map(|(id, _)| id).collect();
+        let changed = self.top_store.fetch_success(guild, sound_ids.clone());
+        self.top_sounds.insert(
+            guild,
+            TopSoundsMetadata {
+                sound_ids,
+                top_sounds_ttl: now + TOP_SOUNDS_TTL,
+            },
+        );
+        changed
     }
 
     fn replace(&mut self, guild: Id, mut sounds: Vec<Sound>) {
@@ -824,9 +1084,7 @@ impl Root {
     }
 
     pub(super) fn toggle_soundboard(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.can_use_soundboard()
-            || self.soundboard_disabled().is_some()
-            || self.call.is_none()
+        if !self.can_use_soundboard() || self.soundboard_disabled().is_some() || self.call.is_none()
         {
             return;
         }
@@ -915,6 +1173,12 @@ impl Root {
         cx.notify();
     }
 
+    /// `LOGOUT` for the soundboard's stores; the persisted top sounds are emptied too.
+    pub(super) fn soundboard_logout(&mut self) {
+        self.soundboard.logout();
+        self.soundboard.top_store.persist();
+    }
+
     /// The defaults, and every server's sounds once per session (op 31).
     fn soundboard_request(&mut self) {
         if !self.soundboard.defaults_requested {
@@ -937,6 +1201,34 @@ impl Root {
                 .requests
                 .send(Request::SoundboardSounds { guilds: missing });
         }
+        self.request_top_sounds();
+    }
+
+    /// Module 327289's effect: the voice channel's server's top sounds, unless fresh ones are held or a fetch is under
+    /// way (`TOP_SOUNDBOARD_SOUNDS_FETCH`, `GET /guilds/{id}/top-soundboard-sounds`).
+    fn request_top_sounds(&mut self) {
+        let Some(guild) = self
+            .call
+            .as_ref()
+            .map(|call| call.guild)
+            .filter(|guild| *guild != 0)
+        else {
+            return;
+        };
+        if self.stores.current_user.is_none()
+            || !should_fetch_top_sounds(
+                self.soundboard.get_top_soundboard_sounds_metadata(guild),
+                self.soundboard.top_store.get_is_fetching(guild),
+                Instant::now(),
+            )
+        {
+            return;
+        }
+        self.soundboard.top_store.fetch(guild);
+        let _ = self.requests.send(Request::Fetch {
+            key: format!("{TOP_FETCH_PREFIX}{guild}"),
+            route: format!("/guilds/{guild}/top-soundboard-sounds"),
+        });
     }
 
     fn request_sound_images(&mut self, sounds: &[Sound]) {
@@ -1052,7 +1344,23 @@ impl Root {
                     warn!(status, "soundboard sound not sent");
                 }
             }
-            _ => {}
+            key => {
+                let Some(guild) = key
+                    .strip_prefix(TOP_FETCH_PREFIX)
+                    .and_then(|guild| guild.parse::<Id>().ok())
+                else {
+                    return;
+                };
+                if body["fetch_failed"] == true {
+                    self.soundboard.top_store.fetch_failure(guild);
+                } else if self.soundboard.top_sounds_fetched(
+                    guild,
+                    top_sounds_metadata(body),
+                    Instant::now(),
+                ) {
+                    self.soundboard.top_store.persist();
+                }
+            }
         }
         cx.notify();
     }
@@ -1837,12 +2145,46 @@ impl Root {
         let guilds = listed_guilds(&ctx, &all_guilds);
         let query = search.read(cx).text().trim().to_owned();
         let searching = !query.is_empty();
-        let mut base = sections(
-            &ctx,
+        let mut frequently_used: Vec<(&String, u32)> = self
+            .soundboard
+            .usage_counts
+            .iter()
+            .map(|(id, count)| (id, *count))
+            .collect();
+        frequently_used.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(b.0)));
+        let frequently_used: Vec<String> = frequently_used
+            .into_iter()
+            .map(|(id, _)| id.clone())
+            .collect();
+        let base = with_frequently_used(
+            sections(
+                &ctx,
+                &guilds,
+                &self.soundboard.guilds,
+                &self.soundboard.defaults,
+                &self.soundboard.favorites,
+            ),
             &guilds,
             &self.soundboard.guilds,
             &self.soundboard.defaults,
             &self.soundboard.favorites,
+            &frequently_used,
+        );
+        let voice_guild = self
+            .call
+            .as_ref()
+            .map(|call| call.guild)
+            .filter(|guild| *guild != 0);
+        let mut base = with_top_sounds(
+            base,
+            voice_guild.and_then(|guild| {
+                all_guilds
+                    .iter()
+                    .find(|(id, _)| *id == guild)
+                    .map(|(id, name)| (*id, name.as_str()))
+            }),
+            &self.soundboard.guilds,
+            self.soundboard.get_top_soundboard_sound_ids(voice_guild),
         );
         if gift {
             base.retain(|section| section.kind == Kind::Discord);
@@ -1899,10 +2241,11 @@ impl Root {
                     .when(selected, |this| this.bg(color("--background-base-low")))
                     .hover(|style| style.bg(color("--interactive-background-hover")))
                     .child(icon(
-                        if *kind == Kind::Favorites {
-                            "sb_star"
-                        } else {
-                            "sb_discord"
+                        match kind {
+                            Kind::TopSounds(_) => "inventory_trophy",
+                            Kind::Favorites => "sb_star",
+                            Kind::FrequentlyUsed => "user_clock",
+                            _ => "sb_discord",
                         },
                         24.,
                         "--interactive-text-default",
@@ -2133,76 +2476,72 @@ impl Root {
                     .child(icon("sb_speaker", 24., "--interactive-text-default")),
             );
 
-        let picker_box = div()
-            .id("soundboard-picker")
-            .relative()
-            .size_full()
-            .rounded(px(8.))
-            .overflow_hidden()
-            .bg(color("--background-base-low"))
-            .shadow(vec![
-                BoxShadow {
-                    color: hsla(0., 0., 1., 0.08),
-                    offset: point(px(0.), px(0.)),
-                    blur_radius: px(0.),
-                    spread_radius: px(1.),
-                    inset: false,
-                },
-                BoxShadow {
-                    color: hsla(0., 0., 0., 0.24),
-                    offset: point(px(0.), px(12.)),
-                    blur_radius: px(24.),
-                    spread_radius: px(0.),
-                    inset: false,
-                },
-            ])
-            .occlude()
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(move |this, _, _, cx| {
-                    if let Some(picker) = this.soundboard_picker_mut(gift)
-                        && picker.menu
-                    {
-                        picker.menu = false;
-                        cx.notify();
-                    }
-                }),
-            )
-            .child(rail)
-            .child(list)
-            .children(notice_view)
-            .child(header)
-            .when(gift, |this| {
-                // The title and its line over the search field (`customGiftHeader_0dhArF`: 12px in, body-md/semibold
-                // and body-sm/normal).
-                this.child(
-                    div()
-                        .absolute()
-                        .left(px(12.))
-                        .top(px(12.))
-                        .w(px(507.))
-                        .flex()
-                        .flex_col()
-                        .text_color(color("--text-default"))
-                        .child(
-                            div()
-                                .text_size(px(16.))
-                                .line_height(px(20.))
-                                .font_weight(FontWeight(600.))
-                                .child(dc_intl::tr("Add sound effect")),
-                        )
-                        .child(
-                            div()
-                                .text_size(px(14.))
-                                .line_height(px(18.))
-                                .child(dc_intl::tr(
-                                    "This will play when your friend opens their gift",
-                                )),
-                        ),
+        let picker_box =
+            div()
+                .id("soundboard-picker")
+                .relative()
+                .size_full()
+                .rounded(px(8.))
+                .overflow_hidden()
+                .bg(color("--background-base-low"))
+                .shadow(vec![
+                    BoxShadow {
+                        color: hsla(0., 0., 1., 0.08),
+                        offset: point(px(0.), px(0.)),
+                        blur_radius: px(0.),
+                        spread_radius: px(1.),
+                        inset: false,
+                    },
+                    BoxShadow {
+                        color: hsla(0., 0., 0., 0.24),
+                        offset: point(px(0.), px(12.)),
+                        blur_radius: px(24.),
+                        spread_radius: px(0.),
+                        inset: false,
+                    },
+                ])
+                .occlude()
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, _, _, cx| {
+                        if let Some(picker) = this.soundboard_picker_mut(gift)
+                            && picker.menu
+                        {
+                            picker.menu = false;
+                            cx.notify();
+                        }
+                    }),
                 )
-            })
-            // The TIP line under the sounds, in both pickers.
-            .children(self.soundboard_gift_tip(cx));
+                .child(rail)
+                .child(list)
+                .children(notice_view)
+                .child(header)
+                .when(gift, |this| {
+                    // The title and its line over the search field (`customGiftHeader_0dhArF`: 12px in, body-md/semibold
+                    // and body-sm/normal).
+                    this.child(
+                        div()
+                            .absolute()
+                            .left(px(12.))
+                            .top(px(12.))
+                            .w(px(507.))
+                            .flex()
+                            .flex_col()
+                            .text_color(color("--text-default"))
+                            .child(
+                                div()
+                                    .text_size(px(16.))
+                                    .line_height(px(20.))
+                                    .font_weight(FontWeight(600.))
+                                    .child(dc_intl::tr("Add sound effect")),
+                            )
+                            .child(div().text_size(px(14.)).line_height(px(18.)).child(
+                                dc_intl::tr("This will play when your friend opens their gift"),
+                            )),
+                    )
+                })
+                // The TIP line under the sounds, in both pickers.
+                .children(self.soundboard_gift_tip(cx));
 
         let wrapper = if let Some(at) = gift_at {
             // Above the button, held inside the window (the capture's picker is clamped to the top edge).
@@ -2544,7 +2883,9 @@ impl Root {
                                                     .line_height(px(18.))
                                                     .font_weight(FontWeight(600.))
                                                     .text_color(color("--text-strong"))
-                                                    .child(dc_intl::tr("Drop into voice channels in style")),
+                                                    .child(dc_intl::tr(
+                                                        "Drop into voice channels in style",
+                                                    )),
                                             ),
                                     )
                                     .child(
@@ -2660,6 +3001,13 @@ impl Root {
             }
             Kind::Favorites => {
                 Some(icon("sb_star", 16., "--interactive-text-default").into_any_element())
+            }
+            // `TrophyIcon`, `xs`.
+            Kind::TopSounds(_) => {
+                Some(icon("inventory_trophy", 16., "--interactive-text-default").into_any_element())
+            }
+            Kind::FrequentlyUsed => {
+                Some(icon("user_clock", 16., "--interactive-text-default").into_any_element())
             }
             Kind::Search => None,
         };
@@ -3319,6 +3667,124 @@ mod tests {
         }
     }
 
+    /// Module 327289: the answer is ordered by `sound_rank`, the section holds the first three ids that are the call
+    /// server's sounds and goes first, and fresh metadata or a fetch under way holds the next fetch back.
+    #[test]
+    fn top_sounds_parse_by_rank_and_lead_the_picker() {
+        let body = json!({"items": [
+            {"sound_id": "30", "sound_rank": 3},
+            {"sound_id": "10", "sound_rank": 1},
+            {"sound_id": 99, "sound_rank": 0},
+            {"sound_id": "20", "sound_rank": 2},
+            {"sound_rank": 4},
+            {"sound_id": "40", "sound_rank": 5}
+        ]});
+        let metadata = top_sounds_metadata(&body);
+        let ids: Vec<&str> = metadata.iter().map(|(id, _)| id.as_str()).collect();
+        assert_eq!(ids, ["99", "10", "20", "30", "40"]);
+        assert!(top_sounds_metadata(&json!({})).is_empty());
+
+        let mut board = Board::default();
+        assert!(board.get_top_soundboard_sound_ids(None).is_empty());
+        assert!(board.get_top_soundboard_sound_ids(Some(7)).is_empty());
+        let now = Instant::now();
+        board.top_store.fetch(7);
+        assert!(board.top_store.get_is_fetching(7));
+        assert!(!should_fetch_top_sounds(None, true, now));
+        assert!(board.top_sounds_fetched(7, metadata.clone(), now));
+        // The same ids again leave the persisted store as it was.
+        assert!(!board.top_sounds_fetched(7, metadata, now));
+        assert!(!board.top_store.get_is_fetching(7));
+        assert_eq!(
+            board.top_store.get_top_soundboard_sound_ids_by_guild_id(7),
+            Some(&["99", "10", "20", "30", "40"].map(str::to_owned)[..])
+        );
+        let held = board.get_top_soundboard_sounds_metadata(7);
+        assert!(!should_fetch_top_sounds(held, false, now));
+        assert!(should_fetch_top_sounds(
+            held,
+            false,
+            now + Duration::from_secs(24 * 60 * 60)
+        ));
+        assert!(should_fetch_top_sounds(None, false, now));
+        board.top_store.fetch(8);
+        board.top_store.fetch_failure(8);
+        assert!(!board.top_store.get_is_fetching(8));
+
+        // "99" is not one of the server's sounds; the first three ids are looked up, so "30" is left out.
+        let mut sounds = HashMap::new();
+        sounds.insert(
+            7,
+            vec![
+                sound("10", "7", "ten"),
+                sound("20", "7", "twenty"),
+                sound("30", "7", "thirty"),
+            ],
+        );
+        let favorite = Section {
+            kind: Kind::Favorites,
+            title: "Favorites".to_owned(),
+            sounds: vec![sound("1", DISCORD, "one")],
+            add: None,
+        };
+        let top = board.get_top_soundboard_sound_ids(Some(7)).to_vec();
+        let out = with_top_sounds(vec![favorite.clone()], Some((7, "Mine")), &sounds, &top);
+        assert_eq!(out[0].kind, Kind::TopSounds(7));
+        assert_eq!(out[0].title, "Top Sounds in Mine");
+        let ids: Vec<&str> = out[0].sounds.iter().map(|s| s.id.as_str()).collect();
+        assert_eq!(ids, ["10", "20"]);
+        assert_eq!(out[1].kind, Kind::Favorites);
+        // No voice server, or none of the ids found: no section.
+        assert_eq!(
+            with_top_sounds(vec![favorite.clone()], None, &sounds, &top).len(),
+            1
+        );
+        assert_eq!(
+            with_top_sounds(vec![favorite], Some((8, "Other")), &sounds, &top).len(),
+            1
+        );
+    }
+
+    /// Modules 209932 and 125831: `GUILD_DELETE` drops that server's sounds and top sounds only; `LOGOUT` empties both
+    /// stores and lets the next picker fetch again, keeping the favourites.
+    #[test]
+    fn guild_delete_and_logout_clear_the_top_sounds() {
+        let now = Instant::now();
+        let mut board = Board {
+            favorites: vec!["1".to_owned()],
+            ..Default::default()
+        };
+        for guild in [7, 8] {
+            board.replace(
+                guild,
+                vec![sound(&guild.to_string(), &guild.to_string(), "s")],
+            );
+            board.top_sounds_fetched(guild, vec![(guild.to_string(), 1)], now);
+        }
+        board.guild_delete(7);
+        assert!(!board.guilds.contains_key(&7));
+        assert!(board.get_top_soundboard_sounds_metadata(7).is_none());
+        assert!(board.guilds.contains_key(&8));
+        assert!(board.get_top_soundboard_sounds_metadata(8).is_some());
+        // The persisted ids outlive a deleted server, as 125831 has no GUILD_DELETE handler.
+        assert_eq!(
+            board.get_top_soundboard_sound_ids(Some(7)),
+            ["7".to_owned()]
+        );
+
+        board.top_store.fetch(9);
+        board.defaults_requested = true;
+        board.requested.insert(8);
+        board.logout();
+        assert!(board.guilds.is_empty());
+        assert!(board.get_top_soundboard_sounds_metadata(8).is_none());
+        assert!(board.get_top_soundboard_sound_ids(Some(7)).is_empty());
+        assert!(board.get_top_soundboard_sound_ids(Some(8)).is_empty());
+        assert!(!board.top_store.get_is_fetching(9));
+        assert!(!board.defaults_requested && board.requested.is_empty());
+        assert_eq!(board.favorites, ["1".to_owned()]);
+    }
+
     /// Module 453997: favourites first, then the call's server's sounds, then the defaults; a favourite of another
     /// server without Nitro is held back and ends the list.
     #[test]
@@ -3474,6 +3940,56 @@ mod tests {
         let mut gone = mine.clone();
         gone.available = false;
         assert_eq!(access(&gone, &plain), Access::Unavailable);
+    }
+
+    #[test]
+    fn frequently_used_follows_favorites_with_three_sounds_that_are_not_favorites() {
+        let guilds = vec![(20, "Other".to_owned())];
+        let mut sounds = HashMap::new();
+        sounds.insert(
+            20,
+            vec![
+                sound("2", "20", "b"),
+                sound("3", "20", "c"),
+                sound("4", "20", "d"),
+            ],
+        );
+        let defaults = vec![sound("1", DISCORD, "quack")];
+        let ctx = Ctx {
+            external: true,
+            ..Ctx::default()
+        };
+        let favorites = vec!["3".to_owned()];
+        let base = sections(&ctx, &guilds, &sounds, &defaults, &favorites);
+        let frequent: Vec<String> = ["3", "4", "2", "1", "9"].map(str::to_owned).to_vec();
+        let with = with_frequently_used(
+            base.clone(),
+            &guilds,
+            &sounds,
+            &defaults,
+            &favorites,
+            &frequent,
+        );
+        let kinds = with.iter().map(|s| s.kind.clone()).collect::<Vec<_>>();
+        assert_eq!(kinds[..2], [Kind::Favorites, Kind::FrequentlyUsed]);
+        // The favourite is skipped; the next three in play order are 4, 2 and 1.
+        let ids: Vec<&str> = with[1].sounds.iter().map(|s| s.id.as_str()).collect();
+        assert_eq!(ids, ["4", "2", "1"]);
+        // Nothing played, or nothing found: no section.
+        assert_eq!(
+            with_frequently_used(base.clone(), &guilds, &sounds, &defaults, &favorites, &[]).len(),
+            base.len()
+        );
+        // Without favorites the section is first.
+        let bare = with_frequently_used(
+            sections(&ctx, &guilds, &sounds, &defaults, &[]),
+            &guilds,
+            &sounds,
+            &defaults,
+            &[],
+            &frequent,
+        );
+        assert_eq!(bare[0].kind, Kind::FrequentlyUsed);
     }
 
     #[test]

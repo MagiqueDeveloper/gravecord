@@ -14,6 +14,7 @@
 //! (the voice widget preview), `overlaySettingsNux_pz9Ex4` (the hero); values from
 //! `design/dom/settings/game-overlay-darker-cozy.json`.
 
+use super::client_theme::solid;
 use super::model::{ButtonKind, Choice, Node};
 use super::render::plain_switch;
 use super::voice::shortcut_text;
@@ -755,7 +756,7 @@ impl Root {
             .flex()
             .flex_col()
             .gap(px(8.))
-            .bg(color("--background-base-lower"))
+            .bg(solid("--background-base-lower"))
             .child(game_switch_row(
                 dc_intl::tr("Enable Overlay"),
                 dc_intl::tr(
@@ -823,7 +824,7 @@ impl Root {
             .flex()
             .items_center()
             .gap(px(8.))
-            .bg(color("--background-base-lowest"))
+            .bg(solid("--background-base-lowest"))
             .child(indicator)
             .child(
                 div()
@@ -901,12 +902,12 @@ impl Root {
             .rounded(px(8.))
             .border_1()
             .border_color(color("--background-mod-muted"))
-            .bg(color("--background-base-lower"))
+            .bg(solid("--background-base-lower"))
             .overflow_hidden()
             .child(
                 div()
                     .id("overlay-current-game-card")
-                    .when(open, |this| this.bg(color("--background-base-lowest")))
+                    .when(open, |this| this.bg(solid("--background-base-lowest")))
                     .cursor_pointer()
                     .on_click(cx.listener(|this, _, _, cx| {
                         let open =
@@ -990,7 +991,7 @@ fn card(
         .child(
             div()
                 .rounded(px(8.))
-                .bg(color("--background-base-lower"))
+                .bg(solid("--background-base-lower"))
                 .when(standalone, |this| {
                     this.border_1()
                         .border_color(color("--background-mod-muted"))

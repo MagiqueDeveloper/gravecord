@@ -6,6 +6,7 @@
 //! captured traffic.
 
 use super::Root;
+use super::client_theme::solid;
 use crate::net::Request;
 use crate::ui::gift_ready::{GiftInterval, GiftReadyModal};
 use crate::ui::nitro::art_key;
@@ -131,7 +132,7 @@ impl Root {
                 .w(px(696.))
                 .h(px(88.))
                 .rounded_b(px(8.))
-                .bg(color("--background-surface-high"))
+                .bg(solid("--background-surface-high"))
                 .child(
                     at(540., 24.)
                         .id("gift-badge-send")
@@ -277,7 +278,7 @@ impl Root {
                     .rounded(px(8.))
                     .border_1()
                     .border_color(color("--border-subtle"))
-                    .bg(color("--background-surface-high"))
+                    .bg(solid("--background-surface-high"))
                     .flex()
                     .items_center()
                     .justify_between()
@@ -380,7 +381,7 @@ impl Root {
                     .rounded(px(8.))
                     .border_1()
                     .border_color(color("--border-subtle"))
-                    .bg(color("--background-surface-high"))
+                    .bg(solid("--background-surface-high"))
                     .flex()
                     .items_center()
                     .justify_between()
@@ -549,7 +550,7 @@ impl Root {
                     .rounded(px(8.))
                     .border_1()
                     .border_color(color("--border-subtle"))
-                    .bg(color("--background-surface-high"))
+                    .bg(solid("--background-surface-high"))
                     .flex()
                     .items_center()
                     .justify_between()
@@ -785,7 +786,7 @@ impl Root {
                             .rounded(px(8.))
                             .border_1()
                             .border_color(color("--border-subtle"))
-                            .bg(color("--background-base-lower"))
+                            .bg(solid("--background-base-lower"))
                             .flex()
                             .items_center()
                             .justify_between()

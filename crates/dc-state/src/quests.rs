@@ -1630,6 +1630,84 @@ pub const DECISION_ROUTE: &str = "/quests/decision";
 pub mod placement {
     /// The Quest Bar above the account panel.
     pub const DESKTOP_ACCOUNT_PANEL_AREA: u64 = 1;
+    /// The hero of Quest Home on the desktop (`eD` of module 153229).
+    pub const QUEST_HOME_BANNER_DESKTOP: u64 = 3;
+}
+
+/// `QUESTS_GET_DECISIONS` (module 221596's routes).
+pub const GET_DECISIONS_ROUTE: &str = "/quests/get-decisions";
+
+/// The Quest Home hero's decision: one, for the desktop hero placement (`eD` of module 153229).
+pub fn home_hero_route() -> String {
+    format!(
+        "{GET_DECISIONS_ROUTE}?placement={}&num_decisions_requested=1",
+        placement::QUEST_HOME_BANNER_DESKTOP
+    )
+}
+
+/// The Quest Home hero (`V` of module 153229): its picture and, when it has one, its looping video.
+#[derive(Clone, Debug, PartialEq)]
+pub struct HomeHero {
+    pub id: String,
+    pub hero_image: String,
+    pub hero_video: Option<String>,
+}
+
+impl HomeHero {
+    /// `decisions[0].creative` when its `creative_type` is 2 (`QUEST_HOME_HERO`, module 323889).
+    pub fn from_decisions(body: &Value) -> Option<Self> {
+        const QUEST_HOME_HERO: u64 = 2;
+        let creative = &body["decisions"][0]["creative"];
+        if creative["creative_type"].as_u64() != Some(QUEST_HOME_HERO) {
+            return None;
+        }
+        let content = &creative["creative_content"];
+        let asset = |value: &Value| value.as_str().filter(|s| !s.is_empty()).map(asset_url);
+        Some(Self {
+            id: content["id"].as_str().unwrap_or_default().to_owned(),
+            hero_image: asset(&content["hero_image"])?,
+            hero_video: asset(&content["hero_video"]),
+        })
+    }
+
+    /// The picture shown for the hero (`s4` of module 886328): the video's still (the media proxy's `format=webp`,
+    /// module 760914 `WV`) when there is a video, else the hero picture.
+    pub fn poster(&self) -> String {
+        match &self.hero_video {
+            Some(video) => with_query(video, "format", "webp"),
+            None => self.hero_image.clone(),
+        }
+    }
+}
+
+/// `C` of module 760914: an address as it is, a path under the CDN (`GD` of module 221596).
+fn asset_url(path: &str) -> String {
+    if path.starts_with("http://") || path.starts_with("https://") {
+        path.to_owned()
+    } else {
+        format!("https://cdn.discordapp.com/{path}")
+    }
+}
+
+/// `url` with `name` set to `value` (`URLSearchParams.set`): replaced when present, added otherwise.
+fn with_query(url: &str, name: &str, value: &str) -> String {
+    let (base, fragment) = match url.split_once('#') {
+        Some((base, fragment)) => (base, Some(fragment)),
+        None => (url, None),
+    };
+    let (path, query) = base.split_once('?').unwrap_or((base, ""));
+    let mut pairs: Vec<String> = query
+        .split('&')
+        .filter(|pair| !pair.is_empty() && pair.split('=').next() != Some(name))
+        .map(str::to_owned)
+        .collect();
+    pairs.push(format!("{name}={value}"));
+    let mut out = format!("{path}?{}", pairs.join("&"));
+    if let Some(fragment) = fragment {
+        out.push('#');
+        out.push_str(fragment);
+    }
+    out
 }
 
 /// The decision route for `placement`, with the servers the rail shows (at most 50, as the official client sends).
@@ -1884,6 +1962,39 @@ pub fn preview_complete_request(quest_id: &str, percent: f64) -> QuestRequest {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_home_hero_reads_its_picture_and_video_from_the_decision() {
+        let body = serde_json::json!({"decisions": [{"creative": {
+            "creative_type": 2,
+            "creative_content": {
+                "id": "9",
+                "hero_image": "quests/9/hero.png",
+                "hero_video": "https://cdn.discordapp.com/quests/9/hero.mp4?a=1",
+            },
+        }}]});
+        let hero = HomeHero::from_decisions(&body).unwrap();
+        assert_eq!(
+            hero.hero_image,
+            "https://cdn.discordapp.com/quests/9/hero.png"
+        );
+        assert_eq!(
+            hero.poster(),
+            "https://cdn.discordapp.com/quests/9/hero.mp4?a=1&format=webp"
+        );
+        assert_eq!(
+            home_hero_route(),
+            "/quests/get-decisions?placement=3&num_decisions_requested=1"
+        );
+        let quest = serde_json::json!({"decisions": [{"creative": {"creative_type": 1}}]});
+        assert_eq!(HomeHero::from_decisions(&quest), None);
+        let still = serde_json::json!({"decisions": [{"creative": {
+            "creative_type": 2,
+            "creative_content": {"id": "9", "hero_image": "quests/9/hero.png"},
+        }}]});
+        let still = HomeHero::from_decisions(&still).unwrap();
+        assert_eq!(still.poster(), still.hero_image);
+    }
+
     use super::*;
 
     const NOW: i64 = 1_800_000_000_000;

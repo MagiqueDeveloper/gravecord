@@ -95,6 +95,13 @@ fn fullscreen_holds(guild: Id, video: bool) -> bool {
     guild != 0 || video
 }
 
+/// Whether the call view draws its own header (module 540462 `viewProperties`): a server's call always does; a direct
+/// message's keeps the conversation's header in `MINIMUM` and `NORMAL` (`useExternalHeader`) and draws its own (module
+/// 681281) in `FULL_SCREEN` and `NO_CHAT`, the layouts the popped-out window is forced into.
+fn own_header(guild: Id, no_external_header: bool) -> bool {
+    guild != 0 || no_external_header
+}
+
 /// The glyph of the call bar's Full Screen button: `FullscreenExitIcon` while the call is full screen,
 /// `FullscreenEnterIcon` otherwise (module 423562).
 fn fullscreen_glyph(fullscreen: bool) -> &'static str {
@@ -1465,6 +1472,8 @@ impl Root {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let outside = self.vv.outside;
+        // `FULL_SCREEN` and `NO_CHAT` (the popped-out window is always one of them) have no external header.
+        let no_external_header = self.vv.fullscreen || self.dmc.no_chat || self.vv.popout_render;
         let shown = self.controls_shown();
         let everyone = self.participants(guild, channel);
         self.vv.shown_call = (guild, channel);
@@ -1634,7 +1643,7 @@ impl Root {
             .children((!activity_stage).then_some(focused).flatten().and_then(|index| {
                 self.focus_members_toggle(&people, index, width, height, shown, cx)
             }))
-            .when(guild != 0, |this| {
+            .when(own_header(guild, no_external_header), |this| {
                 // `q` of module 416528: with the non-video participants hidden, the header counts the users.
                 let members = (!show_non_video).then_some(user_count);
                 this.child(self.call_header(channel, shown, focus_head, members, cx))
@@ -2962,11 +2971,32 @@ impl Root {
         members: Option<usize>,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let name = self
-            .current_channel()
-            .map(|channel| channel.name.clone())
-            .unwrap_or_default();
-        let chat_open = self.vv.chat_open.contains(&channel);
+        // Module 681281: a direct message's header is its `AtIcon` ("Direct Message", or "Group DM" for a group) and the
+        // conversation's name; it has no Show Chat (`isGuildVocalOrThread` in 416528).
+        let private = self
+            .stores
+            .private_channels
+            .iter()
+            .find(|known| known.id == channel);
+        let (glyph, name, label) = match private {
+            Some(private) => (
+                "inbox_at",
+                self.private_channel_name(private),
+                Some(dc_intl::t(if private.kind == 1 {
+                    "jN2DfZ"
+                } else {
+                    "e5y+gm"
+                })),
+            ),
+            None => (
+                "voice_view_channel",
+                self.current_channel()
+                    .map(|channel| channel.name.clone())
+                    .unwrap_or_default(),
+                None,
+            ),
+        };
+        let show_chat = private.is_none() && !self.vv.chat_open.contains(&channel);
         let chat = div()
             .id("voice-show-chat")
             .size(px(24.))
@@ -2998,7 +3028,15 @@ impl Root {
                     .line_height(px(20.))
                     .font_weight(FontWeight(500.))
                     .text_color(mid("--text-strong"))
-                    .child(icon("voice_view_channel", 20., "--channels-default"))
+                    .child(match label {
+                        Some(label) => div()
+                            .id("call-header-channel-icon")
+                            .aria_label(label)
+                            .flex()
+                            .child(icon(glyph, 20., "--channels-default"))
+                            .into_any_element(),
+                        None => icon(glyph, 20., "--channels-default").into_any_element(),
+                    })
                     .child(name)
                     // `eA` of module 681281 / 665691 `bG`: All Participants Verified ShieldLockIcon
                     // (`QyZ4Td` tooltip, `VHXh8a` aria-label) when DAVE E2EE is active and all
@@ -3126,7 +3164,7 @@ impl Root {
             // Module 977851 (`V`): drawn only while the chat is closed (`er` of 416528 and `!c` of 482877 both require
             // it), so its label is always Show Chat; "Hide Chat" and "Chat in the popout is coming soon." need the chat
             // open or an `inPopout` that no caller passes (nothing dispatches SHOW_TEXT_IN_VOICE_POPOUT_COMING_SOON_TIP).
-            .when(!chat_open, |this| {
+            .when(show_chat, |this| {
                 this.child(self.with_tip(
                     "voice-show-chat-tip",
                     Tip::text(dc_intl::tr("Show Chat"), Side::Bottom),
@@ -5576,6 +5614,17 @@ mod tests {
         // A server's voice channel is always in video mode: the grid stays full screen with its bars.
         assert!(fullscreen_holds(42, false));
         assert!(fullscreen_holds(42, true));
+    }
+
+    #[test]
+    fn a_dm_call_draws_its_own_header_without_the_conversations() {
+        assert!(!own_header(0, false));
+        assert!(own_header(0, true));
+        assert!(own_header(42, false));
+        assert!(own_header(42, true));
+        let path = format!("{}/assets/icons/inbox_at.svg", env!("CARGO_MANIFEST_DIR"));
+        assert!(std::path::Path::new(&path).exists(), "{path}");
+        assert_eq!(dc_intl::t("jN2DfZ"), "Direct Message");
     }
 
     #[test]

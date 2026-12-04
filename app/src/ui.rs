@@ -99,6 +99,7 @@ mod departure;
 mod destructive;
 mod dm;
 mod dm_profile;
+mod ds;
 mod elapsed;
 mod embed;
 #[cfg(feature = "capture")]
@@ -272,7 +273,6 @@ mod now_playing_menu;
 mod oauth;
 mod oauth_spec;
 mod official_messages;
-mod onboarding_flow;
 mod onboarding_prompts;
 mod overlay;
 mod overlay_chat;
@@ -493,6 +493,19 @@ const SANS: &str = "gg sans";
 /// The CSS family is `gg mono`; the font file calls itself `gg sans mono`.
 const MONO: &str = "gg sans mono";
 
+/// `.chat_z_gUBg.hasSidebar_z_gUBg` under a colour theme: the column's top and right borders with the 12px corner,
+/// laid over its rows. The column has no surface of its own there (each row lays its layer on the window's gradient),
+/// so borders drawn on the column itself would lie on the bare gradient.
+fn themed_chat_borders() -> gpui::Div {
+    div()
+        .absolute()
+        .inset_0()
+        .border_t_1()
+        .border_r_1()
+        .rounded_tr(px(12.))
+        .border_color(color("--app-frame-border"))
+}
+
 /// The page sets `text-rendering: optimizelegibility`. gpui hands DirectWrite an explicit feature list, so `kern` has to
 /// be on that list or text comes out wider than the official client's.
 fn kerning() -> FontFeatures {
@@ -666,7 +679,11 @@ pub(crate) fn emoji_spans(text: &str) -> Option<Vec<Span>> {
 /// `--shadow-high` (`design/tokens/darker.json` vs `light.json`):
 /// `0 12px 24px 0 rgba(0, 0, 0, 0.24)` on dark themes, `0 12px 36px 0 rgba(0, 0, 0, 0.12)` on light.
 pub(crate) fn shadow_high() -> gpui::BoxShadow {
-    let light = theme() == Theme::Light;
+    shadow_high_in(theme() == Theme::Light)
+}
+
+/// `--shadow-high` as a surface with its own theme class (a themed profile card) resolves it.
+pub(crate) fn shadow_high_in(light: bool) -> gpui::BoxShadow {
     gpui::BoxShadow {
         color: gpui::hsla(0., 0., 0., if light { 0.12 } else { 0.24 }),
         offset: gpui::point(px(0.), px(12.)),
@@ -679,7 +696,11 @@ pub(crate) fn shadow_high() -> gpui::BoxShadow {
 /// `--shadow-medium` (`design/tokens/darker.json` vs `light.json`):
 /// `0 4px 8px 0 rgba(0, 0, 0, 0.16)` on dark themes, `0 4px 8px 0 rgba(0, 0, 0, 0.08)` on light.
 pub(crate) fn shadow_medium() -> gpui::BoxShadow {
-    let light = theme() == Theme::Light;
+    shadow_medium_in(theme() == Theme::Light)
+}
+
+/// `--shadow-medium` as a surface with its own theme class resolves it.
+pub(crate) fn shadow_medium_in(light: bool) -> gpui::BoxShadow {
     gpui::BoxShadow {
         color: gpui::hsla(0., 0., 0., if light { 0.08 } else { 0.16 }),
         offset: gpui::point(px(0.), px(4.)),
@@ -689,10 +710,26 @@ pub(crate) fn shadow_medium() -> gpui::BoxShadow {
     }
 }
 
+/// `--shadow-low` as a surface with its own theme class resolves it (`design/tokens/darker.json` vs `light.json`):
+/// `0 1px 4px 0 rgba(0, 0, 0, 0.14)` on dark themes, `0.08` on light.
+pub(crate) fn shadow_low_in(light: bool) -> gpui::BoxShadow {
+    gpui::BoxShadow {
+        color: gpui::hsla(0., 0., 0., if light { 0.08 } else { 0.14 }),
+        offset: gpui::point(px(0.), px(1.)),
+        blur_radius: px(4.),
+        spread_radius: px(0.),
+        inset: false,
+    }
+}
+
 /// `--shadow-border` (`design/tokens/darker.json` vs `light.json`):
 /// `0 0 0 1px rgba(255, 255, 255, 0.08)` on dark themes, `0 0 0 1px rgba(0, 0, 0, 0.08)` on light.
 pub(crate) fn shadow_border() -> gpui::BoxShadow {
-    let light = theme() == Theme::Light;
+    shadow_border_in(theme() == Theme::Light)
+}
+
+/// `--shadow-border` as a surface with its own theme class resolves it.
+pub(crate) fn shadow_border_in(light: bool) -> gpui::BoxShadow {
     gpui::BoxShadow {
         color: gpui::hsla(0., 0., if light { 0. } else { 1. }, 0.08),
         offset: gpui::point(px(0.), px(0.)),
@@ -917,6 +954,8 @@ pub struct Root {
     channel_browser_open: bool,
     channel_browser: Option<channel_browser::Browser>,
     onboarding_flow: Option<member_onboarding::OnboardingFlow>,
+    /// The design-system combobox that has the focus.
+    combobox: Option<ds::combobox::Focused>,
     onboarding_prompts: onboarding_prompts::Store,
     hovered_nameplate: Option<Id>,
     /// The pointer is over the bottom-left user panel row (renders animated nameplate + username roll).
@@ -1060,8 +1099,6 @@ pub struct Root {
     soundmoji_popout: Option<soundmoji::SoundmojiContext>,
     /// Server Shop storefront modal (module 38137, `server_shop`).
     server_shop_modal: Option<server_shop::ServerShopModal>,
-    /// Member-facing Server Onboarding 4-step flow (module 215764, `onboarding_flow`).
-    onboarding_flow_modal: Option<onboarding_flow::OnboardingFlowModal>,
     /// Share Nitro Trial Friend Picker & Reminder modal (module 581846, `nitro_referral`).
     nitro_referral_modal: Option<nitro_referral::NitroReferralModal>,
     /// Shop Checkout Review modal (module 582695, `shop::checkout_review`).
@@ -1195,8 +1232,10 @@ pub struct Root {
     guild_sub_selection_modal: Option<app_storefront::GuildSubscriptionSelectionModal>,
     /// Quest reward code claim instructions sub-modal (module 639852).
     quest_code_instructions_modal: Option<quest_reward_modal::QuestCodeInstructionsModal>,
-    /// Interactive browser CAPTCHA retry prompt for authenticated REST calls.
+    /// CAPTCHA retry prompt for authenticated REST calls (module 198725's modal, the widget in the app).
     rest_captcha: Option<rest_captcha::RestCaptchaState>,
+    /// The request whose last retry carried a token solved in the app: a refusal of it opens the browser instead.
+    rest_captcha_app_key: Option<String>,
     /// Quest Orbs Multiplier Info / Nitro Upsell modal (module 50292).
     orb_multiplier_modal: Option<orb_multiplier_modal::OrbMultiplierModal>,
     /// Forum "Choose a default reaction" modal (module 939940).
@@ -1298,7 +1337,8 @@ pub struct Root {
     /// The member list beside a group DM: on by default.
     group_members: bool,
     friends_tab: friends::FriendsTab,
-    skin_tone: u8,
+    /// The tone kept on this machine, used while the account has none (`picker::resolve_tone`).
+    skin_tone_fallback: u8,
     skin_menu: bool,
     search: Option<search::Search>,
     search_filters: Option<search_filters::SearchFilters>,
@@ -1834,6 +1874,7 @@ impl Root {
             channel_browser_open: false,
             channel_browser: None,
             onboarding_flow: None,
+            combobox: None,
             onboarding_prompts: Default::default(),
             hovered_nameplate: None,
             account_panel_hovered: false,
@@ -1923,7 +1964,6 @@ impl Root {
             shop_gift_cta_modal: None,
             soundmoji_popout: None,
             server_shop_modal: None,
-            onboarding_flow_modal: None,
             nitro_referral_modal: None,
             shop_checkout_review_modal: None,
             join_request_modal: None,
@@ -1960,6 +2000,7 @@ impl Root {
             nitro_resubscribe_modal: None,
             quest_reward_modal: None,
             rest_captcha: None,
+            rest_captcha_app_key: None,
             member_quest_popout: None,
             boost_uncancel_modal: None,
             server_subscriptions_page: None,
@@ -2064,7 +2105,7 @@ impl Root {
             dm_mutual_friends_open: false,
             group_members: true,
             friends_tab: friends::FriendsTab::default(),
-            skin_tone: picker::stored_tone(),
+            skin_tone_fallback: picker::stored_tone(),
             skin_menu: false,
             search: None,
             search_filters: None,
@@ -2883,6 +2924,13 @@ impl Root {
                 if matches!(name.as_str(), "READY" | "GUILD_DELETE") {
                     self.request_geo_restricted_icons();
                 }
+                if name == "GUILD_DELETE"
+                    && let Some(guild) = data["id"].as_str().and_then(|id| id.parse::<Id>().ok())
+                {
+                    self.soundboard.guild_delete(guild);
+                    // `MemberVerificationFormStore` (60175) forgets the server's form.
+                    self.onboarding_prompts.verification_forms.remove(&guild);
+                }
                 if name == "GUILD_MEMBER_UPDATE" {
                     self.guide_member_updated(&data, cx);
                 }
@@ -3315,6 +3363,7 @@ impl Root {
                 let Some(key) = self.search_response_key(key) else {
                     return;
                 };
+                self.rest_captcha_answered(&key, &body);
                 self.profile_answered(&key, &body);
                 if let Some(orig) = key.strip_prefix("attachment-refresh:") {
                     // Module 740024 (`679164.AN`): copy refreshed signed attachment CDN URL (or fallback to original).
@@ -3350,6 +3399,14 @@ impl Root {
                 }
                 if let Some(rest) = key.strip_prefix(member_onboarding::SUBMIT_KEY) {
                     self.onboarding_submit_answered(rest, &body, cx);
+                    return;
+                }
+                if let Some(rest) = key.strip_prefix(member_onboarding::FORM_KEY) {
+                    self.onboarding_form_answered(rest, &body, cx);
+                    return;
+                }
+                if let Some(rest) = key.strip_prefix(member_onboarding::RULES_KEY) {
+                    self.onboarding_rules_answered(rest, &body, cx);
                     return;
                 }
                 if let Some(rest) = key.strip_prefix(onboarding_prompts::SAVE_KEY) {
@@ -3838,6 +3895,9 @@ impl Root {
                     self.live_batch_failed(&key);
                 }
                 if self.fetch_failed(&key, &body, cx) {
+                    if key.starts_with(onboarding_prompts::FETCH_PREFIX) {
+                        self.onboarding_prompts_failed(&key, cx);
+                    }
                     // Retrying is driven by each key's own request guard (`retry_failed_fetch`).
                     cx.notify();
                     return;
@@ -4280,11 +4340,15 @@ impl Root {
                 self.fetched.insert(key.clone(), body);
                 if key.starts_with(onboarding_prompts::FETCH_PREFIX) {
                     self.onboarding_prompts_fetched(&key);
+                    self.onboarding_cover_wait(cx);
                 }
                 if key.starts_with(badge_modal::CATALOG_PREFIX) {
                     self.badge_catalog_fetched(&key);
                 }
-                if key.starts_with("invite:") {
+                if let Some(code) = key.strip_prefix("invite:") {
+                    if let Some(invite) = self.fetched.get(&key).cloned() {
+                        self.onboarding_invite_seen(code, &invite);
+                    }
                     self.invite_fetched(&key);
                     self.invite_click_resolved(&key, cx);
                 }
@@ -4470,7 +4534,9 @@ impl Root {
                 self.image_arrived(&key);
                 self.nitro_background_fetched(bytes, cx);
             }
-            Update::Image { key, bytes, .. } if key == quests::HERO_VIDEO_KEY => {
+            Update::Image { key, bytes, .. }
+                if key == quests::HERO_VIDEO_KEY || key == quests::HOME_HERO_POSTER_KEY =>
+            {
                 self.quests_hero_video_fetched(bytes, cx);
             }
             Update::Image { key, bytes, .. } if key.starts_with("text:") => {
@@ -4501,10 +4567,17 @@ impl Root {
                 self.start_picture_arrived(&key, &image);
                 // The GIF picker is drawn by the main view alone: a tile arriving redraws it without the regions
                 // (a picker opening brings dozens, each of which rebuilt the message list).
+                // A Shop picture likewise: the Shop page is the main view's own drawing, and its fifty pictures each
+                // rebuilt the sidebar, the header and the rest beside it.
                 let picker_only = crate::net::is_picker_image(&key);
+                let shop = key.starts_with("shop:img:") && self.shop_active();
                 self.images.insert(key, image);
                 if picker_only {
                     regions::wake_main(cx);
+                    return;
+                }
+                if shop {
+                    regions::wake_shop(cx);
                     return;
                 }
             }
@@ -4891,7 +4964,6 @@ impl Root {
             self.shop_gift_cta_modal.is_some(),
             self.soundmoji_popout.is_some(),
             self.server_shop_modal.is_some(),
-            self.onboarding_flow_modal.is_some(),
             self.nitro_referral_modal.is_some(),
             self.shop_checkout_review_modal.is_some(),
             self.join_request_modal.is_some(),
@@ -5117,10 +5189,6 @@ impl Root {
         }
         if self.age_verification_modal.is_some() {
             self.close_age_verification_modal();
-            return true;
-        }
-        if self.onboarding_flow_modal.is_some() {
-            self.close_onboarding_flow();
             return true;
         }
         if self.server_shop_modal.is_some() {
@@ -7471,6 +7539,27 @@ impl Root {
     }
 
     fn typing_bar(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        self.typing_row(None, cx)
+    }
+
+    /// The footer row above the composer (`.inTextChannel_U9Tvvz.base_U9Tvvz`): the typing line and, after it, the
+    /// slowmode notice, sharing one row so a long typing line is cut before the notice.
+    fn typing_row(
+        &self,
+        slowmode: Option<AnyElement>,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let typing = self.typing_line(cx);
+        if typing.is_none() {
+            slowmode::typing_overflow_reset();
+        }
+        if typing.is_none() && slowmode.is_none() {
+            return None;
+        }
+        Some(slowmode::typing_row_layout(typing, slowmode).into_any_element())
+    }
+
+    fn typing_line(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let channel = self.channel?;
         // Not in the pinned client: TypingTweaks' list and line (`plugin_hooks/typing_tweaks.rs`).
         let tweaks = self.typing_tweaks_users(channel);
@@ -7499,36 +7588,39 @@ impl Root {
             })
             .map(|user| self.guild_display_name(&user))
             .collect();
-        // Module 620014 `X`: one, two and three names (`lJ9sZX`, `rB0CUa`, `StKThj`), else "Several people"
-        // (`Q8lUnE`); the names in bold.
-        let runs = match names.as_slice() {
-            [] => return None,
-            [a] => dc_intl::format_runs("lJ9sZX", &[("a", a.into())]),
-            [a, b] => dc_intl::format_runs("rB0CUa", &[("a", a.into()), ("b", b.into())]),
-            [a, b, c] => dc_intl::format_runs(
-                "StKThj",
-                &[("a", a.into()), ("b", b.into()), ("c", c.into())],
-            ),
-            _ => dc_intl::format_runs("Q8lUnE", &[]),
+        // Module 620014 `X`: one, two and three names, else "Several people"; the names in bold. The full sentence is
+        // measured against the row and one to three names that do not fit read "Multiple people".
+        let full = slowmode::typing_runs(&names, false)?;
+        let runs = if tweaks.is_none() && slowmode::typing_overflow() {
+            slowmode::typing_runs(&names, true)?
+        } else {
+            full.clone()
         };
         // `.inTextChannel_U9Tvvz.base_U9Tvvz`: `--space-md` (16) in, `--text-subtle`; `typingDots_U9Tvvz` 8px in; the
         // dots are module 128539's CSS dots under the experiment, else module 863610's (`typing_avatar`); the text
         // `--space-md + --space-8` after them (the capture `pt-activities` computes it to 24px).
         Some(
             div()
-                .absolute()
-                .left(px(16.))
-                .top(px(-24.))
-                .h(px(24.))
                 .opacity(opacity)
+                // `.typingDots_U9Tvvz`: `display: flex; flex: 1 1 auto; overflow: hidden; align-items: center`. The basis
+                // is zero here: a name list that does not fit becomes the short "Multiple people" sentence, so the
+                // notice never gives up width to the names.
+                .relative()
                 .flex()
+                .flex_1()
+                .min_w(px(0.))
+                .overflow_hidden()
                 .items_center()
                 .text_size(px(12.))
                 .line_height(px(16.))
                 .font_weight(FontWeight(500.))
                 .text_color(color("--text-subtle"))
+                .when(tweaks.is_none(), |row| {
+                    row.child(slowmode::typing_measure(full))
+                })
                 .child(
                     div()
+                        .flex_none()
                         .ml(px(8.))
                         .child(typing_avatar::chat_dots(typing_avatar::css_dots(
                             &self.stores.experiments,
@@ -7542,18 +7634,12 @@ impl Root {
                         .min_w(px(0.))
                         .overflow_hidden()
                         .text_ellipsis()
-                        .flex()
                         .whitespace_nowrap()
                         .map(|this| match tweaks {
-                            Some(users) => this.children(self.typing_tweaks_line(&users, runs, cx)),
-                            None => this.children(runs.into_iter().map(|(text, tag)| {
-                                div()
-                                    .when(tag.as_deref() == Some("$b"), |this| {
-                                        this.font_weight(FontWeight(600.))
-                                            .text_color(color("--text-default"))
-                                    })
-                                    .child(text)
-                            })),
+                            Some(users) => this
+                                .flex()
+                                .children(self.typing_tweaks_line(&users, runs, cx)),
+                            None => this.child(slowmode::typing_text(runs)),
                         }),
                 )
                 .into_any_element(),
@@ -9386,7 +9472,8 @@ impl Root {
             }) {
             14.
         } else {
-            2.
+            // A first category follows the `sectionDivider_ysO7Gy` directly: its own 16px top padding is the gap.
+            0.
         };
         let mut sidebar_items: Vec<(f32, f32, bool, bool)> = Vec::new();
         self.tutorial_sidebar_begin();
@@ -10853,7 +10940,7 @@ impl Root {
                 // `.container_ybUK7Z`: `border-bottom: 1px solid var(--border-subtle)`.
                 this.border_b_1()
                     .border_color(color("--border-subtle"))
-                    .bg(color("--background-base-lower"))
+                    .bg(settings::client_theme::header_bar_background())
             })
             .pl(px(if in_call_area { 16. } else { 15. }))
             .pr(px(8.))
@@ -15637,36 +15724,19 @@ impl Root {
                     div()
                         .id("reply-bar-jump")
                         // `text_rE8-46` in the `1fr` column of `replyBar_rE8-46`: `overflow: hidden;
-                        // text-overflow: ellipsis; white-space: nowrap`, so a long name is cut before the buttons.
+                        // text-overflow: ellipsis; white-space: nowrap`: the whole line is one run of text, so the
+                        // ellipsis comes at its end, before the buttons.
                         .flex_1()
                         .min_w(px(0.))
-                        .overflow_hidden()
-                        .flex()
-                        .items_center()
+                        .truncate()
                         .cursor_pointer()
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.jump_to_message(&jump_target, cx);
                         }))
-                        .children(
-                            dc_intl::format_runs(
-                                "8E4GxS",
-                                &[("userHook", author_name.as_str().into())],
-                            )
-                            .into_iter()
-                            .map(|(text, tag)| {
-                                div()
-                                    .whitespace_nowrap()
-                                    // The name run takes the ellipsis; the words around it keep their width.
-                                    .when(tag.is_some(), |this| {
-                                        this.min_w(px(0.))
-                                            .truncate()
-                                            .font_weight(FontWeight(600.))
-                                            .text_color(author_color)
-                                    })
-                                    .when(tag.is_none(), |this| this.flex_none())
-                                    .child(text)
-                            }),
-                        ),
+                        .child(thread_side::reply_label(
+                            author_name.as_str(),
+                            Some(author_color.into()),
+                        )),
                 )
                 .children((!own).then(|| {
                     div()
@@ -16287,8 +16357,7 @@ impl Root {
             .mt(px(-16.))
             .px(px(8.))
             .pb(px(8.))
-            .children(self.typing_bar(cx))
-            .children(self.slowmode_notice(cx))
+            .children(self.typing_row(self.slowmode_notice(cx), cx))
             .children(self.find_reply_navigator_bar(cx))
             .children(self.guide_channel_action_bar(false, cx))
             .child(self.regions.composer_probe())
@@ -17366,6 +17435,7 @@ impl Render for Root {
         );
         self.onboarding_note_focus(window, cx);
         self.activity_host_frame(window, cx);
+        self.rest_captcha_frame(window, cx);
         self.provider_player_frame(window, cx);
         self.web_frames_frame(window, cx);
         self.music_controls_sync();
@@ -18716,7 +18786,7 @@ impl Render for Root {
                         } else if self.quests_active() {
                             self.quests_page(window, cx)
                         } else if self.shop_active() {
-                            self.shop_page(window, cx)
+                            self.shop_page(cx)
                         } else if self.message_requests_active() {
                             self.message_requests_page(window, rows.into_any_element(), cx)
                         } else if self.library_active() {
@@ -18761,6 +18831,8 @@ impl Render for Root {
                             self.activity_text_stage(window, cx)
                         } else {
                             let gating = self.spoiler_gating_channel();
+                            let themed = settings::client_theme::active().is_some();
+                            let beside_panel = self.new_thread.is_some() || self.thread_side_docked();
                             // The New Thread panel sits beside the whole chat column, header included.
                             div()
                                 .flex()
@@ -18769,7 +18841,21 @@ impl Render for Root {
                                 .h_full()
                                 .child(
                                     div()
-                                        .parity("chat")
+                                        // Measured over its borders: the top one always, the right one with the
+                                        // thread sidebar open.
+                                        .probe(
+                                            "chat",
+                                            [
+                                                1.,
+                                                if self.new_thread.is_some() || self.thread_side_docked() {
+                                                    1.
+                                                } else {
+                                                    0.
+                                                },
+                                                0.,
+                                                0.,
+                                            ],
+                                        )
                                         .flex()
                                         .flex_col()
                                         .flex_1()
@@ -18780,16 +18866,32 @@ impl Render for Root {
                                         })
                                         // `.chat_z_gUBg[data-has-border=true]`: a 1px `--app-frame-border` top
                                         // border; only a voice channel showing its call goes without, and that is
-                                        // `voice_view`, not this column.
-                                        .border_t_1()
+                                        // `voice_view`, not this column. Under a colour theme the column has no
+                                        // background of its own (its rows lay their layers on the window's
+                                        // gradient), so the border comes as a row carrying the chat's surface.
+                                        .when(!themed, |chat| chat.border_t_1())
                                         .border_color(color("--app-frame-border"))
-                                        // `.chat_z_gUBg.threadSidebarOpen_z_gUBg`: a 1px right border with a 12px
+                                        .when(themed && !beside_panel, |chat| {
+                                            chat.child(settings::client_theme::frame_border_row(
+                                                settings::client_theme::BorderOver::Chat,
+                                            ))
+                                        })
+                                        // `.chat_z_gUBg.hasSidebar_z_gUBg`: a 1px right border with a 12px
                                         // top-right corner, then the thread sidebar's 8px resize handle
-                                        // (`resizeHandle_FrbQJp`) before the panel.
-                                        .when(
-                                            self.new_thread.is_some() || self.thread_side_docked(),
-                                            |chat| chat.border_r_1().rounded_tr(px(12.)).mr(px(8.)),
-                                        )
+                                        // (`resizeHandle_FrbQJp`) before the panel. Under a colour theme the
+                                        // borders are drawn over the rows (see `themed_chat_borders`); the
+                                        // handle's gap is a sibling showing the window's frame.
+                                        .when(beside_panel && !themed, |chat| {
+                                            chat.border_r_1().rounded_tr(px(12.)).mr(px(8.))
+                                        })
+                                        .when(beside_panel && themed, |chat| {
+                                            chat.child(
+                                                div()
+                                                    .flex_none()
+                                                    .h(px(1.))
+                                                    .bg(color("--background-base-lower")),
+                                            )
+                                        })
                                         .overflow_hidden()
                                         .child(match self.dm_call_area(window, cx) {
                                             // The header moves into the call area while a call shows (module 540462
@@ -19045,8 +19147,23 @@ impl Render for Root {
                                                         ))
                                                     },
                                                 ),
-                                        ),
+                                        )
+                                        .when(beside_panel && themed, |chat| {
+                                            chat.child(themed_chat_borders())
+                                        }),
                                 )
+                                .when(beside_panel && themed, |row| {
+                                    row.child(
+                                        div()
+                                            .flex_none()
+                                            .w(px(8.))
+                                            .h_full()
+                                            .when_some(
+                                                settings::client_theme::app_frame_layer(),
+                                                |gap, frame| gap.bg(frame),
+                                            ),
+                                    )
+                                })
                                 .when_some(
                                     {
                                         if self.new_thread.is_some() {
@@ -19151,7 +19268,12 @@ impl Render for Root {
                     let panel = if plugin_hooks::collapsible_ui::user_area_collapsed() {
                         self.collapsible_ui_collapsed_user_bar(cx)
                     } else {
-                        self.user_panel(cx).into_any_element()
+                        // A region of its own: what only the main view draws (a moving placeholder, a countdown)
+                        // does not build the panel again each frame.
+                        self.regions.place(
+                            regions::Kind::UserPanel,
+                            regions::style_of(regions::Kind::UserPanel),
+                        )
                     };
                     this.child(motion::layers::faded(panel, base_opacity))
                 })
@@ -19285,7 +19407,6 @@ impl Render for Root {
             .children(self.shop_gift_cta_modal_layer(cx))
             .children(self.soundmoji_popout_layer(cx))
             .children(self.server_shop_modal_layer(cx))
-            .children(self.onboarding_flow_modal_layer(cx))
             .children(self.nitro_referral_modal_layer(cx))
             .children(self.shop_checkout_review_layer(cx))
             .children(self.join_request_modal_layer(cx))
@@ -20213,7 +20334,8 @@ impl Root {
 impl Root {
     /// Closes the open floating select list, if any, so Escape dismisses only the list and not its modal.
     fn close_floating_select(&mut self) -> bool {
-        self.close_gift_friend_select()
+        self.close_combobox_list()
+            || self.close_gift_friend_select()
             || self.close_payment_picker_select()
             || self.close_pick_guild_select()
             || self.close_monetization_team_select()

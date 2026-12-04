@@ -14,6 +14,7 @@
 //! and the forms' from the `connect-{bluesky,domain}-dialog` captures; colours are the `.valueProps_N-Y7ZJ` rules of
 //! `72338.*.css`. Strings are the bundle's (`design/snapshot/dumps/STRINGS/en-US.json`).
 
+use super::client_theme::solid;
 use super::{Root, mask_icon};
 use crate::editor::{Editor, EditorEvent};
 use crate::net::Request;
@@ -1507,7 +1508,7 @@ impl Root {
                             div()
                                 .mt(px(24.))
                                 .rounded(px(8.))
-                                .bg(color("--background-base-lower"))
+                                .bg(solid("--background-base-lower"))
                                 .children(props),
                         )
                         .when(!data.inline_link, |this| {
@@ -1638,7 +1639,7 @@ impl Root {
             .rounded(px(12.))
             .border_1()
             .border_color(color("--border-subtle"))
-            .bg(color("--background-surface-high"))
+            .bg(solid("--background-surface-high"))
             .overflow_hidden()
             .flex()
             .flex_col()
@@ -1676,7 +1677,7 @@ impl Root {
                     .px(px(24.))
                     .flex()
                     .items_center()
-                    .bg(color("--background-base-lowest"))
+                    .bg(solid("--background-base-lowest"))
                     .child(footer),
             )
             .child(

@@ -3619,13 +3619,12 @@ impl Root {
             // 240,160 is the card's 208,80 plus 32 and 80).
             .bg(card_bg)
             .children(palette.card_backdrop(140.))
-            .shadow(vec![gpui::BoxShadow {
-                color: hsla(0., 0., 0., 0.16),
-                offset: gpui::point(px(0.), px(4.)),
-                blur_radius: px(8.),
-                spread_radius: px(0.),
-                inset: false,
-            }])
+            .shadow(vec![super::shadow_medium_in(
+                palette.theme.as_ref().map_or(
+                    super::theme() == dc_tokens::Theme::Light,
+                    super::profile_theme::ProfileTheme::light,
+                ),
+            )])
             .child(
                 div()
                     .relative()

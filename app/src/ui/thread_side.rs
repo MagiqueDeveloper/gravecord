@@ -14,6 +14,41 @@ use gpui::{
     AnyElement, Context, Entity, FontWeight, IntoElement, SharedString, list, prelude::*, px,
 };
 
+/// The "Replying to {userHook}" line (`8E4GxS`) as the one run of text the official bar cuts at its end (`text_rE8-46`:
+/// `white-space: nowrap; text-overflow: ellipsis`), and where its hook run (the name) sits in it, wherever the
+/// language puts the name.
+pub(super) fn reply_line(name: &str) -> (String, Vec<std::ops::Range<usize>>) {
+    reply_line_from(dc_intl::format_runs("8E4GxS", &[("userHook", name.into())]))
+}
+
+fn reply_line_from(runs: Vec<(String, Option<Box<str>>)>) -> (String, Vec<std::ops::Range<usize>>) {
+    let mut text = String::new();
+    let mut hooks = Vec::new();
+    for (run, tag) in runs {
+        let start = text.len();
+        text.push_str(&run);
+        if tag.is_some() {
+            hooks.push(start..text.len());
+        }
+    }
+    (text, hooks)
+}
+
+/// The reply bar's label: one text element, so the ellipsis lands at the end of the whole line.
+pub(super) fn reply_label(name: &str, name_color: Option<gpui::Hsla>) -> gpui::StyledText {
+    let (text, hooks) = reply_line(name);
+    gpui::StyledText::new(text).with_highlights(hooks.into_iter().map(|range| {
+        (
+            range,
+            gpui::HighlightStyle {
+                font_weight: Some(FontWeight(600.)),
+                color: name_color,
+                ..Default::default()
+            },
+        )
+    }))
+}
+
 /// The panel's width at its default size (`design/dom/channel/thread-view`: 480 of the 905px page).
 pub(super) const WIDTH: f32 = 480.;
 /// The narrowest the resize handle takes the panel.
@@ -537,32 +572,14 @@ impl Root {
                 .text_size(px(14.))
                 .line_height(px(18.))
                 .text_color(color("--text-default"))
-                // `text_rE8-46` in the `1fr` column of `replyBar_rE8-46`: `overflow: hidden; white-space:
-                // nowrap`, so a long name is cut before the mention toggle.
+                // `text_rE8-46` in the `1fr` column of `replyBar_rE8-46`: `overflow: hidden; text-overflow: ellipsis;
+                // white-space: nowrap`: the whole line is one run of text, cut at its end before the mention toggle.
                 .child(
                     gpui::div()
                         .flex_1()
                         .min_w(px(0.))
-                        .overflow_hidden()
-                        .flex()
-                        .items_center()
-                        .children(
-                            dc_intl::format_runs(
-                                "8E4GxS",
-                                &[("userHook", message.author.display_name().into())],
-                            )
-                            .into_iter()
-                            .map(|(text, tag)| {
-                                gpui::div()
-                                    .whitespace_nowrap()
-                                    // The name run takes the ellipsis; the words around it keep their width.
-                                    .when(tag.is_some(), |this| {
-                                        this.min_w(px(0.)).truncate().font_weight(FontWeight(600.))
-                                    })
-                                    .when(tag.is_none(), |this| this.flex_none())
-                                    .child(text)
-                            }),
-                        ),
+                        .truncate()
+                        .child(reply_label(message.author.display_name(), None)),
                 )
                 .children((!own).then(|| {
                     gpui::div()
@@ -908,8 +925,28 @@ impl Root {
 
 #[cfg(test)]
 mod tests {
-    use super::{action_channel, dragged_width, floating, reply_in_panel};
+    use super::{action_channel, dragged_width, floating, reply_in_panel, reply_line_from};
     use dc_state::Id;
+
+    #[test]
+    fn the_reply_line_is_one_run_with_the_name_marked_wherever_it_sits() {
+        let runs = |parts: &[(&str, bool)]| {
+            parts
+                .iter()
+                .map(|(text, hook)| ((*text).to_owned(), hook.then(|| "$b".into())))
+                .collect::<Vec<_>>()
+        };
+        let (text, hooks) = reply_line_from(runs(&[("Replying to ", false), ("Ayşe", true)]));
+        assert_eq!(text, "Replying to Ayşe");
+        assert_eq!(&text[hooks[0].clone()], "Ayşe");
+        // A language that opens with the name keeps it first, and the whole line is still one string to cut.
+        let (text, hooks) = reply_line_from(runs(&[
+            ("Ayşe", true),
+            (" kişisine yanıt veriliyor", false),
+        ]));
+        assert_eq!(text, "Ayşe kişisine yanıt veriliyor");
+        assert_eq!(&text[hooks[0].clone()], "Ayşe");
+    }
 
     #[test]
     fn an_edit_or_menu_command_on_a_panel_message_targets_the_thread() {
@@ -945,5 +982,65 @@ mod tests {
         assert_eq!(dragged_width(480., 800., 760., 905.), 497.);
         assert_eq!(dragged_width(480., 800., 900., 905.), 400.);
         assert_eq!(dragged_width(480., 800., 100., 1545.), 1137.);
+    }
+}
+
+#[cfg(all(test, feature = "capture"))]
+mod layout_tests {
+    use super::reply_label;
+    use gpui::{
+        Bounds, Context, IntoElement, Pixels, Render, Window, canvas, div, prelude::*, px, size,
+    };
+    use std::{cell::Cell, rc::Rc};
+
+    struct Bar {
+        name: &'static str,
+        label: Rc<Cell<Option<Bounds<Pixels>>>>,
+    }
+
+    impl Render for Bar {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let slot = self.label.clone();
+            div()
+                .flex()
+                .w(px(200.))
+                .items_start()
+                .text_size(px(14.))
+                .line_height(px(18.))
+                .child(
+                    div()
+                        .relative()
+                        .flex_1()
+                        .min_w(px(0.))
+                        .truncate()
+                        .child(reply_label(self.name, None))
+                        .child(
+                            canvas(move |bounds, _, _| slot.set(Some(bounds)), |_, _, _, _| {})
+                                .absolute()
+                                .inset_0(),
+                        ),
+                )
+        }
+    }
+
+    fn laid_out(cx: &mut gpui::TestAppContext, name: &'static str) -> Bounds<Pixels> {
+        let label = Rc::new(Cell::new(None));
+        let view = Bar {
+            name,
+            label: label.clone(),
+        };
+        cx.open_window(size(px(300.), px(60.)), |_, _| view);
+        cx.run_until_parked();
+        label.get().expect("label laid out")
+    }
+
+    #[gpui::test]
+    fn a_long_reply_line_stays_one_line_inside_its_column(cx: &mut gpui::TestAppContext) {
+        let bounds = laid_out(
+            cx,
+            "A very long display name that cannot possibly fit in two hundred pixels",
+        );
+        assert_eq!(bounds.size.width, px(200.));
+        assert_eq!(bounds.size.height, px(18.), "one line");
     }
 }

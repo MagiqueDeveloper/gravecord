@@ -5,6 +5,7 @@
 
 pub(super) mod extra;
 
+use super::client_theme::solid;
 use super::model::{Choice, Node, Runs};
 use super::{Page, Root, color, mask_icon};
 use crate::storage;
@@ -2682,7 +2683,7 @@ impl Root {
     }
 
     fn notch_image(&self, width: u32, height: u32) -> Arc<Image> {
-        let fill = hex(color("--background-base-low"));
+        let fill = hex(solid("--background-base-low"));
         let key = format!("voice-notches:{width}:{height}:{fill}");
         if let Some(found) = self.generated_images.borrow().get(&key) {
             return found.clone();

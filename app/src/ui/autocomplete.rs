@@ -496,7 +496,7 @@ impl Root {
     fn emoji_entries(&self, query: &str, stickers: bool) -> Vec<Entry> {
         let now = picker::now_ms();
         let scores = self.emoji_frecency().scores(now);
-        let tone = self.skin_tone;
+        let tone = self.skin_tone();
         let mut found: Vec<(f64, String, Entry)> = Vec::new();
         for (index, emoji) in EMOJIS.iter().enumerate() {
             // Skin tone variants are the picker's; the list offers the base.

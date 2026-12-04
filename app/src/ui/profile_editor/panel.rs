@@ -4,6 +4,7 @@
 
 use super::{Kind, Mode, Open, label, picker, servers, styles, text};
 use crate::parity::Parity;
+use crate::ui::settings::client_theme::solid;
 use crate::ui::{Root, color, icon, name_styles};
 use dc_state::User;
 use gpui::{
@@ -138,13 +139,23 @@ impl Root {
         } else {
             geometry.radius
         };
+        let start_border = if geometry.panel_width > 241. { 1. } else { 0. };
+        let edge_border = if geometry.tall && !geometry.panel_over {
+            1.
+        } else {
+            0.
+        };
         div()
-            .parity("profile-editor-panel")
+            // Measured over the borders this element draws itself.
+            .probe(
+                "profile-editor-panel",
+                [edge_border, 0., edge_border, start_border],
+            )
             .w(px(geometry.panel_width))
             .h_full()
             .flex_none()
             .rounded_l(px(radius))
-            .bg(color("--background-surface-high"))
+            .bg(solid("--background-surface-high"))
             .pt(px(geometry.system_bar))
             .relative()
             .when(geometry.panel_width > 241., |this| this.border_l_1())
@@ -484,6 +495,7 @@ impl Root {
             .on_click(cx.listener(|this, _, _, cx| this.profile_editor_pick(Kind::Decoration, cx)));
         let banner_tile = tile("profile-editor-tile-banner", 208., 42.)
             .bg(rgba((banner << 8) | 0xff))
+            .child(self.anchor_probe("profile-editor-tile-banner"))
             .on_click(cx.listener(|this, _, _, cx| {
                 this.profile_editor_open_banner_color(cx);
             }));
@@ -499,7 +511,7 @@ impl Root {
                     .w(px(60.))
                     .h(px(88.))
                     .rounded(px(4.))
-                    .bg(color("--background-base-low"))
+                    .bg(solid("--background-base-low"))
                     .overflow_hidden()
                     .children(
                         skeleton
@@ -524,7 +536,7 @@ impl Root {
                     .top(px(20.))
                     .size(px(60.))
                     .rounded(px(4.))
-                    .bg(color("--background-base-low"))
+                    .bg(solid("--background-base-low"))
                     .overflow_hidden()
                     .children(
                         skeleton

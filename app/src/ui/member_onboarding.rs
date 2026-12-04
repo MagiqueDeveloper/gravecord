@@ -1,9 +1,10 @@
 //! The member side of server onboarding: the blocked page (module 140354, `GuildOnboardingBlockedPage`) the channel
 //! route draws in place of the channel while the member has started onboarding and not finished it (961973 `$Y`,
 //! called from the channel renderer `gk` of 596339 after its static routes), its Start Onboarding button (`sy` of
-//! 817818, then 197463), the interactive prompt flow (`GuildOnboardingPage`, module 215764, CSS `293403` and
-//! `660238`, submitting via `POST /guilds/{id}/onboarding-responses`, module 669953), and Guild Onboarding
-//! Connection Cards (module 528275).
+//! 817818, then 197463), the interactive flow (`GuildOnboardingPage`, module 215764, CSS `689966`, `579235`,
+//! `293403` and `660238`: the cover, the connections, the questions and the server rules, in the order of
+//! `GuildOnboardingStore` 713125), submitting via `POST /guilds/{id}/onboarding-responses` (module 669953) and the
+//! rules via `PUT /guilds/{id}/requests/@me` (module 408213), and Guild Onboarding Connection Cards (module 528275).
 use super::onboarding_prompts::{self, Prompt};
 use super::{Root, color, motion};
 use crate::parity::Parity;
@@ -13,11 +14,11 @@ use gpui::{
     linear_color_stop, linear_gradient, prelude::*, px, size,
 };
 use motion::Transitions as _;
-use serde_json::Value;
-#[cfg(feature = "capture")]
-use serde_json::json;
+use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
 use std::sync::Arc;
+use std::time::Duration;
 
 /// `m` of 961973: `new Date(16824888e5)`, 2023-04-26T06:00:00Z. Members who joined before it are never blocked.
 const CUTOFF_MS: i64 = 1_682_488_800_000;
@@ -30,15 +31,254 @@ const PROMPTS: &str = onboarding_prompts::FETCH_PREFIX;
 pub(super) const SUBMIT_KEY: &str = "member-onboarding-submit:";
 /// The no-splash art is drawn blurred: a quarter of the SVG's 1000 units is all the detail it has.
 const ART_RASTER: i32 = 250;
+/// Key prefix for `GET /guilds/{guild}/member-verification` (408213 `fetchVerificationForm`).
+pub(super) const FORM_KEY: &str = "member-onboarding-form:";
+/// Key prefix for `PUT /guilds/{guild}/requests/@me` (408213 `submitVerificationForm`) from the rules step.
+pub(super) const RULES_KEY: &str = "member-onboarding-rules:";
+/// `W` of 215764: the cover moves on by itself (`setTimeout(..., 3e3)` on mount).
+const COVER_WAIT: Duration = Duration::from_millis(3000);
+/// `em` of 215764: with onboarding no longer to be shown, the page moves to the server after a second.
+const LEAVE_WAIT: Duration = Duration::from_millis(1000);
+/// `M.Iv(guild, 135, false, true)`: the size the cover asks the server icon at.
+const COVER_ICON: f32 = 135.;
+/// `PRIVACY` of 652215 (`${MARKETING_ENDPOINT}/privacy`).
+const PRIVACY_URL: &str = "https://discord.com/privacy";
 
-/// Interactive member onboarding flow (`GuildOnboardingPage`, module 215764): which question is shown. The answers
-/// live in the prompts store (`onboarding_prompts`), as `selectOption` keeps them in 591552.
+/// `getCurrentOnboardingStep` of 713125 (`"cover"` until a step is set): the cover, the connections, a question by
+/// its index among the onboarding questions, or the server rules.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum FlowStep {
+    Cover,
+    Connections,
+    Prompt(usize),
+    Rules,
+}
+
+/// Interactive member onboarding flow (`GuildOnboardingPage`, module 215764): which step is shown. The answers live
+/// in the prompts store (`onboarding_prompts`), as `selectOption` keeps them in 591552.
 #[derive(Clone, Debug)]
 pub(super) struct OnboardingFlow {
     pub(super) guild_id: Id,
     pub(super) return_channel_id: Option<Id>,
-    pub(super) step_index: usize,
+    pub(super) step: FlowStep,
+    /// `u` of `ea`, `K` of `em` and `h` of `ec`: the completion (or the rules before it) is on its way.
     pub(super) submitting: bool,
+    /// The cover's three seconds have started.
+    pub(super) cover_timer: bool,
+    /// `m` of `ec`: the rules were agreed before, or their last row has been in view.
+    pub(super) rules_read: bool,
+    /// The rules' scroller, to tell when their last row comes into view.
+    pub(super) rules_scroll: gpui::ScrollHandle,
+    /// The prompts failed to load (`not_applicable`): the page draws nothing and leaves for the server a second later.
+    pub(super) leaving: bool,
+}
+
+impl OnboardingFlow {
+    fn new(guild_id: Id, return_channel_id: Option<Id>, step: FlowStep) -> Self {
+        Self {
+            guild_id,
+            return_channel_id,
+            step,
+            submitting: false,
+            cover_timer: false,
+            rules_read: false,
+            rules_scroll: gpui::ScrollHandle::new(),
+            leaving: false,
+        }
+    }
+}
+
+/// `ee` of 215764, the cover's `onStart`: with the prompts fetched and onboarding on, the connections when the
+/// server has some, else the first question; with neither (or onboarding off), `None`: onboarding is completed.
+fn cover_next(ready: bool, enabled: bool, prompts: usize, connections: usize) -> Option<FlowStep> {
+    (ready && enabled && (prompts > 0 || connections > 0)).then_some(if connections > 0 {
+        FlowStep::Connections
+    } else {
+        FlowStep::Prompt(0)
+    })
+}
+
+/// The connections step's `onComplete`: the first question, else the rules, else `None` (completed).
+fn connections_next(prompts: usize, rules: bool) -> Option<FlowStep> {
+    if prompts > 0 {
+        Some(FlowStep::Prompt(0))
+    } else {
+        rules.then_some(FlowStep::Rules)
+    }
+}
+
+/// `lastPrompt` of `ea`: the last question with no rules after it, where the button reads Finish.
+fn prompt_is_last(step: usize, prompts: usize, rules: bool) -> bool {
+    step + 1 >= prompts && !rules
+}
+
+/// `_` of `ea`: the next question, else the rules.
+fn prompt_next(step: usize, prompts: usize, rules: bool) -> Option<FlowStep> {
+    if step + 1 < prompts {
+        Some(FlowStep::Prompt(step + 1))
+    } else {
+        rules.then_some(FlowStep::Rules)
+    }
+}
+
+/// `s>0||o` of `er`/`el`: a question has Back after the first one, or on the first when connections came before.
+fn prompt_has_back(step: usize, connections: usize) -> bool {
+    step > 0 || connections > 0
+}
+
+/// `b` of `ea`: the connections from the first question when the server has some, else the question before.
+fn prompt_back(step: usize, connections: usize) -> FlowStep {
+    if step == 0 && connections > 0 {
+        FlowStep::Connections
+    } else {
+        FlowStep::Prompt(step.saturating_sub(1))
+    }
+}
+
+/// `previousPromptIndex` of `ec`: the last question, else the connections; `None` when the cover came before, where
+/// the rules have no Back.
+fn rules_back(prompts: usize, connections: usize) -> Option<FlowStep> {
+    if prompts > 0 {
+        Some(FlowStep::Prompt(prompts - 1))
+    } else {
+        (connections > 0).then_some(FlowStep::Connections)
+    }
+}
+
+fn has_feature(guild: &Guild, feature: &str) -> bool {
+    guild.features.iter().any(|known| known == feature)
+}
+
+/// `L1` of 961973: the rules step is shown when the server has a rules field and does not review join requests by
+/// hand.
+fn rules_shown(guild: &Guild, rules: Option<&Value>) -> bool {
+    !(has_feature(guild, "MEMBER_VERIFICATION_MANUAL_APPROVAL")
+        && has_feature(guild, "MEMBER_VERIFICATION_GATE_ENABLED"))
+        && rules.is_some()
+}
+
+/// The effect of `ea` on its server: the form is fetched when the server gates new members without reviewing them.
+fn fetches_form(guild: &Guild) -> bool {
+    has_feature(guild, "MEMBER_VERIFICATION_GATE_ENABLED")
+        && !has_feature(guild, "MEMBER_VERIFICATION_MANUAL_APPROVAL")
+}
+
+/// `getRulesPrompt` of 60175: the form's first `TERMS` field (513461 `i7`).
+fn rules_field(form: &Value) -> Option<&Value> {
+    form["form_fields"]
+        .as_array()?
+        .iter()
+        .find(|field| field["field_type"] == "TERMS")
+}
+
+/// The form kept after an answer to `fetchVerificationForm`: the answer's `version`, `description` and `form_fields`
+/// over what was kept (`MEMBER_VERIFICATION_FORM_UPDATE`); after a failure what was kept, else the empty form
+/// (`MEMBER_VERIFICATION_FORM_FETCH_FAIL`, `U` of 60175).
+fn merged_form(kept: Option<&Value>, fetched: Option<&Value>) -> Value {
+    let mut form = kept
+        .cloned()
+        .unwrap_or_else(|| json!({ "version": "", "description": "", "form_fields": [] }));
+    if let Some(body) = fetched.filter(|body| body.is_object()) {
+        for field in ["version", "description", "form_fields"] {
+            form[field] = body[field].clone();
+        }
+    }
+    form
+}
+
+/// `fetchVerificationForm`: the member's own server, so `with_guild` is false; `invite_code` is the base code of the
+/// invite last seen for the server (`m0` of 21599: the key up to its `?`).
+fn form_request(guild: Id, invite_key: Option<&str>) -> crate::net::Request {
+    let invite = invite_key
+        .and_then(|key| key.split('?').next())
+        .map(|code| {
+            let code: String = url::form_urlencoded::byte_serialize(code.as_bytes()).collect();
+            format!("&invite_code={code}")
+        })
+        .unwrap_or_default();
+    crate::net::Request::Rest {
+        key: Some(format!("{FORM_KEY}{guild}")),
+        method: reqwest::Method::GET,
+        route: format!("/guilds/{guild}/member-verification?with_guild=false{invite}"),
+        body: None,
+    }
+}
+
+/// The server of a resolved or accepted invite (`invite.guild.id`).
+fn invite_guild(invite: &Value) -> Option<Id> {
+    invite["guild"]["id"].as_str()?.parse().ok()
+}
+
+/// `INVITE_ACCEPT_SUCCESS` of 60175: an invite that carries a join form puts it in place for its server
+/// (`{version, description ?? "", form_fields}`).
+fn accepted_form(invite: &Value) -> Option<(Id, Value)> {
+    let guild = invite_guild(invite)?;
+    let form = &invite["member_verification_form"];
+    if !form.is_object() {
+        return None;
+    }
+    let description = if form["description"].is_null() {
+        json!("")
+    } else {
+        form["description"].clone()
+    };
+    Some((
+        guild,
+        json!({
+            "version": form["version"].clone(),
+            "description": description,
+            "form_fields": form["form_fields"].clone(),
+        }),
+    ))
+}
+
+/// What the rules' answer does besides completing onboarding (408213 `submitVerificationForm`).
+#[derive(Debug, PartialEq)]
+enum RulesAnswer {
+    /// `USER_GUILD_JOIN_REQUEST_UPDATE` with the request the server answered.
+    Request(Value),
+    /// 429: the context menu closes and "WOAH THERE. WAY TOO SPICY" is shown.
+    TooMany,
+    /// Any other failure: thrown, and swallowed by `ec`.
+    Failed,
+}
+
+fn rules_answer(report: &Value) -> RulesAnswer {
+    if report["ok"].as_bool() == Some(true) {
+        RulesAnswer::Request(report["body"].clone())
+    } else if report["status"].as_u64() == Some(429) {
+        RulesAnswer::TooMany
+    } else {
+        RulesAnswer::Failed
+    }
+}
+
+/// `_` of `ec`: `submitVerificationForm(guild, {...form, formFields: [{...rules, response}]})`, the rules field alone.
+fn rules_request(guild: Id, form: &Value, rules: &Value, response: bool) -> crate::net::Request {
+    let mut field = rules.clone();
+    field["response"] = json!(response);
+    crate::net::Request::Rest {
+        key: Some(format!("{RULES_KEY}{guild}")),
+        method: reqwest::Method::PUT,
+        route: format!("/guilds/{guild}/requests/@me"),
+        body: Some(json!({ "version": form["version"].clone(), "form_fields": [field] })),
+    }
+}
+
+/// `L(guild, true)` of 669953: every answer to the onboarding questions, sent once at the end.
+fn completion_request(guild: Id, payload: Value) -> crate::net::Request {
+    crate::net::Request::Rest {
+        key: Some(format!("{SUBMIT_KEY}{guild}")),
+        method: reqwest::Method::POST,
+        route: format!("/guilds/{guild}/onboarding-responses"),
+        body: Some(payload),
+    }
+}
+
+/// `getGuildIconURL({id, size, icon, canAnimate: false, lossless: true})` (486020 `w`): a still WebP at
+/// `kr(size * devicePixelRatio)`.
+fn cover_icon_url(guild: Id, hash: &str, side: u32) -> String {
+    format!("https://cdn.discordapp.com/icons/{guild}/{hash}.webp?size={side}&quality=lossless")
 }
 
 /// `clamp(min, share * viewport, max)`, the paddings of `scrollerContent_8Ei6w_`.
@@ -373,11 +613,11 @@ impl Root {
         found
     }
 
-    /// Interactive member onboarding flow (`GuildOnboardingPage`, module 215764): over the server's splash (or the
-    /// 426660 art), one question at a time (`er`) in a centred box (`prompt_8Ei6w_`: at most 800 by 640, nine
-    /// tenths of the window at most), its scroller (`scrollerContent_8Ei6w_`), the options two by two
-    /// (`promptOptions_8Ei6w_`) and the buttons under it (`navButtons_8Ei6w_`).
-    /// GAP: the cover, connections and rules steps are not drawn; the connection cards follow the options.
+    /// Interactive member onboarding flow (`GuildOnboardingPage`, module 215764) over the server's splash (or the
+    /// 426660 art): the cover (`W`) until its three seconds are up, then the connections (`F`), one question at a time
+    /// (`er`) and the server rules (`ec`), each in a centred box (`prompt_8Ei6w_`, `container_ua4KT5`: at most 800 by
+    /// 640, nine tenths of the window at most) with its buttons under it. The privacy line is drawn under the cover
+    /// only.
     pub(super) fn onboarding_flow_page(
         &self,
         window: &mut gpui::Window,
@@ -389,13 +629,72 @@ impl Root {
         let Some(guild) = self.stores.guild(flow.guild_id) else {
             return div().into_any_element();
         };
-        let guild_id = guild.id;
+        if flow.leaving {
+            // `shouldShowOnboarding` is false: `em` renders nothing until it moves to the server.
+            return div().flex_1().into_any_element();
+        }
         let viewport = window.viewport_size();
         let (vw, vh) = (f32::from(viewport.width), f32::from(viewport.height));
         let splash = self.onboarding_splash(guild);
         let has_splash = splash.is_some();
-        let entry = self.onboarding_prompts.guilds.get(&guild_id);
-        let prompts: Vec<&Prompt> = entry
+        let card = |content: AnyElement| {
+            div()
+                .parity("onboarding-flow")
+                .w(px((vw * 0.9).min(800.)))
+                .h(px((vh * 0.9).min(640.)))
+                .rounded(px(12.))
+                .bg(color("--modal-background"))
+                .overflow_hidden()
+                .child(content)
+                .into_any_element()
+        };
+        let step = match flow.step {
+            FlowStep::Cover => Some(self.onboarding_cover(guild, window)),
+            FlowStep::Connections => Some(card(self.onboarding_connections_step(
+                guild,
+                flow.submitting,
+                vw,
+                cx,
+            ))),
+            FlowStep::Prompt(index) => self
+                .onboarding_prompt_step(guild, index, flow.submitting, vw, vh, cx)
+                .map(card),
+            FlowStep::Rules => self
+                .onboarding_rules_step(guild, flow, vw, vh, cx)
+                .map(card),
+        };
+        let cover = flow.step == FlowStep::Cover;
+        div()
+            .flex_1()
+            .min_w(px(0.))
+            .h_full()
+            .relative()
+            .overflow_hidden()
+            .bg(color("--background-base-lower"))
+            // `main_kgfy3D`, with `fullBorderWithGradient_kgfy3D` without a splash.
+            .when(!has_splash, |main| {
+                main.rounded(px(16.))
+                    .bg(color("--bg-animated-gradient-background-not-black"))
+            })
+            .child(onboarding_backdrop(splash))
+            .child(
+                div()
+                    .absolute()
+                    .inset_0()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .children(step),
+            )
+            .when(cover, |main| main.child(self.onboarding_privacy_line(cx)))
+            .into_any_element()
+    }
+
+    /// `getOnboardingPromptsForOnboarding` of 591552: the questions asked during onboarding.
+    fn onboarding_flow_prompts(&self, guild: Id) -> Vec<&Prompt> {
+        self.onboarding_prompts
+            .guilds
+            .get(&guild)
             .map(|entry| {
                 entry
                     .prompts
@@ -403,31 +702,440 @@ impl Root {
                     .filter(|prompt| prompt.in_onboarding)
                     .collect()
             })
+            .unwrap_or_default()
+    }
+
+    /// `getOnboardingConnections(guild).length` of 591552.
+    fn onboarding_connection_count(&self, guild: Id) -> usize {
+        self.fetched
+            .get(&format!("{PROMPTS}{guild}"))
+            .map_or(0, |body| parse_onboarding_connections(body).len())
+    }
+
+    /// The rules step's form and its rules field, when the step is shown (`getRulesPrompt` with `L1`).
+    fn onboarding_rules(&self, guild: &Guild) -> Option<(&Value, &Value)> {
+        let form = self.onboarding_prompts.verification_forms.get(&guild.id)?;
+        let rules = rules_field(form);
+        rules_shown(guild, rules).then_some((form, rules?))
+    }
+
+    /// The connected providers the connection cards check against (`ConnectedAccountsStore.getAccount`).
+    fn onboarding_connected_providers(&self) -> HashSet<String> {
+        self.fetched
+            .get("connections")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|c| c["type"].as_str().map(str::to_lowercase))
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// `g` of `F`: one of the server's connections is linked. Only provider accounts are known here; an application
+    /// connection counts as not linked.
+    fn onboarding_any_connected(&self, guild: Id) -> bool {
+        let connected = self.onboarding_connected_providers();
+        self.fetched
+            .get(&format!("{PROMPTS}{guild}"))
+            .map(parse_onboarding_connections)
+            .unwrap_or_default()
+            .iter()
+            .any(|conn| {
+                conn.connection_type == 1
+                    && conn
+                        .provider_id
+                        .as_deref()
+                        .is_some_and(|provider| connected.contains(&provider.to_lowercase()))
+            })
+    }
+
+    /// `W` of 215764 in `coverContainer_gKVfTc` (640px tall, 24px each side, 12px corners) around
+    /// `centerContent_gKVfTc` (a column, 12px apart): the server icon (`guildImage_gKVfTc`, 42px corners, drawn at the
+    /// size the CDN serves), then `coverContent_gKVfTc` (500px at most, 24px in, centred) with "Welcome to
+    /// {guildName}" (`body-lg/normal`, 16px over the next line) and "Let's customize your experience"
+    /// (`heading-xxl/medium`), both `text-overlay-light`; the spinner stands in for the second line while the prompts
+    /// load. `W` is always given `READY`, so `Q5ibtV` is never shown here.
+    fn onboarding_cover(&self, guild: &Guild, window: &gpui::Window) -> AnyElement {
+        let side = super::cdn::side_for(COVER_ICON, window.scale_factor());
+        let icon = guild
+            .icon
+            .as_deref()
+            .filter(|hash| !hash.is_empty())
+            .and_then(|hash| {
+                let key = format!("onboarding-cover-icon:{}:{hash}:{side}", guild.id);
+                let found = self.images.get(&key).cloned();
+                if found.is_none() {
+                    self.images.want(key, cover_icon_url(guild.id, hash, side));
+                }
+                found
+            });
+        let loading = self.onboarding_prompts.is_loading(guild.id);
+        div()
+            .relative()
+            .flex()
+            .items_center()
+            .justify_between()
+            .h(px(640.))
+            .px(px(24.))
+            .rounded(px(12.))
+            .child(
+                div()
+                    .h_full()
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .justify_center()
+                    .gap(px(12.))
+                    .rounded(px(8.))
+                    .child(div().children(icon.map(|icon| {
+                        img(icon)
+                            .size(px(side as f32))
+                            .rounded(px(42.))
+                            .into_any_element()
+                    })))
+                    .child(
+                        div()
+                            .max_w(px(500.))
+                            .p(px(24.))
+                            .flex()
+                            .flex_col()
+                            .items_center()
+                            .text_center()
+                            .text_color(color("--text-overlay-light"))
+                            .child(
+                                div()
+                                    .mb(px(16.))
+                                    .text_size(px(20.))
+                                    .line_height(px(24.))
+                                    .font_weight(FontWeight(400.))
+                                    .child(dc_intl::format(
+                                        "j59F/c",
+                                        &[("guildName", guild.name.clone().into())],
+                                    )),
+                            )
+                            .child(if loading {
+                                div().child(super::login::wandering_cubes())
+                            } else {
+                                div()
+                                    .text_size(px(32.))
+                                    .line_height(px(40.))
+                                    .font_weight(FontWeight(500.))
+                                    .child(dc_intl::t("Alcl/e"))
+                            }),
+                    ),
+            )
+            .into_any_element()
+    }
+
+    /// `bottomCenterContent_kgfy3D` under the cover: 16px over the bottom, centred, "Your responses will be treated in
+    /// accordance with Discord's Privacy Policy" (`heading-xs/medium`, `text-default`), the link underlined in the same
+    /// colour (`privacyPolicy_kgfy3D a`).
+    fn onboarding_privacy_line(&self, cx: &mut Context<Self>) -> AnyElement {
+        let mut text = String::new();
+        let mut links = Vec::new();
+        let mut highlights = Vec::new();
+        for (run, tag) in dc_intl::format_runs("kI6UoD", &[("privacyLink", PRIVACY_URL.into())]) {
+            let start = text.len();
+            text.push_str(&run);
+            if tag.as_deref() == Some("$link") {
+                links.push(start..text.len());
+                highlights.push((
+                    start..text.len(),
+                    gpui::HighlightStyle {
+                        underline: Some(gpui::UnderlineStyle {
+                            thickness: px(1.),
+                            ..Default::default()
+                        }),
+                        ..Default::default()
+                    },
+                ));
+            }
+        }
+        let open = cx.listener(|this, _: &usize, _, cx| this.follow_link(PRIVACY_URL, "", cx));
+        div()
+            .absolute()
+            .bottom(px(16.))
+            .left_0()
+            .right_0()
+            .flex()
+            .justify_center()
+            .text_center()
+            .text_size(px(14.))
+            .line_height(px(18.))
+            .font_weight(FontWeight(500.))
+            .text_color(color("--text-default"))
+            .child(
+                gpui::InteractiveText::new(
+                    "onboarding-privacy",
+                    gpui::StyledText::new(text).with_highlights(highlights),
+                )
+                .on_click(links, move |index, window, cx| open(&index, window, cx)),
+            )
+            .into_any_element()
+    }
+
+    /// `loadingContainer_ua4KT5`: the spinner over "Loading" (`body-md/normal`, `text-muted`), 12px apart, centred.
+    fn onboarding_loading() -> AnyElement {
+        div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .items_center()
+            .justify_center()
+            .gap(px(12.))
+            .child(super::login::wandering_cubes())
+            .child(
+                div()
+                    .text_size(px(16.))
+                    .line_height(px(20.))
+                    .text_color(color("--text-muted"))
+                    .child(dc_intl::t("ZTNur7")),
+            )
+            .into_any_element()
+    }
+
+    /// The step's primary button (`k.$`, `md`): its label, primary or secondary, the arrow after it unless it
+    /// finishes, half opacity and no click while disabled.
+    fn onboarding_flow_button(
+        id: &'static str,
+        label: String,
+        primary: bool,
+        arrow: bool,
+        disabled: bool,
+    ) -> gpui::Stateful<gpui::Div> {
+        super::voice_invite::ds_button(
+            id,
+            label,
+            if primary {
+                super::voice_invite::ButtonLook::Primary
+            } else {
+                super::voice_invite::ButtonLook::Secondary
+            },
+            false,
+            None,
+        )
+        .w_auto()
+        .min_w(px(100.))
+        .when(arrow, |button| {
+            let tint = if primary {
+                "--control-primary-text-default"
+            } else {
+                "--control-secondary-text-default"
+            };
+            button.child(super::icon("arrow_large_right", 20., tint))
+        })
+        // `.button_F7qvhY:disabled`: half opacity, no pointer events.
+        .when(disabled, |button| button.opacity(0.5).cursor_default())
+    }
+
+    /// Back (`k.$` `secondary`, `md`, the arrow before it).
+    fn onboarding_back_button(id: &'static str) -> gpui::Stateful<gpui::Div> {
+        super::voice_invite::ds_button(
+            id,
+            dc_intl::t("13/7kX"),
+            super::voice_invite::ButtonLook::Secondary,
+            false,
+            Some("arrow_large_left"),
+        )
+        .w_auto()
+        .min_w(px(100.))
+    }
+
+    /// `navButtons_8Ei6w_`: on `--background-base-lower` with the box's bottom corners, 20px in, Back at the start
+    /// (`leftButtons_8Ei6w_`) and the help line (`helpText_8Ei6w_`: `body-xs/normal`, `text-muted`, 300px at most,
+    /// 12px after the start, at the end) before the primary button (`rightButtons_8Ei6w_`), 16px apart.
+    fn onboarding_nav(
+        back: Option<AnyElement>,
+        help: impl IntoElement,
+        next: AnyElement,
+    ) -> AnyElement {
+        div()
+            .flex_none()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .justify_between()
+            .gap(px(12.))
+            .p(px(20.))
+            .rounded_b(px(12.))
+            .bg(color("--background-base-lower"))
+            .child(div().flex().items_center().gap(px(16.)).children(back))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(16.))
+                    .child(
+                        div()
+                            .ml(px(12.))
+                            .max_w(px(300.))
+                            .text_right()
+                            .text_size(px(12.))
+                            .line_height(px(16.))
+                            .text_color(color("--text-muted"))
+                            .child(help),
+                    )
+                    .child(next),
+            )
+            .into_any_element()
+    }
+
+    /// The connections (`F` of 215764, CSS `579235`): "Connect your account" (`heading-xl/semibold`, 8px margin and an
+    /// 8px gap over the description) and its description (`body-md/normal`, `text-muted`), 24px over the cards (8px
+    /// apart, in a scroller with 8px at its end); 80px under the top, `clamp(16px, 10vw, 100px)` each side, 40px over
+    /// the footer (`footer_ua4KT5`: `--background-base-lower`, 20px in) with Skip, Next or Finish at its end.
+    fn onboarding_connections_step(
+        &self,
+        guild: &Guild,
+        submitting: bool,
+        vw: f32,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        if self.onboarding_prompts.is_loading(guild.id) {
+            return Self::onboarding_loading();
+        }
+        let prompts = self.onboarding_flow_prompts(guild.id).len();
+        let rules = self.onboarding_rules(guild).is_some();
+        let last = prompts == 0 && !rules;
+        let connected = self.onboarding_any_connected(guild.id);
+        let label = if !connected {
+            dc_intl::t("5Wxrcd").to_owned()
+        } else if last {
+            format!("{} \u{1F389}", dc_intl::t("8SuVoE"))
+        } else {
+            dc_intl::t("PDTjLN").to_owned()
+        };
+        let next = Self::onboarding_flow_button(
+            "onboarding-flow-connections-next",
+            label,
+            connected,
+            !last,
+            submitting,
+        )
+        .when(!submitting, |button| {
+            button.on_click(cx.listener(move |this, _, _, cx| {
+                match connections_next(prompts, rules) {
+                    Some(step) => this.onboarding_set_step(step, cx),
+                    None => this.send_onboarding_completion(cx),
+                }
+            }))
+        });
+        let cards = self
+            .onboarding_connection_cards(guild.id, cx)
             .unwrap_or_default();
-        let content: AnyElement = if entry.is_none() {
-            // `isLoading`. GAP: the official page spins here; its accessible "Loading" line stands in.
-            div()
-                .size_full()
-                .flex()
-                .items_center()
-                .justify_center()
-                .text_size(px(16.))
-                .line_height(px(20.))
-                .text_color(color("--text-muted"))
-                .child(dc_intl::t("ZTNur7"))
-                .into_any_element()
-        } else if let Some(prompt) =
-            prompts.get(flow.step_index.min(prompts.len().saturating_sub(1)))
-        {
-            let step = flow.step_index.min(prompts.len() - 1);
-            let total = prompts.len();
-            let last = step + 1 >= total;
-            let answered =
-                entry.map_or_else(Vec::new, |entry| entry.responses_for_prompt(prompt.id));
-            let unanswered = answered.is_empty();
-            let blocked = unanswered && prompt.required;
-            let submitting = flow.submitting;
-            let prompt_id = prompt.id;
+        div()
+            .size_full()
+            .relative()
+            .flex()
+            .flex_col()
+            .child(
+                div()
+                    .flex_1()
+                    .min_h(px(0.))
+                    .flex()
+                    .flex_col()
+                    .overflow_hidden()
+                    .pt(px(80.))
+                    .px(px(clamp_share(vw, 0.10, 16., 100.)))
+                    .pb(px(40.))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(8.))
+                            .mb(px(24.))
+                            .child(
+                                div()
+                                    .mb(px(8.))
+                                    .text_size(px(24.))
+                                    .line_height(px(30.))
+                                    .font_weight(FontWeight(600.))
+                                    .text_color(color("--text-strong"))
+                                    .child(dc_intl::t("eDVMrA")),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(16.))
+                                    .line_height(px(20.))
+                                    .text_color(color("--text-muted"))
+                                    .child(dc_intl::t("BozOXu")),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id("onboarding-flow-connections")
+                            .flex_1()
+                            .min_h(px(0.))
+                            .overflow_y_scroll()
+                            .pr(px(8.))
+                            .child(div().flex().flex_col().gap(px(8.)).children(cards)),
+                    ),
+            )
+            .child(
+                div()
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .p(px(20.))
+                    .rounded_b(px(12.))
+                    .bg(color("--background-base-lower"))
+                    .child(
+                        div()
+                            .w_full()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(div())
+                            .child(div().flex().gap(px(12.)).child(next)),
+                    ),
+            )
+            .into_any_element()
+    }
+
+    /// One question (`er` of 215764): "Question {n} of {count}" (`body-sm/medium`, `text-muted`), Required after a
+    /// dot (`headerSeparator_8Ei6w_`, `text-brand`), the title (`title_8Ei6w_`, `heading-xl/semibold`) and the options
+    /// two by two (`promptOptions_8Ei6w_`) in the scroller (`scrollerContent_8Ei6w_`), the buttons under it.
+    /// A DROPDOWN question (`el`) has the same header, title and buttons with the combobox of module 839447 in place
+    /// of the options.
+    fn onboarding_prompt_step(
+        &self,
+        guild: &Guild,
+        index: usize,
+        submitting: bool,
+        vw: f32,
+        vh: f32,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let guild_id = guild.id;
+        let Some(entry) = self.onboarding_prompts.guilds.get(&guild_id) else {
+            return Some(Self::onboarding_loading());
+        };
+        let prompts = self.onboarding_flow_prompts(guild_id);
+        let prompt = *prompts.get(index)?;
+        let total = prompts.len();
+        let connections = self.onboarding_connection_count(guild_id);
+        let rules = self.onboarding_rules(guild).is_some();
+        let last = prompt_is_last(index, total, rules);
+        let answered = entry.responses_for_prompt(prompt.id);
+        let unanswered = answered.is_empty();
+        let blocked = unanswered && prompt.required;
+        let prompt_id = prompt.id;
+        let options: AnyElement = if prompt.kind == super::onboarding_prompts::DROPDOWN {
+            self.onboarding_question_dropdown(
+                format!("onboarding-flow-dropdown:{prompt_id}"),
+                prompt,
+                &answered,
+                false,
+                Rc::new(move |this, option, selected, cx| {
+                    this.onboarding_prompts
+                        .select_option(guild_id, prompt_id, option, selected);
+                    cx.notify();
+                }),
+                cx,
+            )
+        } else {
             let rows = prompt.options.len().div_ceil(2).max(1) as u16;
             let mut grid = div()
                 .grid()
@@ -449,219 +1157,281 @@ impl Root {
                     cx,
                 ));
             }
-            let help = self.onboarding_flow_help(guild, prompt, &answered);
-            let header = div()
-                .flex()
-                .items_center()
+            grid.into_any_element()
+        };
+        let help = self.onboarding_flow_help(guild, prompt, &answered);
+        let header = div()
+            .flex()
+            .items_center()
+            .child(
+                div()
+                    .text_size(px(14.))
+                    .line_height(px(18.))
+                    .font_weight(FontWeight(500.))
+                    .text_color(color("--text-muted"))
+                    .child(dc_intl::format(
+                        "isV0NW",
+                        &[
+                            ("currentQuestion", dc_intl::Arg::Num((index + 1) as f64)),
+                            ("questionCount", dc_intl::Arg::Num(total as f64)),
+                        ],
+                    )),
+            )
+            .when(prompt.required, |row| {
+                // `headerSeparator_8Ei6w_`, then Required in `--text-brand`.
+                row.child(
+                    div()
+                        .flex_none()
+                        .self_center()
+                        .size(px(4.))
+                        .mx(px(8.))
+                        .rounded(px(4.))
+                        .bg(color("--border-subtle")),
+                )
                 .child(
                     div()
                         .text_size(px(14.))
                         .line_height(px(18.))
                         .font_weight(FontWeight(500.))
-                        .text_color(color("--text-muted"))
-                        .child(dc_intl::format(
-                            "isV0NW",
-                            &[
-                                ("currentQuestion", dc_intl::Arg::Num((step + 1) as f64)),
-                                ("questionCount", dc_intl::Arg::Num(total as f64)),
-                            ],
-                        )),
+                        .text_color(color("--text-brand"))
+                        .child(dc_intl::t("Ur8Vrt")),
                 )
-                .when(prompt.required, |row| {
-                    // `headerSeparator_8Ei6w_`, then Required in `--text-brand`.
-                    row.child(
-                        div()
-                            .flex_none()
-                            .self_center()
-                            .size(px(4.))
-                            .mx(px(8.))
-                            .rounded(px(4.))
-                            .bg(color("--border-subtle")),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(14.))
-                            .line_height(px(18.))
-                            .font_weight(FontWeight(500.))
-                            .text_color(color("--text-brand"))
-                            .child(dc_intl::t("Ur8Vrt")),
-                    )
-                });
-            let scroller = div()
-                .id("onboarding-flow-scroll")
-                .flex_1()
-                .min_h(px(0.))
-                .overflow_y_scroll()
-                .pt(px(clamp_share(vh, 0.08, 24., 80.)))
-                .px(px(clamp_share(vw, 0.10, 24., 100.)))
-                .pb(px(clamp_share(vh, 0.05, 16., 40.)))
-                .child(header)
-                .child(
-                    div()
-                        .mt(px(8.))
-                        .mb(px(24.))
-                        .text_size(px(24.))
-                        .line_height(px(30.))
-                        .font_weight(FontWeight(600.))
-                        .text_color(color("--text-strong"))
-                        .child(prompt.title.clone()),
-                )
-                .child(grid)
-                .children(self.onboarding_connections_section(guild_id, cx));
-            // GAP: `s>0||o` also shows Back on the first question after the connections step, which is not drawn.
-            let back = (step > 0).then(|| {
-                super::voice_invite::ds_button(
-                    "onboarding-flow-back",
-                    dc_intl::t("13/7kX"),
-                    super::voice_invite::ButtonLook::Secondary,
-                    false,
-                    Some("arrow_large_left"),
-                )
-                .w_auto()
-                .min_w(px(100.))
-                .on_click(cx.listener(|this, _, _, cx| {
-                    if let Some(flow) = this.onboarding_flow.as_mut() {
-                        flow.step_index = flow.step_index.saturating_sub(1);
-                    }
-                    cx.notify();
-                }))
             });
-            let (label, primary) = flow_next_label(last, unanswered);
-            let next = super::voice_invite::ds_button(
-                "onboarding-flow-next",
-                label,
-                if primary {
-                    super::voice_invite::ButtonLook::Primary
-                } else {
-                    super::voice_invite::ButtonLook::Secondary
-                },
-                false,
-                None,
+        let scroller = div()
+            .id("onboarding-flow-scroll")
+            .flex_1()
+            .min_h(px(0.))
+            .overflow_y_scroll()
+            .pt(px(clamp_share(vh, 0.08, 24., 80.)))
+            .px(px(clamp_share(vw, 0.10, 24., 100.)))
+            .pb(px(clamp_share(vh, 0.05, 16., 40.)))
+            .child(header)
+            .child(
+                div()
+                    .mt(px(8.))
+                    .mb(px(24.))
+                    .text_size(px(24.))
+                    .line_height(px(30.))
+                    .font_weight(FontWeight(600.))
+                    .text_color(color("--text-strong"))
+                    .child(prompt.title.clone()),
             )
-            .w_auto()
-            .min_w(px(100.))
-            .when(!last, |button| {
-                let tint = if primary {
-                    "--control-primary-text-default"
-                } else {
-                    "--control-secondary-text-default"
-                };
-                button.child(super::icon("arrow_large_right", 20., tint))
-            })
-            // `.button_F7qvhY:disabled`: half opacity, no pointer events.
-            .when(blocked || submitting, |button| {
-                button.opacity(0.5).cursor_default()
-            })
-            .when(!blocked && !submitting, |button| {
-                button.on_click(cx.listener(move |this, _, _, cx| {
-                    if last {
-                        this.submit_onboarding_responses(cx);
-                    } else if let Some(flow) = this.onboarding_flow.as_mut() {
-                        flow.step_index = (flow.step_index + 1).min(total - 1);
-                        cx.notify();
-                    }
+            .child(options);
+        let back = prompt_has_back(index, connections).then(|| {
+            Self::onboarding_back_button("onboarding-flow-back")
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.onboarding_set_step(prompt_back(index, connections), cx);
                 }))
-            });
-            let next: AnyElement = if blocked {
-                self.with_tip(
-                    "onboarding-flow-required",
-                    super::tooltip::Tip::text(dc_intl::t("dA1dSf"), super::tooltip::Side::Top),
-                    next,
-                    cx,
-                )
                 .into_any_element()
-            } else {
-                next.into_any_element()
-            };
-            let nav = div()
-                .flex_none()
-                .flex()
-                .flex_wrap()
-                .items_center()
-                .justify_between()
-                .gap(px(12.))
-                .p(px(20.))
-                .rounded_b(px(12.))
-                .bg(color("--background-base-lower"))
-                .child(div().flex().items_center().gap(px(16.)).children(back))
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(px(16.))
-                        .child(
-                            div()
-                                .ml(px(12.))
-                                .max_w(px(300.))
-                                .text_right()
-                                .text_size(px(12.))
-                                .line_height(px(16.))
-                                .text_color(color("--text-muted"))
-                                .child(help),
-                        )
-                        .child(next),
-                );
+        });
+        let (label, primary) = flow_next_label(last, unanswered);
+        let next = Self::onboarding_flow_button(
+            "onboarding-flow-next",
+            label,
+            primary,
+            !last,
+            blocked || submitting,
+        )
+        .when(!blocked && !submitting, |button| {
+            button.on_click(cx.listener(move |this, _, _, cx| {
+                if last {
+                    this.submit_onboarding_responses(cx);
+                } else if let Some(step) = prompt_next(index, total, rules) {
+                    this.onboarding_set_step(step, cx);
+                }
+            }))
+        });
+        let next: AnyElement = if blocked {
+            self.with_tip(
+                "onboarding-flow-required",
+                super::tooltip::Tip::text(dc_intl::t("dA1dSf"), super::tooltip::Side::Top),
+                next,
+                cx,
+            )
+            .into_any_element()
+        } else {
+            next.into_any_element()
+        };
+        Some(
             div()
                 .size_full()
                 .relative()
                 .flex()
                 .flex_col()
                 .child(scroller)
-                .child(nav)
-                .into_any_element()
-        } else {
-            // GAP: with no question and no connection `ee` calls `completeOnboarding` itself; a Finish button stands in.
-            let (label, _) = flow_next_label(true, false);
+                .child(Self::onboarding_nav(back, help, next))
+                .into_any_element(),
+        )
+    }
+
+    /// The server rules (`ec` of 215764): "One last step!" (`body-sm/medium`, `text-muted`) over "Read & Agree to
+    /// Server Rules" (`heading-xl/semibold`), then the numbered rules in `termsFieldBody_8Ei6w_` (on
+    /// `--background-base-lower`, 12px corners, 32px under the heading, 16px each side): a `termsRow_8Ei6w_` per rule
+    /// (16px above and below, the number in `text-muted` 8px from the rule, `body-sm/normal`, a `--border-subtle` line
+    /// under every row but the last). The fade of `overlay_8Ei6w_` covers the 80px over the buttons. Finish waits for
+    /// the rules to have been agreed before or for their last row to come into view.
+    fn onboarding_rules_step(
+        &self,
+        guild: &Guild,
+        flow: &OnboardingFlow,
+        vw: f32,
+        vh: f32,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let (_, rules) = self.onboarding_rules(guild)?;
+        let values: Vec<&str> = rules["values"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .collect();
+        let read = flow.rules_read;
+        let count = values.len();
+        let weak = cx.entity().downgrade();
+        let scroll = flow.rules_scroll.clone();
+        let rows = values.into_iter().enumerate().map(|(at, text)| {
+            let last = at + 1 == count;
             div()
-                .size_full()
+                .relative()
                 .flex()
-                .items_center()
-                .justify_center()
+                .flex_row()
+                .items_start()
+                .gap(px(8.))
+                .py(px(16.))
+                .when(!last, |row| {
+                    row.border_b_1().border_color(color("--border-subtle"))
+                })
                 .child(
-                    super::voice_invite::ds_button(
-                        "onboarding-flow-finish-empty",
-                        label,
-                        super::voice_invite::ButtonLook::Primary,
-                        false,
-                        None,
-                    )
-                    .w_auto()
-                    .min_w(px(100.))
-                    .on_click(cx.listener(|this, _, _, cx| this.submit_onboarding_responses(cx))),
+                    div()
+                        .flex_none()
+                        .text_size(px(14.))
+                        .line_height(px(18.))
+                        .text_color(color("--text-muted"))
+                        .child(format!("{}.", at + 1)),
                 )
-                .into_any_element()
-        };
-        let card = div()
-            .parity("onboarding-flow")
-            .w(px((vw * 0.9).min(800.)))
-            .h(px((vh * 0.9).min(640.)))
-            .rounded(px(12.))
-            .bg(color("--modal-background"))
-            .overflow_hidden()
-            .child(content);
-        div()
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.))
+                        .pl(px(8.))
+                        .child(crate::inline::inline(
+                            super::first_spans(text)
+                                .iter()
+                                .map(|span| {
+                                    self.piece(span, super::hsla("--text-default"), 14., 400., 14.)
+                                })
+                                .collect(),
+                            px(18.),
+                        )),
+                )
+                // The `IntersectionObserver` on the last row (threshold 0, the box as its root): any part of it in the
+                // scroller's view counts as read.
+                .when(last && !read, |row| {
+                    let weak = weak.clone();
+                    let scroll = scroll.clone();
+                    row.child(
+                        gpui::canvas(
+                            move |bounds, _, cx| {
+                                let view = scroll.bounds();
+                                if bounds.top() < view.bottom() && bounds.bottom() > view.top() {
+                                    cx.defer(move |cx| {
+                                        let _ = weak.update(cx, |this, cx| {
+                                            if let Some(flow) = this.onboarding_flow.as_mut() {
+                                                flow.rules_read = true;
+                                            }
+                                            cx.notify();
+                                        });
+                                    });
+                                }
+                            },
+                            |_, _, _, _| {},
+                        )
+                        .absolute()
+                        .inset_0(),
+                    )
+                })
+        });
+        let scroller = div()
+            .id("onboarding-flow-rules")
+            .track_scroll(&flow.rules_scroll)
             .flex_1()
-            .min_w(px(0.))
-            .h_full()
-            .relative()
-            .overflow_hidden()
-            .bg(color("--background-base-lower"))
-            // `main_kgfy3D`, with `fullBorderWithGradient_kgfy3D` without a splash.
-            .when(!has_splash, |main| {
-                main.rounded(px(16.))
-                    .bg(color("--bg-animated-gradient-background-not-black"))
-            })
-            .child(onboarding_backdrop(splash))
+            .min_h(px(0.))
+            .overflow_y_scroll()
+            .pt(px(clamp_share(vh, 0.08, 24., 80.)))
+            .px(px(clamp_share(vw, 0.10, 24., 100.)))
+            .pb(px(clamp_share(vh, 0.05, 16., 40.)))
             .child(
                 div()
-                    .absolute()
-                    .inset_0()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .child(card),
+                    .text_size(px(14.))
+                    .line_height(px(18.))
+                    .font_weight(FontWeight(500.))
+                    .text_color(color("--text-muted"))
+                    .child(dc_intl::t("b1JC+l")),
             )
-            .into_any_element()
+            .child(
+                div()
+                    .text_size(px(24.))
+                    .line_height(px(30.))
+                    .font_weight(FontWeight(600.))
+                    .text_color(color("--text-strong"))
+                    .child(dc_intl::t("prJqwT")),
+            )
+            .child(
+                div()
+                    .mt(px(32.))
+                    .px(px(16.))
+                    .rounded(px(12.))
+                    .bg(color("--background-base-lower"))
+                    .children(rows),
+            );
+        let fade: Hsla = color("--modal-background").into();
+        let overlay = div()
+            .absolute()
+            .left_0()
+            .right_0()
+            .bottom(px(78.))
+            .h(px(80.))
+            .bg(linear_gradient(
+                0.,
+                linear_color_stop(fade, 0.),
+                linear_color_stop(Hsla { a: 0., ..fade }, 1.),
+            ));
+        let back = rules_back(
+            self.onboarding_flow_prompts(guild.id).len(),
+            self.onboarding_connection_count(guild.id),
+        )
+        .map(|step| {
+            Self::onboarding_back_button("onboarding-flow-rules-back")
+                .on_click(cx.listener(move |this, _, _, cx| this.onboarding_set_step(step, cx)))
+                .into_any_element()
+        });
+        let help = if read {
+            dc_intl::t("arAe3I")
+        } else {
+            dc_intl::t("D0CVAc")
+        };
+        let disabled = !read || flow.submitting;
+        let finish = Self::onboarding_flow_button(
+            "onboarding-flow-rules-finish",
+            format!("{} \u{1F389}", dc_intl::t("8SuVoE")),
+            true,
+            false,
+            disabled,
+        )
+        .when(!disabled, |button| {
+            button.on_click(cx.listener(|this, _, _, cx| this.submit_onboarding_rules(cx)))
+        });
+        Some(
+            div()
+                .size_full()
+                .relative()
+                .flex()
+                .flex_col()
+                .child(scroller)
+                .child(overlay)
+                .child(Self::onboarding_nav(back, help, finish.into_any_element()))
+                .into_any_element(),
+        )
     }
 
     /// The help line of a flow question (`A` of module 218785, items in `--interactive-text-active`).
@@ -689,14 +1459,102 @@ impl Root {
         gpui::StyledText::new(text).with_highlights(highlights)
     }
 
-    /// `completeOnboarding` (669953): every answer, sent once on Finish.
-    fn submit_onboarding_responses(&mut self, cx: &mut Context<Self>) {
+    /// `J` of 215764 (`setUserOnboardingStep`). Entering a question fetches the server's join form when it gates new
+    /// members without review (the effect of `ea`); entering the rules starts them agreed when the form says so
+    /// (`useState(u?.response ?? !1)`).
+    fn onboarding_set_step(&mut self, step: FlowStep, cx: &mut Context<Self>) {
         let Some(flow) = self.onboarding_flow.as_mut() else {
             return;
         };
-        if flow.submitting {
+        flow.step = step;
+        let guild = flow.guild_id;
+        self.drop_combobox();
+        match step {
+            FlowStep::Prompt(_) => {
+                if self.stores.guild(guild).is_some_and(fetches_form) {
+                    let invite = self.onboarding_prompts.invite_keys.get(&guild);
+                    let _ = self
+                        .requests
+                        .send(form_request(guild, invite.map(String::as_str)));
+                }
+            }
+            FlowStep::Rules => {
+                let agreed = self
+                    .onboarding_prompts
+                    .verification_forms
+                    .get(&guild)
+                    .and_then(rules_field)
+                    .and_then(|rules| rules["response"].as_bool())
+                    .unwrap_or(false);
+                if let Some(flow) = self.onboarding_flow.as_mut() {
+                    flow.rules_read = agreed;
+                }
+            }
+            FlowStep::Cover | FlowStep::Connections => {}
+        }
+        cx.notify();
+    }
+
+    /// The cover's three seconds (`W` of 215764), counted once the prompts are in: 197463 opens the page only after
+    /// fetching them, and the cover starts its timer on mount.
+    pub(super) fn onboarding_cover_wait(&mut self, cx: &mut Context<Self>) {
+        let Some(flow) = self.onboarding_flow.as_mut() else {
+            return;
+        };
+        if flow.step != FlowStep::Cover
+            || flow.cover_timer
+            || !self.onboarding_prompts.guilds.contains_key(&flow.guild_id)
+        {
             return;
         }
+        flow.cover_timer = true;
+        let guild = flow.guild_id;
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(COVER_WAIT).await;
+            let _ = this.update(cx, |this, cx| this.onboarding_cover_start(guild, cx));
+        })
+        .detach();
+    }
+
+    /// `ee` of 215764 once the cover's time is up.
+    fn onboarding_cover_start(&mut self, guild: Id, cx: &mut Context<Self>) {
+        if !self
+            .onboarding_flow
+            .as_ref()
+            .is_some_and(|flow| flow.guild_id == guild && flow.step == FlowStep::Cover)
+        {
+            return;
+        }
+        let entry = self.onboarding_prompts.guilds.get(&guild);
+        let next = cover_next(
+            entry.is_some(),
+            entry.is_some_and(|entry| entry.enabled),
+            self.onboarding_flow_prompts(guild).len(),
+            self.onboarding_connection_count(guild),
+        );
+        match next {
+            Some(step) => self.onboarding_set_step(step, cx),
+            None => self.send_onboarding_completion(cx),
+        }
+    }
+
+    /// Finish on the last question: `completeOnboarding`, once.
+    fn submit_onboarding_responses(&mut self, cx: &mut Context<Self>) {
+        if self
+            .onboarding_flow
+            .as_ref()
+            .is_none_or(|flow| flow.submitting)
+        {
+            return;
+        }
+        self.send_onboarding_completion(cx);
+    }
+
+    /// `completeOnboarding` (669953): every answer, sent once at the end.
+    fn send_onboarding_completion(&mut self, cx: &mut Context<Self>) {
+        let Some(flow) = self.onboarding_flow.as_mut() else {
+            return;
+        };
         flow.submitting = true;
         let guild_id = flow.guild_id;
         let payload = self
@@ -705,18 +1563,93 @@ impl Root {
             .get(&guild_id)
             .map(|entry| entry.responses_body(true, chrono::Utc::now().timestamp_millis()))
             .unwrap_or_else(|| {
-                serde_json::json!({
+                json!({
                     "onboarding_responses": [],
                     "onboarding_prompts_seen": {},
                     "onboarding_responses_seen": {},
                 })
             });
-        let _ = self.requests.send(crate::net::Request::Rest {
-            key: Some(format!("{SUBMIT_KEY}{guild_id}")),
-            method: reqwest::Method::POST,
-            route: format!("/guilds/{guild_id}/onboarding-responses"),
-            body: Some(payload),
-        });
+        let _ = self.requests.send(completion_request(guild_id, payload));
+        cx.notify();
+    }
+
+    /// Finish on the rules (`_` of `ec`): the rules field with the answer, then onboarding is completed.
+    fn submit_onboarding_rules(&mut self, cx: &mut Context<Self>) {
+        let Some(flow) = self.onboarding_flow.as_ref() else {
+            return;
+        };
+        if flow.submitting {
+            return;
+        }
+        let guild = flow.guild_id;
+        let read = flow.rules_read;
+        let Some(form) = self.onboarding_prompts.verification_forms.get(&guild) else {
+            return;
+        };
+        let Some(rules) = rules_field(form) else {
+            return;
+        };
+        let request = rules_request(guild, form, rules, read);
+        if let Some(flow) = self.onboarding_flow.as_mut() {
+            flow.submitting = true;
+        }
+        let _ = self.requests.send(request);
+        cx.notify();
+    }
+
+    /// The answer to the rules: the join request goes to `UserGuildJoinRequestStore`, a 429 closes the context menu
+    /// and shows module 408213's alert, and whatever it is (`try { await submitVerificationForm(...) } catch {}`),
+    /// onboarding is completed.
+    pub(super) fn onboarding_rules_answered(
+        &mut self,
+        rest: &str,
+        report: &Value,
+        cx: &mut Context<Self>,
+    ) {
+        let Ok(guild) = rest.parse::<Id>() else {
+            return;
+        };
+        match rules_answer(report) {
+            RulesAnswer::Request(request) => self.stores.dispatch(
+                "USER_GUILD_JOIN_REQUEST_UPDATE",
+                &json!({ "guildId": guild.to_string(), "request": request }),
+            ),
+            RulesAnswer::TooMany => {
+                self.close_context_menu(cx);
+                self.chat_extra.alert = Some(super::chat_notices::Alert::show(
+                    "guild-applications-rate-limited",
+                    dc_intl::t("MmIrpf"),
+                    Some(dc_intl::t("yjpDQ3").to_owned()),
+                    None,
+                    Some(dc_intl::t("XNGT1O").to_owned()),
+                    super::chat_notices::Then::Close,
+                ));
+            }
+            RulesAnswer::Failed => {}
+        }
+        if self
+            .onboarding_flow
+            .as_ref()
+            .is_some_and(|flow| flow.guild_id == guild)
+        {
+            self.send_onboarding_completion(cx);
+        }
+    }
+
+    /// The join form's answer: `MEMBER_VERIFICATION_FORM_UPDATE` or `MEMBER_VERIFICATION_FORM_FETCH_FAIL`.
+    pub(super) fn onboarding_form_answered(
+        &mut self,
+        rest: &str,
+        report: &Value,
+        cx: &mut Context<Self>,
+    ) {
+        let Ok(guild) = rest.parse::<Id>() else {
+            return;
+        };
+        let fetched = (report["ok"].as_bool() == Some(true)).then(|| &report["body"]);
+        let forms = &mut self.onboarding_prompts.verification_forms;
+        let form = merged_form(forms.get(&guild), fetched);
+        forms.insert(guild, form);
         cx.notify();
     }
 
@@ -745,15 +1678,65 @@ impl Root {
             if let Some(channel) = return_channel {
                 self.select(guild_id, Some(channel));
             }
-        } else if let Some(flow) = self
+        }
+        // A failed POST is only reported (`captureException`): the steps keep their buttons disabled, as nothing sets
+        // their `isSubmitting` back.
+        cx.notify();
+    }
+
+    /// `GUILD_ONBOARDING_PROMPTS_FETCH_FAILURE`: the status is `not_applicable`, so `em` draws nothing and a second
+    /// later moves to the server (`transitionTo(CHANNEL(guild))`).
+    pub(super) fn onboarding_prompts_failed(&mut self, key: &str, cx: &mut Context<Self>) {
+        let Some(guild) = key
+            .strip_prefix(PROMPTS)
+            .and_then(|id| id.parse::<Id>().ok())
+        else {
+            return;
+        };
+        self.onboarding_prompts.fetch_failed(guild);
+        let Some(flow) = self
             .onboarding_flow
             .as_mut()
-            .filter(|flow| flow.guild_id == guild_id)
-        {
-            // `completeOnboarding` shows nothing for a failed POST; the button only comes back.
-            flow.submitting = false;
-        }
+            .filter(|flow| flow.guild_id == guild && !flow.leaving)
+        else {
+            return;
+        };
+        flow.leaving = true;
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(LEAVE_WAIT).await;
+            let _ = this.update(cx, |this, cx| {
+                if this
+                    .onboarding_flow
+                    .as_ref()
+                    .is_some_and(|flow| flow.guild_id == guild && flow.leaving)
+                {
+                    this.onboarding_flow = None;
+                    this.select(guild, None);
+                }
+                cx.notify();
+            });
+        })
+        .detach();
         cx.notify();
+    }
+
+    /// `InviteStore` (299091) on a resolved invite: the server's invite key, sent with `fetchVerificationForm`.
+    pub(super) fn onboarding_invite_seen(&mut self, key: &str, invite: &Value) {
+        if let Some(guild) = invite_guild(invite) {
+            self.onboarding_prompts
+                .invite_keys
+                .insert(guild, key.to_owned());
+        }
+    }
+
+    /// `INVITE_ACCEPT_SUCCESS`: the invite's key, and its join form when it carries one (60175).
+    pub(super) fn onboarding_invite_accepted(&mut self, key: &str, invite: &Value) {
+        self.onboarding_invite_seen(key, invite);
+        if let Some((guild, form)) = accepted_form(invite) {
+            self.onboarding_prompts
+                .verification_forms
+                .insert(guild, form);
+        }
     }
 
     /// The Guild Onboarding Connection Cards (`528275.A`, `card_yId8-H`) of a server, when it has any.
@@ -914,46 +1897,6 @@ impl Root {
         Some(cards)
     }
 
-    /// Guild Onboarding Connection Cards section (`eDVMrA` / `BozOXu` header over the cards), under the flow's
-    /// options.
-    pub(super) fn onboarding_connections_section(
-        &self,
-        guild_id: Id,
-        cx: &mut Context<Self>,
-    ) -> Option<AnyElement> {
-        let cards = self.onboarding_connection_cards(guild_id, cx)?;
-        Some(
-            div()
-                .my(px(12.))
-                .flex()
-                .flex_col()
-                .gap(px(10.))
-                .child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap(px(2.))
-                        .child(
-                            div()
-                                .text_size(px(16.))
-                                .line_height(px(20.))
-                                .font_weight(FontWeight(700.))
-                                .text_color(color("--text-strong"))
-                                .child(dc_intl::t("eDVMrA")),
-                        )
-                        .child(
-                            div()
-                                .text_size(px(13.))
-                                .line_height(px(18.))
-                                .text_color(color("--text-muted"))
-                                .child(dc_intl::t("BozOXu")),
-                        ),
-                )
-                .children(cards)
-                .into_any_element(),
-        )
-    }
-
     /// Capture helper: seeds onboarding connections (`528275`) and opens the member onboarding page.
     #[cfg(feature = "capture")]
     pub(crate) fn script_onboarding_connections(&mut self, cx: &mut Context<Self>) -> String {
@@ -993,29 +1936,115 @@ impl Root {
             json!([{ "type": "twitch", "name": "lorean" }]),
         );
         self.onboarding_prompts_fetched(&key);
-        self.onboarding_flow = Some(OnboardingFlow {
+        // Straight to the connections step: the cover would move on (or complete onboarding) by itself.
+        self.onboarding_flow = Some(OnboardingFlow::new(
             guild_id,
-            return_channel_id: self.channel,
-            step_index: 0,
-            submitting: false,
-        });
+            self.channel,
+            FlowStep::Connections,
+        ));
         cx.notify();
         format!("onboarding-connections: opened for guild {guild_id}")
     }
 
+    /// Capture harness: `onboarding-flow [cover|connections|prompt|dropdown|dropdown-open|rules]` opens the member
+    /// onboarding flow of the open server on that step, over prompts (one MULTIPLE_CHOICE, one DROPDOWN),
+    /// connections and rules held in memory. The cover's wait is not started and nothing is sent; `dropdown-open`
+    /// picks one answer and opens the combobox's list.
+    #[cfg(feature = "capture")]
+    pub(crate) fn script_onboarding_flow(
+        &mut self,
+        arg: &str,
+        window: &mut gpui::Window,
+        cx: &mut Context<Self>,
+    ) -> String {
+        let Some(guild) = self.guild else {
+            return "onboarding-flow: no server open".to_owned();
+        };
+        let key = format!("{PROMPTS}{guild}");
+        self.fetched.insert(
+            key.clone(),
+            json!({
+                "enabled": true,
+                "prompts": [
+                    {
+                        "id": "9001",
+                        "type": 0,
+                        "title": "What brings you here?",
+                        "single_select": false,
+                        "required": true,
+                        "in_onboarding": true,
+                        "options": [
+                            { "id": "90011", "title": "Chat & hang out", "description": "General text & voice channels", "emoji": { "name": "💬" } },
+                            { "id": "90012", "title": "Updates & announcements", "description": "Release news and changelogs", "emoji": { "name": "📢" } }
+                        ]
+                    },
+                    {
+                        "id": "9002",
+                        "type": 1,
+                        "title": "Which games do you play?",
+                        "single_select": false,
+                        "required": false,
+                        "in_onboarding": true,
+                        "options": [
+                            { "id": "90021", "title": "Valorant", "description": "", "emoji": { "name": "🎯" } },
+                            { "id": "90022", "title": "Minecraft", "description": "", "emoji": { "name": "⛏️" } },
+                            { "id": "90023", "title": "Rocket League", "description": "" },
+                            { "id": "90024", "title": "Stardew Valley", "description": "" },
+                            { "id": "90025", "title": "Elden Ring", "description": "" },
+                            { "id": "90026", "title": "Tetris", "description": "" }
+                        ]
+                    }
+                ],
+                "connections": [
+                    { "connection_type": 1, "provider_id": "twitch", "description": "" },
+                    { "connection_type": 1, "provider_id": "youtube", "description": "" }
+                ]
+            }),
+        );
+        self.fetched.insert(
+            "connections".to_owned(),
+            json!([{ "type": "twitch", "name": "fixture" }]),
+        );
+        self.onboarding_prompts_fetched(&key);
+        self.onboarding_prompts.verification_forms.insert(
+            guild,
+            json!({
+                "version": "1",
+                "description": "",
+                "form_fields": [{
+                    "field_type": "TERMS",
+                    "label": "Read and agree to the server rules",
+                    "required": true,
+                    "values": ["Be respectful.", "No spam or self-promotion.", "Keep channels on topic."]
+                }]
+            }),
+        );
+        let step = match arg {
+            "cover" => FlowStep::Cover,
+            "connections" => FlowStep::Connections,
+            "dropdown" | "dropdown-open" => FlowStep::Prompt(1),
+            "rules" => FlowStep::Rules,
+            _ => FlowStep::Prompt(0),
+        };
+        self.drop_combobox();
+        self.onboarding_flow = Some(OnboardingFlow::new(guild, self.channel, step));
+        if arg == "dropdown-open" {
+            self.onboarding_prompts.select_option(guild, 9002, 90022, true);
+            self.combobox_focus(&"onboarding-flow-dropdown:9002".into(), window, cx);
+        }
+        cx.notify();
+        format!("onboarding-flow: {arg} for guild {guild}")
+    }
+
     /// Start Onboarding (140354 `f`): `sy` of 817818 marks the start in the client's store, then 197463 fetches the
-    /// prompts (`h9`) and opens `GuildOnboardingPage` (`215764`).
+    /// prompts (`h9`) and opens `GuildOnboardingPage` (`215764`) on its cover.
     fn start_member_onboarding(&mut self, guild: Id, cx: &mut Context<Self>) {
         if let Some(known) = self.stores.guilds.iter_mut().find(|g| g.id == guild) {
             known.my_flags |= STARTED_ONBOARDING;
         }
         self.fetch_onboarding_prompts(guild);
-        self.onboarding_flow = Some(OnboardingFlow {
-            guild_id: guild,
-            return_channel_id: self.channel,
-            step_index: 0,
-            submitting: false,
-        });
+        self.onboarding_flow = Some(OnboardingFlow::new(guild, self.channel, FlowStep::Cover));
+        self.onboarding_cover_wait(cx);
         cx.notify();
     }
 
@@ -1194,6 +2223,207 @@ mod tests {
         assert_eq!(
             guild_splash_url(&g).as_deref(),
             Some("https://cdn.discordapp.com/splashes/42/abc123.png?size=2048")
+        );
+    }
+
+    #[test]
+    fn the_steps_follow_215764() {
+        // `ee`: the connections first, else the first question; with nothing to show onboarding is completed.
+        assert_eq!(cover_next(true, true, 2, 1), Some(FlowStep::Connections));
+        assert_eq!(cover_next(true, true, 2, 0), Some(FlowStep::Prompt(0)));
+        assert_eq!(cover_next(true, true, 0, 1), Some(FlowStep::Connections));
+        assert_eq!(cover_next(true, true, 0, 0), None);
+        assert_eq!(cover_next(true, false, 2, 1), None);
+        assert_eq!(cover_next(false, true, 2, 1), None);
+        // The connections' `onComplete`.
+        assert_eq!(connections_next(3, true), Some(FlowStep::Prompt(0)));
+        assert_eq!(connections_next(0, true), Some(FlowStep::Rules));
+        assert_eq!(connections_next(0, false), None);
+        // `_`, `lastPrompt`, `s>0||o` and `b` of the questions.
+        assert_eq!(prompt_next(0, 2, false), Some(FlowStep::Prompt(1)));
+        assert_eq!(prompt_next(1, 2, true), Some(FlowStep::Rules));
+        assert_eq!(prompt_next(1, 2, false), None);
+        assert!(prompt_is_last(1, 2, false));
+        assert!(!prompt_is_last(1, 2, true));
+        assert!(!prompt_is_last(0, 2, false));
+        assert!(!prompt_has_back(0, 0));
+        assert!(prompt_has_back(0, 1));
+        assert!(prompt_has_back(1, 0));
+        assert_eq!(prompt_back(0, 1), FlowStep::Connections);
+        assert_eq!(prompt_back(2, 1), FlowStep::Prompt(1));
+        assert_eq!(prompt_back(0, 0), FlowStep::Prompt(0));
+        // `previousPromptIndex` of the rules: no Back after the cover.
+        assert_eq!(rules_back(3, 1), Some(FlowStep::Prompt(2)));
+        assert_eq!(rules_back(0, 1), Some(FlowStep::Connections));
+        assert_eq!(rules_back(0, 0), None);
+    }
+
+    #[test]
+    fn the_rules_step_needs_a_terms_field_and_no_review_by_hand() {
+        let form = json!({"version": "2024", "form_fields": [
+            {"field_type": "TEXT_INPUT", "label": "Why", "required": true},
+            {"field_type": "TERMS", "label": "Read", "values": ["Be kind", "No spam"], "required": true}
+        ]});
+        let rules = rules_field(&form);
+        assert_eq!(
+            rules.map(|rules| &rules["values"][1]),
+            Some(&json!("No spam"))
+        );
+        let gate = "MEMBER_VERIFICATION_GATE_ENABLED";
+        let manual = "MEMBER_VERIFICATION_MANUAL_APPROVAL";
+        assert!(rules_shown(&guild(&[gate], 0, ""), rules));
+        assert!(rules_shown(&guild(&[manual], 0, ""), rules));
+        assert!(!rules_shown(&guild(&[gate, manual], 0, ""), rules));
+        assert!(!rules_shown(&guild(&[gate], 0, ""), None));
+        assert_eq!(rules_field(&json!({"form_fields": []})), None);
+        // `ea` fetches the form only for a gate without review by hand.
+        assert!(fetches_form(&guild(&[gate], 0, "")));
+        assert!(!fetches_form(&guild(&[gate, manual], 0, "")));
+        assert!(!fetches_form(&guild(&[], 0, "")));
+    }
+
+    #[test]
+    fn the_join_form_is_kept_as_60175_keeps_it() {
+        let empty = merged_form(None, None);
+        assert_eq!(
+            empty,
+            json!({"version": "", "description": "", "form_fields": []})
+        );
+        let fetched =
+            json!({"version": "v", "description": "d", "form_fields": [{"field_type": "TERMS"}]});
+        let form = merged_form(Some(&empty), Some(&fetched));
+        assert_eq!(form["version"], "v");
+        assert_eq!(form["form_fields"][0]["field_type"], "TERMS");
+        // A failed fetch, or an answer without a body, keeps what was there.
+        assert_eq!(merged_form(Some(&form), None), form);
+        assert_eq!(merged_form(Some(&form), Some(&Value::Null)), form);
+    }
+
+    #[test]
+    fn the_requests_follow_408213_and_669953() {
+        let form = json!({"version": "2024-01-01", "description": "", "form_fields": [
+            {"field_type": "TEXT_INPUT", "label": "Why"},
+            {"field_type": "TERMS", "label": "Read", "values": ["Be kind"], "required": true, "response": false}
+        ]});
+        let rules = rules_field(&form).expect("a rules field");
+        let crate::net::Request::Rest {
+            key,
+            method,
+            route,
+            body,
+        } = rules_request(7, &form, rules, true)
+        else {
+            panic!("the rules go over REST");
+        };
+        assert_eq!(key.as_deref(), Some("member-onboarding-rules:7"));
+        assert_eq!(method, reqwest::Method::PUT);
+        assert_eq!(route, "/guilds/7/requests/@me");
+        let body = body.expect("a body");
+        assert_eq!(body["version"], "2024-01-01");
+        let fields = body["form_fields"].as_array().expect("the fields");
+        assert_eq!(fields.len(), 1, "the rules field alone");
+        assert_eq!(fields[0]["field_type"], "TERMS");
+        assert_eq!(fields[0]["values"][0], "Be kind");
+        assert_eq!(fields[0]["response"], true);
+
+        let crate::net::Request::Rest {
+            key,
+            method,
+            route,
+            body,
+        } = form_request(7, None)
+        else {
+            panic!("the form comes over REST");
+        };
+        assert_eq!(key.as_deref(), Some("member-onboarding-form:7"));
+        assert_eq!(method, reqwest::Method::GET);
+        assert_eq!(route, "/guilds/7/member-verification?with_guild=false");
+        assert!(body.is_none());
+        // The invite's base code, without its event.
+        let crate::net::Request::Rest { route, .. } = form_request(7, Some("abc?event=12")) else {
+            panic!("the form comes over REST");
+        };
+        assert_eq!(
+            route,
+            "/guilds/7/member-verification?with_guild=false&invite_code=abc"
+        );
+
+        let answers = json!({"onboarding_responses": ["1"], "onboarding_prompts_seen": {}, "onboarding_responses_seen": {}});
+        let crate::net::Request::Rest {
+            key,
+            method,
+            route,
+            body,
+        } = completion_request(7, answers.clone())
+        else {
+            panic!("the completion goes over REST");
+        };
+        assert_eq!(key.as_deref(), Some("member-onboarding-submit:7"));
+        assert_eq!(method, reqwest::Method::POST);
+        assert_eq!(route, "/guilds/7/onboarding-responses");
+        assert_eq!(body, Some(answers));
+    }
+
+    #[test]
+    fn an_accepted_invite_brings_its_join_form() {
+        let invite = json!({
+            "code": "abc",
+            "guild": {"id": "42"},
+            "member_verification_form": {
+                "version": "v1",
+                "description": null,
+                "form_fields": [{"field_type": "TERMS", "values": ["Be kind"]}]
+            }
+        });
+        let (guild, form) = accepted_form(&invite).expect("a form");
+        assert_eq!(guild, 42);
+        assert_eq!(form["description"], "");
+        assert_eq!(
+            rules_field(&form).map(|rules| &rules["values"][0]),
+            Some(&json!("Be kind"))
+        );
+        assert_eq!(accepted_form(&json!({"guild": {"id": "42"}})), None);
+        assert_eq!(invite_guild(&json!({"guild": null})), None);
+    }
+
+    #[test]
+    fn the_rules_answer_follows_408213() {
+        let request = json!({"id": "9", "application_status": "APPROVED"});
+        assert_eq!(
+            rules_answer(&json!({"ok": true, "status": 200, "body": request.clone()})),
+            RulesAnswer::Request(request)
+        );
+        assert_eq!(
+            rules_answer(&json!({"ok": false, "status": 429, "body": {}})),
+            RulesAnswer::TooMany
+        );
+        assert_eq!(
+            rules_answer(&json!({"ok": false, "status": 403, "body": {}})),
+            RulesAnswer::Failed
+        );
+        for key in ["MmIrpf", "yjpDQ3", "XNGT1O"] {
+            assert!(dc_intl::has_key(key), "{key}");
+        }
+    }
+
+    #[test]
+    fn the_cover_icon_and_strings_follow_215764() {
+        // `M.Iv(guild, 135, false, true)`: `kr(135 * devicePixelRatio)`, a still lossless WebP.
+        assert_eq!(super::super::cdn::side_for(COVER_ICON, 1.), 160);
+        assert_eq!(super::super::cdn::side_for(COVER_ICON, 1.5), 240);
+        assert_eq!(
+            cover_icon_url(5, "abc", 160),
+            "https://cdn.discordapp.com/icons/5/abc.webp?size=160&quality=lossless"
+        );
+        for key in [
+            "j59F/c", "Alcl/e", "kI6UoD", "b1JC+l", "prJqwT", "arAe3I", "D0CVAc", "eDVMrA",
+            "BozOXu", "ZTNur7",
+        ] {
+            assert!(dc_intl::has_key(key), "{key}");
+        }
+        assert_eq!(
+            dc_intl::format("j59F/c", &[("guildName", "Lobby".into())]),
+            "Welcome to Lobby"
         );
     }
 

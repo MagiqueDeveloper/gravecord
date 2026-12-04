@@ -348,10 +348,10 @@ impl Root {
         // Module 589022: an app (a bot that is a user) gets the bot popout of module 476897.
         let bot = super::profile_bot::app_bot(&user);
         let palette = self.profile_palette(id, self.guild, false);
-        let light = palette
-            .theme
-            .as_ref()
-            .is_some_and(super::profile_theme::ProfileTheme::light);
+        let light = palette.theme.as_ref().map_or(
+            super::theme() == dc_tokens::Theme::Light,
+            super::profile_theme::ProfileTheme::light,
+        );
         let strong: Hsla = palette.text;
         let body = self.fetched.get(&format!("profile:{id}"));
         let private = !bot && body.is_some_and(|body| body["private"] == true);
@@ -836,22 +836,7 @@ impl Root {
                 inset: false,
             }]
         } else {
-            vec![
-                BoxShadow {
-                    color: hsla(0., 0., if light { 0. } else { 1. }, 0.08),
-                    offset: point(px(0.), px(0.)),
-                    blur_radius: px(0.),
-                    spread_radius: px(1.),
-                    inset: false,
-                },
-                BoxShadow {
-                    color: hsla(0., 0., 0., 0.24),
-                    offset: point(px(0.), px(12.)),
-                    blur_radius: px(24.),
-                    spread_radius: px(0.),
-                    inset: false,
-                },
-            ]
+            vec![super::shadow_border_in(light), super::shadow_high_in(light)]
         };
         let card = div()
             .parity("user-popout")

@@ -131,6 +131,8 @@ pub(crate) struct Activities {
     pub(super) oauth_title_active: bool,
     /// Application names the shelf has told, for rows of activities running in other channels.
     pub(super) names: std::collections::HashMap<String, String>,
+    /// Each application's bot user as the authorize GET named it (`bot.id`), `None` for an application without one.
+    pub(super) bot_users: std::collections::HashMap<String, Option<Id>>,
     /// The call view painted the stage this frame.
     pub(super) stage_seen: bool,
     /// The user collapsed the macOS stage while this activity is running.

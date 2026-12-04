@@ -56,19 +56,51 @@ fn pip_bounds(window: &Window) -> (f32, f32, f32, f32) {
     )
 }
 
+/// A user as the SDK commands carry one (module 639621): `flags` and `public_flags` are both the public flags,
+/// `premium_type` is always 0.
 fn user_json(user: &dc_state::User) -> Value {
+    // 574165: a decoration needs its SKU and its asset.
+    let decoration = user
+        .avatar_decoration
+        .as_deref()
+        .and_then(|decoration| {
+            Some(json!({
+                "asset": decoration.asset.as_deref()?,
+                "sku_id": decoration.sku_id.to_string(),
+                "expires_at": decoration.expires_at,
+            }))
+        })
+        .unwrap_or(Value::Null);
     json!({
         "id": user.id.to_string(),
         "username": user.username,
         "discriminator": user.discriminator,
         "global_name": user.global_name,
         "avatar": user.avatar,
-        "avatar_decoration_data": null,
+        "avatar_decoration_data": decoration,
         "bot": user.bot,
-        "flags": 0,
-        "public_flags": 0,
+        "flags": user.public_flags,
+        "public_flags": user.public_flags,
         "premium_type": 0,
     })
+}
+
+/// Whether the application's bot is a member of the activity's guild (the `bot` scope of 596339's handshake): never
+/// outside a guild or for an application without a bot, yes when the member list has it, and `None` when that cannot
+/// be told (the bot is not known yet, or the member list has not loaded it).
+fn bot_membership(
+    guild: Option<dc_state::Id>,
+    bot: Option<&Option<dc_state::Id>>,
+    is_member: impl Fn(dc_state::Id, dc_state::Id) -> bool,
+) -> Option<bool> {
+    let Some(guild) = guild else {
+        return Some(false);
+    };
+    match bot {
+        Some(None) => Some(false),
+        Some(Some(bot)) if is_member(guild, *bot) => Some(true),
+        _ => None,
+    }
 }
 
 fn percent_decode(input: &str) -> String {
@@ -813,13 +845,20 @@ impl Root {
 
         Some(sdk::Context {
             application_id: running.application_id.clone(),
+            application_name: running.name.clone(),
+            party_privacy: crate::rpc::party_privacy(),
+            bot_member: bot_membership(
+                guild_id,
+                self.activities.bot_users.get(&running.application_id),
+                |gid, bot| self.stores.members.get(gid, bot).is_some(),
+            ),
             origin: super::activity_launch::activity_origin(&running.application_id),
             frame_id: running.frame_id.clone(),
             user: user_json(me),
             channel_id: running.instance.channel_id.clone(),
             guild_id: running.instance.guild_id.clone(),
             participants,
-            locale: "en-US".to_owned(),
+            locale: dc_intl::locale().to_owned(),
             cdn_host: "cdn.discordapp.com".to_owned(),
             api_endpoint: "//discord.com/api".to_owned(),
             custom_id: None,
@@ -842,6 +881,7 @@ impl Root {
             || self.oauth_open()
             || self.voice_dialog_open()
             || self.quick_switcher.is_some()
+            || self.rest_captcha.is_some()
     }
 
     /// The call view's stage in window coordinates, as the last frame painted it.
@@ -1139,6 +1179,8 @@ impl Root {
                         .as_u64()
                         .map(|op| if op == 0 { "HANDSHAKE" } else { "" }))
                         && !cmd.is_empty()
+                        // Every console line of a ready page arrives as CAPTURE_LOG.
+                        && cmd != "CAPTURE_LOG"
                         && host.seen.len() < 40
                     {
                         host.seen.push(cmd.to_owned());
@@ -2035,6 +2077,48 @@ mod tests {
         pip_expand_aria_label, pip_mute_label, pip_open_label, select_activity_pip_participant,
         voice_app_surface_status_copy,
     };
+
+    #[test]
+    fn the_bot_membership_is_told_only_from_what_the_stores_know() {
+        use super::bot_membership;
+        let member = |guild: u64, bot: u64| guild == 44 && bot == 7;
+        // Outside a guild there is no bot scope; nor for an application the authorize GET named no bot for.
+        assert_eq!(bot_membership(None, Some(&Some(7)), member), Some(false));
+        assert_eq!(bot_membership(Some(44), Some(&None), member), Some(false));
+        // The member list has the bot: it is a member.
+        assert_eq!(bot_membership(Some(44), Some(&Some(7)), member), Some(true));
+        // The bot is not known yet, or the member list does not have it: cannot be told.
+        assert_eq!(bot_membership(Some(44), None, member), None);
+        assert_eq!(bot_membership(Some(44), Some(&Some(8)), member), None);
+    }
+
+    #[test]
+    fn the_sdk_user_carries_the_public_flags_and_the_decoration_like_module_639621() {
+        let user = dc_state::User {
+            id: 9,
+            username: "me".into(),
+            discriminator: "0".into(),
+            public_flags: 64,
+            flags: 1 << 20,
+            avatar_decoration: Some(Box::new(dc_state::collectibles::AvatarDecoration {
+                sku_id: 77,
+                asset: Some("a_deco".into()),
+                expires_at: None,
+            })),
+            ..Default::default()
+        };
+        let value = super::user_json(&user);
+        assert_eq!(value["flags"], 64);
+        assert_eq!(value["public_flags"], 64);
+        assert_eq!(value["premium_type"], 0);
+        assert_eq!(
+            value["avatar_decoration_data"],
+            serde_json::json!({"asset": "a_deco", "sku_id": "77", "expires_at": null})
+        );
+        assert!(value["avatar"].is_null());
+        let plain = super::user_json(&dc_state::User::default());
+        assert!(plain["avatar_decoration_data"].is_null());
+    }
 
     #[test]
     fn the_counter_reads_like_the_official_one() {

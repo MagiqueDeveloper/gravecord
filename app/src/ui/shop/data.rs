@@ -723,7 +723,7 @@ pub enum Block {
         banner: Option<String>,
         logo: Option<String>,
     },
-    /// Social Layer / Game Promotion banner block (`type == 9`, module 504262 `In Game Items`).
+    /// Social Layer / Game Promotion banner block (`type == 9`, `SOCIAL_LAYER_STOREFRONT_PROMOTIONAL_BANNER`).
     SocialLayerPromoBanner {
         application_id: String,
         header_text: String,
@@ -732,7 +732,8 @@ pub enum Block {
         gradient_angle: Option<f32>,
         sku_ids: Vec<String>,
         end_time: Option<String>,
-        cta_type: i64,
+        /// `ctaType`: `"storefront"` (the default), `"nitro"` or `"none"`.
+        cta_type: String,
         logo_url: Option<String>,
         terms_url: Option<String>,
         background_image_url: Option<String>,
@@ -858,7 +859,10 @@ fn parse_block(block: &serde_json::Value) -> Option<Block> {
             gradient_angle: block["gradient_angle"].as_f64().map(|v| v as f32),
             sku_ids: ids(&block["sku_ids"]),
             end_time: string(block, "end_time"),
-            cta_type: block["cta_type"].as_i64().unwrap_or(0),
+            cta_type: block["cta_type"]
+                .as_str()
+                .unwrap_or("storefront")
+                .to_owned(),
             logo_url: string(block, "logo_url"),
             terms_url: string(block, "terms_url"),
             background_image_url: string(block, "background_image_url"),
@@ -1043,6 +1047,8 @@ pub struct Filters {
     pub orbs_eligible: bool,
     /// The "Collabs" checkbox (`thirdPartyOnly`): sends `is_first_party=false`.
     pub collabs: bool,
+    /// The "Offer Eligible" page (`offerEligible`): sends `promotion_filter=true`.
+    pub offer_eligible: bool,
     /// Colour enum names such as `COLLECTIBLES_COLOR_PURPLE`.
     pub colors: Vec<String>,
     /// Theme enum names such as `COLLECTIBLES_THEME_ANIME`.
@@ -1100,6 +1106,9 @@ pub fn search_route(filters: &Filters, sort: Sort, offset: u32, limit: u32) -> S
     }
     if filters.collabs {
         query.push("is_first_party=false".to_owned());
+    }
+    if filters.offer_eligible {
+        query.push("promotion_filter=true".to_owned());
     }
     query.push(format!("offset={offset}"));
     query.push(format!("limit={limit}"));
@@ -2357,11 +2366,17 @@ mod tests {
             themes: vec!["COLLECTIBLES_THEME_ANIME".to_owned()],
             collabs: true,
             search: "dead pool".to_owned(),
+            offer_eligible: false,
         };
         assert_eq!(
             search_route(&filters, Sort::PriceLow, 0, 24),
             "/shop/search?item_types=AVATAR_DECORATION&item_types=NAMEPLATE&colors=COLLECTIBLES_COLOR_PURPLE&themes=COLLECTIBLES_THEME_ANIME&orbs_eligible=true&is_first_party=false&offset=0&limit=24&sort_type=price&sort_direction=asc&search=dead%20pool&published_collections_only=true"
         );
+        let offers = Filters {
+            offer_eligible: true,
+            ..Filters::default()
+        };
+        assert!(search_route(&offers, Sort::PriceLow, 0, 24).contains("promotion_filter=true"));
         assert!(!filters.is_empty());
         assert!(Filters::default().is_empty());
     }

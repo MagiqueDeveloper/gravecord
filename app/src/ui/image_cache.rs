@@ -179,6 +179,23 @@ impl<V> Tracker<V> {
         dropped
     }
 
+    /// Removes and returns these pictures, those that no window painted in its latest frames.
+    pub(super) fn release(&mut self, ids: &HashSet<u64>) -> Vec<V> {
+        let protected: HashSet<u64> = self.on_screen.values().flatten().copied().collect();
+        let mut dropped = Vec::new();
+        for id in ids {
+            if protected.contains(id) {
+                continue;
+            }
+            if let Some(entry) = self.entries.remove(id) {
+                self.used -= entry.bytes;
+                self.evicted += 1;
+                dropped.push(entry.value);
+            }
+        }
+        dropped
+    }
+
     /// Whether a later sweep can still drop something: a picture that no window shows in its latest frames.
     /// Pictures that are on screen are only released once their window paints without them, which comes with a draw.
     pub(super) fn has_unprotected(&self) -> bool {
@@ -242,6 +259,15 @@ pub(super) fn sweep(cx: &mut App) -> bool {
     more || reconcile
 }
 
+/// Drops the decoded copies of these pictures now, unless a window shows them: their encoded pictures left memory.
+pub(super) fn release(ids: &HashSet<u64>, cx: &mut App) {
+    let dropped = CACHE.with(|cache| cache.borrow_mut().release(ids));
+    for (image, render) in dropped {
+        cx.drop_image(render, None);
+        image.remove_asset(cx);
+    }
+}
+
 thread_local! {
     /// The sweep timer runs.
     static ARMED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
@@ -302,6 +328,17 @@ mod tests {
 
     fn at(base: Instant, seconds: u64) -> Instant {
         base + Duration::from_secs(seconds)
+    }
+
+    /// Released pictures go at once, before their idle time, unless a window still shows them.
+    #[test]
+    fn released_pictures_go_unless_on_screen() {
+        let (mut cache, base) = tracker();
+        cache.painted(1, [(1, 1, 10), (2, 2, 10)], at(base, 0));
+        cache.painted(1, [(2, 2, 10)], at(base, 1));
+        let dropped = cache.release(&HashSet::from([1, 2]));
+        assert_eq!(dropped, vec![1], "picture 2 is on screen");
+        assert_eq!(cache.used(), 10);
     }
 
     /// The sweep timer stops once every picture left is on screen: nothing can go until a window paints again.

@@ -253,6 +253,37 @@ fn the_reverse_table_is_the_literal_en_us_messages() {
 }
 
 #[test]
+fn newer_build_messages_fall_back_to_english_in_other_locales() {
+    // `en-US.newer.json` is merged into en-US only; a German catalog has none of its keys.
+    let newer: serde_json::Value =
+        serde_json::from_str(include_str!("../data/en-US.newer.json")).unwrap();
+    let keys: Vec<&String> = newer["messages"].as_object().unwrap().keys().collect();
+    assert!(!keys.is_empty());
+    let german: &'static Catalog = Box::leak(Box::new(
+        Catalog::parse("de", &[r#"{"xNiB/O":["Empfohlen"]}"#]).unwrap(),
+    ));
+    let (locale, found) = message_in("de", Some(german), "xNiB/O").unwrap();
+    assert_eq!(locale, "de");
+    assert_eq!(found.text.as_deref(), Some("Empfohlen"));
+    for key in keys {
+        let (locale, found) =
+            message_in("de", Some(german), key).unwrap_or_else(|| panic!("{key} resolves"));
+        assert_eq!(locale, DEFAULT_LOCALE, "{key}");
+        assert!(std::ptr::eq(found, en_us().get(key).unwrap()), "{key}");
+    }
+    let (_, daily) = message_in("de", Some(german), "a05zGh").unwrap();
+    assert_eq!(daily.text.as_deref(), Some("Daily deals"));
+    // The pinned German catalogs, when present, lack them too.
+    if let Some(pinned) = every_catalog("de") {
+        assert!(pinned.get("a05zGh").is_none());
+        assert_eq!(
+            message_in("de", Some(pinned), "a05zGh").unwrap().0,
+            DEFAULT_LOCALE
+        );
+    }
+}
+
+#[test]
 fn ambiguous_literals_resolve_by_their_translations() {
     assert_eq!(resolve("No such literal anywhere", None), Resolved::Unknown);
     assert_eq!(resolve("Friends", None), Resolved::One("Friends"));

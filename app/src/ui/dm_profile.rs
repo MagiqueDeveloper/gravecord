@@ -1645,13 +1645,7 @@ impl Root {
             .hover(move |this| this.bg(hover))
             // `--shadow-low` on the first of several cards.
             .when(cards > 1, |this| {
-                this.shadow(vec![gpui::BoxShadow {
-                    color: hsla(0., 0., 0., if light_card { 0.08 } else { 0.14 }),
-                    offset: gpui::point(px(0.), px(1.)),
-                    blur_radius: px(4.),
-                    spread_radius: px(0.),
-                    inset: false,
-                }])
+                this.shadow(vec![super::shadow_low_in(light_card)])
             })
             .flex()
             .items_center()
@@ -2366,13 +2360,7 @@ impl Root {
             .rounded(px(8.))
             // `box-shadow: var(--shadow-border)`: a 1px ring outside the card, `unset` on a framed one.
             .when(!framed, |card| {
-                card.shadow(vec![gpui::BoxShadow {
-                    color: hsla(0., 0., if light_ring { 0. } else { 1. }, 0.08),
-                    offset: gpui::point(px(0.), px(0.)),
-                    blur_radius: px(0.),
-                    spread_radius: px(1.),
-                    inset: false,
-                }])
+                card.shadow(vec![super::shadow_border_in(light_ring)])
             })
             // `linear-gradient(primary 105px, secondary calc(100% - 72px))`.
             .bg(linear_gradient(
@@ -2648,8 +2636,8 @@ pub(super) fn round_button_themed(name: &'static str, themed: bool, light: bool)
         .size(px(32.))
         .rounded_full()
         .border_1()
-        .border_color(hsla(0., 0., 1., 0.08))
-        .bg(hsla(0., 0., 0., 0.56))
+        .border_color(color("--opacity-white-8"))
+        .bg(color("--control-overlay-secondary-background-default"))
         .when(themed, |this| {
             this.backdrop_blur(px(if light { 24. } else { 36. }))
         })

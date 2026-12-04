@@ -148,8 +148,19 @@ impl Root {
         let inner_tr = (stage_tr - 1.).max(0.);
         let inner_br = (stage_br - 1.).max(0.);
         let inner_bl = (stage_bl - 1.).max(0.);
+        let side_border = if geometry.content_border > 0. { 1. } else { 0. };
+        let edge_border = if geometry.tall { 1. } else { 0. };
         let mut stage = div()
-            .parity("profile-editor-stage")
+            // Measured over the borders this element draws itself.
+            .probe(
+                "profile-editor-stage",
+                [
+                    edge_border,
+                    side_border,
+                    edge_border,
+                    if full_stage { side_border } else { 0. },
+                ],
+            )
             .relative()
             .flex_1()
             .min_w(px(0.))
@@ -974,7 +985,7 @@ impl Root {
         // `profile_s3DB6Y`: rounded at the top only, from the column's padding to the editor's bottom edge,
         // with `box-shadow: var(--shadow-medium)` and `outline: 1px solid var(--border-muted)`.
         let mut card = div()
-            .parity("profile-editor-card")
+            .parity_with_border("profile-editor-card", 1.)
             .id("profile-editor-card")
             .relative()
             .w(px(width))

@@ -5,6 +5,7 @@
 //! A saved source, a running subscription or a past payment needs the field layout of its API record, which is not in
 //! the recorded traffic; those lists draw nothing until it is.
 
+use super::client_theme::solid;
 use super::{ButtonKind, Root, button, color};
 use crate::ui::{icon, modal};
 use dc_state::premium::{self, PremiumType, Subscription, status};
@@ -219,7 +220,7 @@ fn empty_row(id: &'static str, text: &'static str) -> AnyElement {
         .w_full()
         .h(px(62.))
         .rounded(px(8.))
-        .bg(color("--background-surface-high"))
+        .bg(solid("--background-surface-high"))
         .px(px(20.))
         .flex()
         .items_center()
@@ -300,7 +301,7 @@ impl Root {
                 .rounded(px(8.))
                 .border_1()
                 .border_color(color("--border-subtle"))
-                .bg(color("--background-surface-high"))
+                .bg(solid("--background-surface-high"))
                 .px(px(16.))
                 .py(px(12.))
                 .flex()
@@ -1080,7 +1081,7 @@ impl Root {
             .min_h(px(96.))
             .p(px(4.))
             .rounded(px(8.))
-            .bg(color("--background-base-low"))
+            .bg(solid("--background-base-low"))
             .flex()
             .flex_col()
             .child(

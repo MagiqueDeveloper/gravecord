@@ -678,6 +678,10 @@ static IMAGE_FETCHES_CHROME: tokio::sync::Semaphore = tokio::sync::Semaphore::co
 /// The GIF picker's own lane: a picker opening or scrolling asks for its tiles by the dozen, and on the shared
 /// background lane they queued behind the Shop's and every other bulk picture.
 static IMAGE_FETCHES_PICKER: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(8);
+/// The Shop's own lane. The official client asks for a Shop page's pictures all at once over one HTTP/2 connection;
+/// six at a time on the shared background lane, behind avatars and other bulk pictures, a page of fifty filled in for
+/// seconds.
+static IMAGE_FETCHES_SHOP: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(16);
 
 /// The GIF picker's pictures: result and favourite tiles, category covers and collection covers.
 pub(crate) fn is_picker_image(key: &str) -> bool {
@@ -4360,6 +4364,8 @@ pub async fn run(token: Token, updates: mpsc::UnboundedSender<Update>, requests:
                             Some(IMAGE_FETCHES_CHROME.acquire().await)
                         } else if is_picker_image(&key) {
                             Some(IMAGE_FETCHES_PICKER.acquire().await)
+                        } else if key.starts_with("shop:img:") {
+                            Some(IMAGE_FETCHES_SHOP.acquire().await)
                         } else {
                             Some(IMAGE_FETCHES_BG.acquire().await)
                         };

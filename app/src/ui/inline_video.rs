@@ -704,6 +704,48 @@ impl Root {
         )
     }
 
+    /// The Quest Home hero's looping video (module 886328 `s4`), decoded at the box it fills: it plays while most
+    /// of it is in view in the focused window, as a GIFV does, and shows nothing (the still under it) otherwise.
+    pub(super) fn quests_hero_video(&self, url: &str, size: (f32, f32)) -> AnyElement {
+        let mut hash = std::hash::DefaultHasher::new();
+        url.hash(&mut hash);
+        let key = format!("{PREFIX}quests-hero:{:x}", hash.finish());
+        self.inline_videos.borrow_mut().register(
+            &key,
+            url,
+            (size.0.round() as u32, size.1.round() as u32),
+        );
+        let cache = self.inline_videos.clone();
+        canvas(
+            |bounds, _, _| bounds,
+            move |bounds, _, window, cx| {
+                let area = f32::from(bounds.size.width) * f32::from(bounds.size.height);
+                let visible = bounds.intersect(&window.content_mask().bounds);
+                let visible_area =
+                    f32::from(visible.size.width).max(0.) * f32::from(visible.size.height).max(0.);
+                if area <= 0. || visible_area <= 0. {
+                    return;
+                }
+                {
+                    let mut cache = cache.borrow_mut();
+                    cache.seen.insert(key.clone(), visible_area / area >= 0.6);
+                    let epoch = cache.epoch;
+                    if let Some(entry) = cache.entries.get_mut(&key) {
+                        entry.epoch = epoch;
+                    }
+                }
+                if let Some((image, retired)) = cache.borrow_mut().frame(&key) {
+                    if let Some(retired) = retired {
+                        cx.drop_image(retired, Some(window));
+                    }
+                    let _ = window.paint_image(bounds, bounds, Corners::default(), image, 0, false);
+                }
+            },
+        )
+        .size_full()
+        .into_any_element()
+    }
+
     /// Silent looping GIFV layer for the media lightbox: always plays while open in the focused window
     /// and reuses already-downloaded chat GIFV bytes when available.
     pub(super) fn lightbox_inline_video(

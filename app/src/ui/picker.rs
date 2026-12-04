@@ -171,6 +171,43 @@ pub(super) fn stored_tone() -> u8 {
         .map_or(0, |tone| tone.min(5) as u8)
 }
 
+/// The tone index (0 none, 1-5) of an account's `diversitySurrogate`, or of the local fallback while the account has
+/// none. An unknown surrogate is the default tone, like a missing entry of the official tone list.
+pub(super) fn resolve_tone(account: Option<&str>, fallback: u8) -> u8 {
+    match account {
+        Some(surrogate) => dc_proto::settings::DIVERSITY_SURROGATES
+            .iter()
+            .position(|known| *known == surrogate)
+            .map_or(0, |index| index as u8 + 1),
+        None => fallback.min(5),
+    }
+}
+
+/// The surrogate the account stores for a tone index: empty for the default tone.
+pub(super) fn tone_surrogate(tone: u8) -> &'static str {
+    usize::from(tone)
+        .checked_sub(1)
+        .and_then(|index| dc_proto::settings::DIVERSITY_SURROGATES.get(index))
+        .copied()
+        .unwrap_or("")
+}
+
+impl Root {
+    /// The default skin tone: the account's synced `textAndImages.diversitySurrogate`, else the one kept locally.
+    pub(super) fn skin_tone(&self) -> u8 {
+        resolve_tone(self.stores.diversity_surrogate(), self.skin_tone_fallback)
+    }
+
+    /// Picks a default skin tone: written to the account's settings, and kept locally for as long as they are not
+    /// there (offline, or before READY).
+    pub(super) fn set_skin_tone(&mut self, tone: u8) {
+        self.skin_tone_fallback = tone;
+        crate::storage::set("emoji.skin_tone", serde_json::json!(tone));
+        let patch = self.stores.set_diversity_surrogate(tone_surrogate(tone));
+        self.send_proto_patch(patch);
+    }
+}
+
 #[derive(Clone, Debug)]
 enum SectionIcon {
     Category(&'static str),
@@ -946,21 +983,44 @@ impl Root {
             // GPUI builds the visible and nearby rows. Fetch their art as they are built.
             return;
         }
-        let tone = self.skin_tone;
-        for (key, url) in sections
-            .iter()
-            .flat_map(|section| &section.items)
-            .filter_map(|item| item.still_asset(tone))
-        {
+        let mut wanted = Vec::new();
+        for item in sections.iter().flat_map(|section| &section.items) {
+            match item {
+                Item::Custom { id, animated, .. } => {
+                    let extension = if *animated { "gif" } else { "webp" };
+                    wanted.push((
+                        format!("custom:{id}"),
+                        format!("https://cdn.discordapp.com/emojis/{id}.{extension}?size=48"),
+                    ));
+                }
+                // Unsheeted emoji, and tone variants (which have no sheet cell), load as files.
+                Item::Unicode(index)
+                    if toned(&EMOJIS[usize::from(*index)], self.skin_tone())
+                        .sprite
+                        .is_none() =>
+                {
+                    let surrogates =
+                        toned(&EMOJIS[usize::from(*index)], self.skin_tone()).surrogates;
+                    if let Some(file) = dc_tokens::emoji_file(surrogates) {
+                        wanted.push((
+                            format!("emoji:{surrogates}"),
+                            format!("{}/assets/{file}", dc_proto::pin::WEBAPP_ORIGIN),
+                        ));
+                    }
+                }
+                Item::Unicode(_) => {}
+            }
+        }
+        for (key, url) in wanted {
             self.request_image(key, url);
         }
     }
 
     fn picker_picture(&self, item: &Item, play: bool) -> Option<std::sync::Arc<gpui::Image>> {
-        let still = self.images.get(&item.image_key(self.skin_tone)).cloned();
+        let still = self.images.get(&item.image_key(self.skin_tone())).cloned();
         if cfg!(target_os = "macos")
             && still.is_none()
-            && let Some((key, url)) = item.still_asset(self.skin_tone)
+            && let Some((key, url)) = item.still_asset(self.skin_tone())
         {
             self.images.want(key, url);
         }
@@ -1061,7 +1121,7 @@ impl Root {
         };
         let (text, reaction) = match &item {
             Item::Unicode(index) => {
-                let surrogates = toned(&EMOJIS[usize::from(*index)], self.skin_tone).surrogates;
+                let surrogates = toned(&EMOJIS[usize::from(*index)], self.skin_tone()).surrogates;
                 (surrogates.to_owned(), surrogates.to_owned())
             }
             Item::Custom { id, name, animated } => (
@@ -1084,8 +1144,12 @@ impl Root {
         {
             let is_reaction = matches!(target, Target::Reaction { .. });
             if let Some(p) = self.picker.as_mut() {
-                p.inline_nitro_upsell =
-                    Some(classify_emoji_picker_upsell(is_reaction, true, false, false));
+                p.inline_nitro_upsell = Some(classify_emoji_picker_upsell(
+                    is_reaction,
+                    true,
+                    false,
+                    false,
+                ));
             }
             cx.notify();
             return;
@@ -1442,11 +1506,7 @@ impl Root {
                                 })
                                 .on_drop(cx.listener(
                                     move |this, dragged: &DraggedFavoriteEmote, _, cx| {
-                                        this.reorder_favorite_emoji(
-                                            &dragged.key,
-                                            &drop_key,
-                                            cx,
-                                        );
+                                        this.reorder_favorite_emoji(&dragged.key, &drop_key, cx);
                                     },
                                 ))
                             })
@@ -1770,7 +1830,7 @@ impl Root {
                         let surrogates = EMOJIS[usize::from(*index)].surrogates;
                         self.images
                             .get(&format!("emoji:{surrogates}"))
-                            .or_else(|| self.images.get(&item.image_key(self.skin_tone)))
+                            .or_else(|| self.images.get(&item.image_key(self.skin_tone())))
                             .cloned()
                     }
                     Item::Custom { .. } => self.picker_picture(&item, true),
@@ -2175,7 +2235,9 @@ impl Root {
                         }
                         cx.notify();
                     }))
-                    .children(tone_image(self.skin_tone).map(|picture| img(picture).size(px(24.))))
+                    .children(
+                        tone_image(self.skin_tone()).map(|picture| img(picture).size(px(24.))),
+                    )
                     .when(open, |this| {
                         this.child(
                             deferred(
@@ -2212,12 +2274,8 @@ impl Root {
                                             })
                                             .on_click(cx.listener(move |this, _, _, cx| {
                                                 cx.stop_propagation();
-                                                this.skin_tone = tone;
                                                 this.skin_menu = false;
-                                                crate::storage::set(
-                                                    "emoji.skin_tone",
-                                                    serde_json::json!(tone),
-                                                );
+                                                this.set_skin_tone(tone);
                                                 // The visible emoji switch to their tone variants.
                                                 if let Some(sections) = this
                                                     .picker
@@ -2818,7 +2876,7 @@ impl Root {
 
 #[cfg(test)]
 mod tests {
-    use super::{EMOJIS, favorite_key, search_unicode};
+    use super::{EMOJIS, favorite_key, resolve_tone, search_unicode, tone_surrogate};
     use crate::ui::emoji_popout::Kind;
 
     #[test]
@@ -2845,6 +2903,28 @@ mod tests {
         assert_eq!(standard("plain text"), None);
     }
 
+    #[test]
+    fn the_account_tone_wins_and_the_local_one_is_only_a_fallback() {
+        // Read: the synced surrogate maps to its index, whatever the local value says.
+        assert_eq!(resolve_tone(Some("\u{1f3fd}"), 5), 3);
+        assert_eq!(resolve_tone(Some("\u{1f3fb}"), 0), 1);
+        // The account chose the default tone: the stale local tone does not come back.
+        assert_eq!(resolve_tone(Some(""), 4), 0);
+        // Fallback: the account has none.
+        assert_eq!(resolve_tone(None, 4), 4);
+        assert_eq!(resolve_tone(None, 9), 5);
+    }
+
+    #[test]
+    fn tones_are_written_as_their_modifier_surrogate() {
+        assert_eq!(tone_surrogate(0), "");
+        assert_eq!(tone_surrogate(1), "\u{1f3fb}");
+        assert_eq!(tone_surrogate(5), "\u{1f3ff}");
+        assert_eq!(tone_surrogate(6), "");
+        for tone in 0..=5 {
+            assert_eq!(resolve_tone(Some(tone_surrogate(tone)), 0), tone);
+        }
+    }
     #[test]
     fn search_ranks_exact_then_prefix_then_contains() {
         let found = search_unicode("joy");

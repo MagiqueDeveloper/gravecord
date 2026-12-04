@@ -2,6 +2,7 @@
 //! (`container_yH_g_W`) and the color themes panel (`colorThemesBackground_A7cGXu`). Measured in
 //! `design/dom/settings/appearance-darker-cozy.json`.
 
+use super::client_theme::solid;
 use super::model::{Layer, Swatch};
 use super::swatches::SWATCHES;
 use super::{Root, button, color, mask_icon};
@@ -214,7 +215,7 @@ impl Root {
                 } else {
                     "--border-subtle"
                 }))
-                .bg(color("--background-surface-high"))
+                .bg(solid("--background-surface-high"))
                 .flex()
                 .items_center()
                 .gap(px(12.))
@@ -418,7 +419,7 @@ impl Root {
                     .px(px(25.))
                     .py(px(16.))
                     .rounded(px(8.))
-                    .bg(color("--background-base-lowest"))
+                    .bg(solid("--background-base-lowest"))
                     .flex()
                     .items_center()
                     .gap(px(16.))
@@ -750,7 +751,7 @@ impl Root {
                             .rounded(px(12.))
                             .border_1()
                             .border_color(color("--border-normal"))
-                            .bg(color("--background-base-lower"))
+                            .bg(solid("--background-base-lower"))
                     })
                     .flex()
                     .flex_col()
