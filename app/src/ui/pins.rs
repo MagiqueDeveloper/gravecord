@@ -617,7 +617,9 @@ impl Root {
                     .right(px(right))
                     .w(px(420.))
                     .rounded(px(8.))
-                    .bg(color("--background-surface-high"))
+                    .bg(super::settings::client_theme::solid(
+                        "--background-surface-high",
+                    ))
                     .shadow(vec![super::shadow_border(), super::shadow_high()])
                     .overflow_hidden()
                     .on_mouse_down_out(cx.listener(|this, event: &gpui::MouseDownEvent, _, cx| {

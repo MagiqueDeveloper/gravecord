@@ -1673,13 +1673,17 @@ impl Root {
             .min_h(px(0.))
             .flex()
             .flex_col()
-            .bg(color("--background-surface-high"))
+            .bg(super::settings::client_theme::solid(
+                "--background-surface-high",
+            ))
             .child(header)
             .child(
                 div()
                     .flex_1()
                     .min_h(px(0.))
-                    .bg(color("--background-base-lower"))
+                    .bg(super::settings::client_theme::solid(
+                        "--background-base-lower",
+                    ))
                     .child(content),
             )
             .into_any_element()

@@ -598,7 +598,9 @@ impl Root {
                                     .bottom(px(-4.))
                                     .size(px(20.))
                                     .rounded_full()
-                                    .bg(color("--background-base-low")),
+                                    .bg(super::settings::client_theme::solid(
+                                        "--background-base-low",
+                                    )),
                             )
                             .into_any_element()
                     }),
@@ -927,7 +929,7 @@ impl Root {
             .border_color(color("--border-subtle"))
             .rounded(px(16.))
             .overflow_hidden()
-            .bg(color(if menu_open {
+            .bg(super::settings::client_theme::solid(if menu_open {
                 "--background-surface-higher"
             } else {
                 "--background-base-low"
@@ -1113,8 +1115,12 @@ impl Root {
                         .size(px(16.))
                         .rounded_full()
                         .border_2()
-                        .border_color(color("--background-base-low"))
-                        .bg(color("--background-base-low"))
+                        .border_color(super::settings::client_theme::solid(
+                            "--background-base-low",
+                        ))
+                        .bg(super::settings::client_theme::solid(
+                            "--background-base-low",
+                        ))
                         .overflow_hidden()
                         .child(img(small).size_full().object_fit(ObjectFit::Cover)),
                 )

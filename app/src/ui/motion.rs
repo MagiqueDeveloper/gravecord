@@ -1283,6 +1283,11 @@ pub fn popout_pose(id: &str, kind: PopKind, side: PopSide) -> PopPose {
         key(&("popout", id)),
         Drive::Css(css(duration, ease).delay(10.)),
     );
+    if progress < 1. {
+        // A popout belongs to the main view's layers, whichever view the read was counted for: while it moves the
+        // whole window is driven, so its entrance always gets the frame that draws it at rest.
+        with(|motion| motion.active = true);
+    }
     let rest = 1. - progress;
     match kind {
         PopKind::Fade => PopPose {

@@ -358,6 +358,20 @@ pub(in crate::ui) fn panels_border() -> &'static str {
     }
 }
 
+/// `.custom-theme-background .menu_M3qk4j{border:1px solid var(--border-strong)}` (stylesheet 952007): a menu's
+/// border while a colour theme is on, `--border-subtle` (`.menu_M3qk4j`) otherwise.
+pub(in crate::ui) fn menu_border() -> &'static str {
+    menu_border_for(active().is_some())
+}
+
+fn menu_border_for(themed: bool) -> &'static str {
+    if themed {
+        "--border-strong"
+    } else {
+        "--border-subtle"
+    }
+}
+
 /// The cards of the member list (`--background-surface-high`): the window's gradient at the card's own place under a
 /// 0.70 white (light) or 0.75 black (dark) layer; the Citrus capture's first card is `251,232,194` at the top, which
 /// is the first stop under 0.70 white.
@@ -1491,6 +1505,30 @@ mod tests {
                 assert!(layer < 1.);
             }
         }
+    }
+
+    #[test]
+    fn floating_surfaces_take_the_mixed_palette_colour_not_the_card_gradient() {
+        // `container_dvN-MP` (modals), `tooltip_ZDdyhE`, `messagesPopoutWrap_6bgemo` (pins), `container_uTMZTY`
+        // (inbox) and `contentWrapper_58b0l2` (pickers) set `background-color: var(--background-surface-high)`, with
+        // no gradient: the palette colour mixed with the theme's base colour, not the member card's gradient layer.
+        for name in ["Sunset", "Mint Apple", "Citrus Sherbert"] {
+            let swatch = swatch(name);
+            let mixed = mixed("--background-surface-high", swatch).unwrap();
+            assert!((mixed.a - 1.).abs() < 1e-6, "{name} {mixed:?}");
+            let card = mid_surface(swatch, is_light(swatch));
+            assert!(
+                (mixed.r - card.r).abs() + (mixed.g - card.g).abs() + (mixed.b - card.b).abs()
+                    > 0.01,
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_menu_takes_the_strong_border_under_a_colour_theme() {
+        assert_eq!(menu_border_for(true), "--border-strong");
+        assert_eq!(menu_border_for(false), "--border-subtle");
     }
 
     #[test]

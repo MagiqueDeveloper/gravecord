@@ -4673,7 +4673,7 @@ impl Root {
             .values()
             .filter(|u| Some(u.id) != me && !u.bot && !in_vc.contains(&u.id))
             .map(|u| {
-                let rank = match self.stores.presences.get(&u.id).map(String::as_str) {
+                let rank = match self.stores.known_status(u.id).map(String::as_str) {
                     Some("online") => 0,
                     Some("idle") => 1,
                     Some("dnd") => 2,

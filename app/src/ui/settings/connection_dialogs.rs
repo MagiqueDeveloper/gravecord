@@ -807,12 +807,10 @@ impl Root {
         modal::render_over_layers(
             modal::Spec {
                 id: "settings-connect-handle",
-                title: format!("Connect your {name} Account").into(),
+                title: dc_intl::t!("ImMhq+", serviceName = name).into(),
                 subtitle: Some(
                     div()
-                        .child(format!(
-                            "Verify your {name} account and show it off on your profile!"
-                        ))
+                        .child(dc_intl::t!("7TByKh", serviceName = name))
                         .into_any_element(),
                 ),
                 body: Some(body),

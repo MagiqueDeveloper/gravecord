@@ -197,7 +197,7 @@ impl Root {
                     let is_private = this
                         .stores
                         .me()
-                        .and_then(|u| this.stores.presences.get(&u.id))
+                        .and_then(|u| this.stores.known_status(u.id))
                         .is_some_and(|s| s == "invisible");
                     this.open_activity_invite_modal(
                         invite_app.clone(),
@@ -1438,7 +1438,7 @@ impl Root {
                 let is_private = self
                     .stores
                     .me()
-                    .and_then(|u| self.stores.presences.get(&u.id))
+                    .and_then(|u| self.stores.known_status(u.id))
                     .is_some_and(|s| s == "invisible");
                 self.open_activity_invite_modal(
                     app_id.clone(),

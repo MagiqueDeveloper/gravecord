@@ -537,20 +537,33 @@ impl Root {
                 .text_size(px(14.))
                 .line_height(px(18.))
                 .text_color(color("--text-default"))
-                .children(
-                    dc_intl::format_runs(
-                        "8E4GxS",
-                        &[("userHook", message.author.display_name().into())],
-                    )
-                    .into_iter()
-                    .map(|(text, tag)| {
-                        gpui::div()
-                            .whitespace_nowrap()
-                            .when(tag.is_some(), |this| this.font_weight(FontWeight(600.)))
-                            .child(text)
-                    }),
+                // `text_rE8-46` in the `1fr` column of `replyBar_rE8-46`: `overflow: hidden; white-space:
+                // nowrap`, so a long name is cut before the mention toggle.
+                .child(
+                    gpui::div()
+                        .flex_1()
+                        .min_w(px(0.))
+                        .overflow_hidden()
+                        .flex()
+                        .items_center()
+                        .children(
+                            dc_intl::format_runs(
+                                "8E4GxS",
+                                &[("userHook", message.author.display_name().into())],
+                            )
+                            .into_iter()
+                            .map(|(text, tag)| {
+                                gpui::div()
+                                    .whitespace_nowrap()
+                                    // The name run takes the ellipsis; the words around it keep their width.
+                                    .when(tag.is_some(), |this| {
+                                        this.min_w(px(0.)).truncate().font_weight(FontWeight(600.))
+                                    })
+                                    .when(tag.is_none(), |this| this.flex_none())
+                                    .child(text)
+                            }),
+                        ),
                 )
-                .child(gpui::div().flex_1())
                 .children((!own).then(|| {
                     gpui::div()
                         .flex()

@@ -164,13 +164,8 @@ impl Root {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let icon_image = self.images.get(&format!("guild:{id}")).cloned();
-        let count = if boosts == 0 {
-            "No Boosts".to_owned()
-        } else if boosts == 1 {
-            "1 Boost".to_owned()
-        } else {
-            format!("{boosts} Boosts")
-        };
+        // `pob/cL`: "No Boosts", "1 Boost", "{n} Boosts".
+        let count = dc_intl::t!("pob/cL", subscriptions = boosts);
         at(0., top)
             .w(px(696.))
             .h(px(66.))
@@ -418,7 +413,7 @@ impl Root {
                         "Pending cancellation".to_owned()
                     } else if let Some(cd) = cooldown_iso {
                         let date = super::billing::medium_date(cd).unwrap_or_else(|| cd.to_owned());
-                        format!("Cooldown until {date}")
+                        dc_intl::t!("YJlswH", date = date)
                     } else if guild_id.is_some() {
                         "Active Boost".to_owned()
                     } else {

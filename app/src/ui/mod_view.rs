@@ -422,8 +422,7 @@ impl Root {
             self.stores.status.clone()
         } else {
             self.stores
-                .presences
-                .get(&user_id)
+                .known_status(user_id)
                 .cloned()
                 .unwrap_or_else(|| "offline".to_owned())
         };

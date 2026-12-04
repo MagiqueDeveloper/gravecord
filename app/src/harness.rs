@@ -2864,6 +2864,24 @@ pub async fn run(
                 let line = crate::perf::threads_report(*which == "begin");
                 let _ = writeln!(output, "perf {line}");
             }
+            // `perf prof begin [thread id]` samples the UI thread (or that thread) every millisecond; `perf prof end
+            // [top]` names the functions it was in (`perf/prof.rs`).
+            #[cfg(all(windows, target_arch = "x86_64"))]
+            ["perf", "prof", "begin", rest @ ..] => {
+                // `waker`: the thread woken most often over two seconds.
+                let thread = match rest.first() {
+                    Some(&"waker") => crate::perf::busiest_waker(std::time::Duration::from_secs(2)),
+                    other => other.and_then(|id| id.parse::<u32>().ok()),
+                };
+                let _ = writeln!(output, "perf {}", crate::perf::prof::begin(thread));
+            }
+            #[cfg(all(windows, target_arch = "x86_64"))]
+            ["perf", "prof", "end", rest @ ..] => {
+                let top = rest.first().and_then(|n| n.parse().ok()).unwrap_or(25);
+                for line in crate::perf::prof::end(top) {
+                    let _ = writeln!(output, "perf {line}");
+                }
+            }
             ["perf", "ws"] => {
                 for line in crate::perf::working_set_report() {
                     let _ = writeln!(output, "perf ws: {line}");

@@ -516,7 +516,7 @@ fn documents_folder() -> Option<PathBuf> {
 
 #[cfg(target_os = "macos")]
 fn documents_folder() -> Option<PathBuf> {
-    std::env::var_os("HOME").map(|home| Path::new(&home).join("Documents"))
+    std::env::var_os("HOME").map(|home| Path::new(&home).join(dc_intl::tr("Documents")))
 }
 
 #[cfg(not(any(windows, target_os = "macos")))]

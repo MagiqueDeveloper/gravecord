@@ -4,10 +4,10 @@ use super::motion::{Drive, Presence, presets};
 use super::{Root, SANS, badge_paths as paths, color, icon, kerning};
 use dc_state::{Badge, Guild, Id};
 use gpui::{
-    AnyElement, App, Bounds, BoxShadow, Context, Display, Element, ElementId, FontWeight,
-    GlobalElementId, Image, ImageFormat, InspectorElementId, IntoElement, LayoutId, Pixels,
-    Position, Radians, Rgba, SharedString, Stateful, Style, Transformation, Window, WindowId,
-    canvas, deferred, div, hsla, img, point, prelude::*, px, svg,
+    AnyElement, App, Bounds, Context, Display, Element, ElementId, FontWeight, GlobalElementId,
+    Image, ImageFormat, InspectorElementId, IntoElement, LayoutId, Pixels, Position, Radians, Rgba,
+    SharedString, Stateful, Style, Transformation, Window, WindowId, canvas, deferred, div, img,
+    point, prelude::*, px, svg,
 };
 use std::cell::RefCell;
 use std::f32::consts::{FRAC_PI_2, PI};
@@ -480,13 +480,13 @@ fn caret_colored(side: Side, fill: &'static str, stroke: Option<&'static str>) -
         Side::Left => -FRAC_PI_2,
         Side::Right => FRAC_PI_2,
     };
-    let layer = |path: &'static str, tint: &str| {
+    let layer = |path: &'static str, tint: gpui::Rgba| {
         svg()
             .absolute()
             .w(px(16.))
             .h(px(10.))
             .path(path)
-            .text_color(color(tint))
+            .text_color(tint)
             .with_transformation(Transformation::rotate(Radians(turn)))
     };
     div()
@@ -494,8 +494,12 @@ fn caret_colored(side: Side, fill: &'static str, stroke: Option<&'static str>) -
         .flex_none()
         .w(px(16.))
         .h(px(10.))
-        .child(layer("icons/tooltip_caret_fill.svg", fill))
-        .children(stroke.map(|s| layer("icons/tooltip_caret_stroke.svg", s)))
+        // The fill matches the body's plain `background-color`, opaque under a colour theme.
+        .child(layer(
+            "icons/tooltip_caret_fill.svg",
+            super::settings::client_theme::solid(fill),
+        ))
+        .children(stroke.map(|s| layer("icons/tooltip_caret_stroke.svg", color(s))))
 }
 
 fn frame_unbounded() -> gpui::Div {
@@ -509,14 +513,10 @@ fn frame_unbounded() -> gpui::Div {
         .rounded(px(8.))
         .border_1()
         .border_color(color("--border-subtle"))
-        .bg(color("--background-surface-high"))
-        .shadow(vec![BoxShadow {
-            color: hsla(0., 0., 0., 0.24),
-            offset: point(px(0.), px(12.)),
-            blur_radius: px(24.),
-            spread_radius: px(0.),
-            inset: false,
-        }])
+        .bg(super::settings::client_theme::solid(
+            "--background-surface-high",
+        ))
+        .shadow(vec![super::shadow_high()])
         .font_family(SANS)
         .font_features(kerning())
         .text_color(color("--text-default"))
@@ -914,14 +914,10 @@ impl Root {
                     .rounded(px(8.))
                     .border_1()
                     .border_color(color("--border-subtle"))
-                    .bg(color("--background-surface-high"))
-                    .shadow(vec![BoxShadow {
-                        color: hsla(0., 0., 0., 0.24),
-                        offset: point(px(0.), px(12.)),
-                        blur_radius: px(24.),
-                        spread_radius: px(0.),
-                        inset: false,
-                    }])
+                    .bg(super::settings::client_theme::solid(
+                        "--background-surface-high",
+                    ))
+                    .shadow(vec![super::shadow_high()])
                     .font_family(SANS)
                     .font_features(kerning())
                     .text_color(color("--text-default"))
@@ -1086,23 +1082,10 @@ impl Root {
                     .p(px(16.))
                     .overflow_hidden()
                     .rounded(px(4.))
-                    .bg(color("--background-surface-high"))
-                    .shadow(vec![
-                        BoxShadow {
-                            color: hsla(0., 0., 1., 0.08),
-                            offset: point(px(0.), px(0.)),
-                            blur_radius: px(0.),
-                            spread_radius: px(1.),
-                            inset: false,
-                        },
-                        BoxShadow {
-                            color: hsla(0., 0., 0., 0.24),
-                            offset: point(px(0.), px(12.)),
-                            blur_radius: px(24.),
-                            spread_radius: px(0.),
-                            inset: false,
-                        },
-                    ])
+                    .bg(super::settings::client_theme::solid(
+                        "--background-surface-high",
+                    ))
+                    .shadow(vec![super::shadow_border(), super::shadow_high()])
                     .font_family(SANS)
                     .font_features(kerning())
                     .text_color(color("--text-default"))

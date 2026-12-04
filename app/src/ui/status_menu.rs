@@ -1527,21 +1527,15 @@ impl Root {
             .id("status-menu")
             .occlude()
             .absolute()
-            .left(px(300.))
+            .left(px(STATUS_MENU_LEFT))
             .bottom(px(79.))
             .w(px(300.))
-            .p(px(9.))
+            .p(px(MENU_PADDING))
             .rounded(px(8.))
             .bg(menu_bg)
             .border_1()
-            .border_color(color("--border-subtle"))
-            .shadow(vec![BoxShadow {
-                color: gpui::hsla(0., 0., 0., 0.24),
-                offset: point(px(0.), px(8.)),
-                blur_radius: px(16.),
-                spread_radius: px(0.),
-                inset: false,
-            }])
+            .border_color(color(super::settings::client_theme::menu_border()))
+            .shadow(vec![super::shadow_high()])
             .flex()
             .flex_col()
             .child(row(0))
@@ -1577,21 +1571,15 @@ impl Root {
             .id("status-durations")
             .occlude()
             .absolute()
-            .left(px(595.))
+            .left(px(DURATIONS_LEFT))
             .top(px(top))
             .w(px(188.))
-            .p(px(9.))
+            .p(px(MENU_PADDING))
             .rounded(px(8.))
             .bg(menu_bg)
             .border_1()
-            .border_color(color("--border-subtle"))
-            .shadow(vec![BoxShadow {
-                color: gpui::hsla(0., 0., 0., 0.24),
-                offset: point(px(0.), px(8.)),
-                blur_radius: px(16.),
-                spread_radius: px(0.),
-                inset: false,
-            }])
+            .border_color(color(super::settings::client_theme::menu_border()))
+            .shadow(vec![super::shadow_high()])
             .flex()
             .flex_col()
             .when_some(
@@ -2112,6 +2100,13 @@ fn status_tint(status: &str) -> &'static str {
     }
 }
 
+/// `menu_M3qk4j` of the status picker (`popouts/profile-status-durations`, `menus/status-menu`): 296,430, 300 x 211,
+/// its rows at x 305 inside the 1px border and the scroller's 8px padding; the durations `submenu_M3qk4j` at x 591.
+const STATUS_MENU_LEFT: f32 = 296.;
+const DURATIONS_LEFT: f32 = 591.;
+/// `scroller_M3qk4j`: 8px inside the 1px border.
+const MENU_PADDING: f32 = 8.;
+
 fn status_menu_icon(status: &str) -> &'static str {
     // Not in the pinned client: ColorSighted draws every status as the plain disk (`plugin_hooks.rs`).
     if super::plugin_hooks::color_sighted() {
@@ -2136,6 +2131,15 @@ mod tests {
             name: name.to_owned(),
             animated: false,
         }
+    }
+
+    #[test]
+    fn the_status_menu_rows_start_where_the_capture_has_them() {
+        // `item_M3qk4j` at x 305 (296 + 1px border + 8px padding); the 211px menu is 2 + 16 + 36 + 17 + 36 + 52 + 52.
+        assert_eq!(STATUS_MENU_LEFT + 1. + MENU_PADDING, 305.);
+        assert_eq!(2. + 2. * MENU_PADDING + 36. + 17. + 36. + 52. + 52., 211.);
+        // The durations submenu's scroller content at 600 (591 + 1 + 8).
+        assert_eq!(DURATIONS_LEFT + 1. + MENU_PADDING, 600.);
     }
 
     #[test]

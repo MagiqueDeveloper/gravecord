@@ -1323,7 +1323,9 @@ impl Root {
             .w_full()
             .pl(px(8.))
             .pr(px(4.))
-            .bg(color("--background-surface-high"))
+            .bg(super::settings::client_theme::solid(
+                "--background-surface-high",
+            ))
             .flex()
             .items_center()
             .justify_between()
@@ -1730,7 +1732,9 @@ impl Root {
             .w(px(48.))
             .h_full()
             .rounded_bl(px(7.))
-            .bg(color("--background-base-lower"))
+            .bg(super::settings::client_theme::solid(
+                "--background-base-lower",
+            ))
             .overflow_y_scroll()
             .pt(px(8.))
             .px(px(8.))
@@ -1753,7 +1757,9 @@ impl Root {
             .flex_none()
             .rounded_br(px(7.))
             .px(px(16.))
-            .bg(color("--background-base-lower"))
+            .bg(super::settings::client_theme::solid(
+                "--background-base-lower",
+            ))
             .border_t_1()
             .border_color(color("--border-normal"))
             .flex()
@@ -2409,14 +2415,10 @@ impl Root {
                     .border_1()
                     .when(inventory_reply, |d| d.border_0())
                     .border_color(color("--border-subtle"))
-                    .bg(color("--background-surface-high"))
-                    .shadow(vec![gpui::BoxShadow {
-                        color: gpui::hsla(0., 0., 0., 0.24),
-                        offset: gpui::point(px(0.), px(12.)),
-                        blur_radius: px(24.),
-                        spread_radius: px(0.),
-                        inset: false,
-                    }])
+                    .bg(super::settings::client_theme::solid(
+                        "--background-surface-high",
+                    ))
+                    .shadow(vec![super::shadow_high()])
                     .overflow_hidden()
                     .flex()
                     .flex_col()

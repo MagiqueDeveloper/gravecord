@@ -657,13 +657,17 @@ impl Root {
                 && let Some(pct) = discount["amount"].as_u64()
             {
                 let num_months = discount["user_usage_limit"].as_u64().unwrap_or(1).max(1) as u32;
-                let base_cents = self
-                    .plan_price(sku_id, false)
-                    .map(|p| p.amount)
-                    .unwrap_or(999);
+                let base = self.plan_price(sku_id, false);
+                let base_cents = base.as_ref().map_or(999, |p| p.amount);
                 let disc_cents =
                     base_cents.saturating_mul((100u64.saturating_sub(pct)) as i64) / 100;
-                let discounted_price = format!("${:.2}", disc_cents as f64 / 100.);
+                // In the plan's own currency, as the regular price is.
+                let discounted_price = match &base {
+                    Some(p) => {
+                        dc_state::premium::format_currency(disc_cents, p.exponent, &p.currency)
+                    }
+                    None => dc_state::premium::format_currency(disc_cents, 2, "usd"),
+                };
                 return Some(NitroTermsKind::EligibleDiscount {
                     num_months,
                     discounted_price,
@@ -676,7 +680,7 @@ impl Root {
                     .is_some_and(|v| !v.is_null());
             if has_trial && !offer_expired(user_offer_trial_expires_at(offer)) {
                 return Some(NitroTermsKind::EligibleTrial {
-                    plan_name: "Nitro".to_owned(),
+                    plan_name: dc_intl::tr("Nitro").to_owned(),
                     duration: "1 month".to_owned(),
                     price: regular_price,
                 });
@@ -1183,7 +1187,7 @@ impl Root {
                             .items_center()
                             .child(
                                 Self::nitro_heading(
-                                    "Unlock a World of Perks with Nitro",
+                                    dc_intl::tr("Unlock a World of Perks with Nitro"),
                                     48.,
                                     48.,
                                     true,
@@ -1687,7 +1691,11 @@ impl Root {
                     .top(px(24.))
                     .w(px(350.))
                     .child(Self::nitro_heading(
-                        if nitro { "Nitro" } else { "Nitro Basic" },
+                        if nitro {
+                            dc_intl::tr("Nitro")
+                        } else {
+                            dc_intl::tr("Nitro Basic")
+                        },
                         32.,
                         34.,
                         true,
@@ -1742,7 +1750,7 @@ impl Root {
                     .as_str()
                     .filter(|s| !s.is_empty())
                     .or_else(|| u["username"].as_str())
-                    .unwrap_or("Friend")
+                    .unwrap_or(dc_intl::tr("Friend"))
                     .to_owned()
             })
             .collect();
@@ -1822,7 +1830,7 @@ impl Root {
                     .as_str()
                     .filter(|s| !s.is_empty())
                     .or_else(|| u["username"].as_str())
-                    .unwrap_or("Friend")
+                    .unwrap_or(dc_intl::tr("Friend"))
                     .to_owned();
                 let id = u["id"].as_str().map(str::to_owned);
                 (name, id)
@@ -1936,7 +1944,12 @@ impl Root {
             .flex_col()
             .items_center()
             .w_full()
-            .child(Self::nitro_heading("Pick Your Plan", 32., 34., true))
+            .child(Self::nitro_heading(
+                dc_intl::tr("Pick Your Plan"),
+                32.,
+                34.,
+                true,
+            ))
             .children(self.nitro_affinity_banner(true))
             .child(
                 div()
@@ -2095,7 +2108,12 @@ impl Root {
             .flex()
             .flex_col()
             .items_center()
-            .child(Self::nitro_heading("Compare Our Plans", 32., 34., true))
+            .child(Self::nitro_heading(
+                dc_intl::tr("Compare Our Plans"),
+                32.,
+                34.,
+                true,
+            ))
             .child(
                 div()
                     .relative()
@@ -2114,14 +2132,14 @@ impl Root {
                                     .flex()
                                     .items_start()
                                     .child(div().flex_1().child(Self::nitro_text(
-                                        "Pricing and Features",
+                                        dc_intl::tr("Pricing and Features"),
                                         24.,
                                         32.,
                                         600.,
                                         "--text-strong",
                                     )))
-                                    .child(column("Basic", basic))
-                                    .child(column("Nitro", nitro)),
+                                    .child(column(dc_intl::tr("Basic"), basic))
+                                    .child(column(dc_intl::tr("Nitro"), nitro)),
                             )
                             .child(groups),
                     ),
@@ -2160,9 +2178,14 @@ impl Root {
                     .flex()
                     .justify_center()
                     .child(
-                        Self::nitro_heading("What are you waiting for?", 72., 72., true)
-                            .w(px(800.))
-                            .text_center(),
+                        Self::nitro_heading(
+                            dc_intl::tr("What are you waiting for?"),
+                            72.,
+                            72.,
+                            true,
+                        )
+                        .w(px(800.))
+                        .text_center(),
                     ),
             )
             .into_any_element()
@@ -2818,7 +2841,7 @@ pub(crate) fn bento_card_copy(kind: BentoKind, e: BentoEligibility) -> BentoCard
             badge: None,
         },
         BentoKind::PremiumGroup => BentoCardCopy {
-            title: "Nitro Squad".to_owned(),
+            title: dc_intl::tr("Nitro Squad").to_owned(),
             description: dc_intl::t("tPY4o9").to_owned(),
             cta: Some(dc_intl::t("hvVgAZ").to_owned()),
             badge: Some(dc_intl::uppercase(dc_intl::t("oW0eUd"))),
@@ -2890,13 +2913,13 @@ pub(crate) fn bento_card_copy(kind: BentoKind, e: BentoEligibility) -> BentoCard
             badge: (!e.nitro_rewards_v2).then(|| dc_intl::uppercase(dc_intl::t("oW0eUd"))),
         },
         BentoKind::YouTube => BentoCardCopy {
-            title: "Level up your YouTube with Premium".to_owned(),
+            title: dc_intl::tr("Level up your YouTube with Premium").to_owned(),
             description: dc_intl::t("B4uSy/").to_owned(),
             cta: Some(dc_intl::t("RzWDqY").to_owned()),
             badge: None,
         },
         BentoKind::XboxPartnerPass => BentoCardCopy {
-            title: "Xbox Game Pass".to_owned(),
+            title: dc_intl::tr("Xbox Game Pass").to_owned(),
             description: dc_intl::t("B4uSy/").to_owned(),
             cta: Some(dc_intl::t("2pG5Ga").to_owned()),
             badge: None,

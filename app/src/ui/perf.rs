@@ -156,6 +156,21 @@ impl Root {
                 cx.notify();
                 "dm opened".to_owned()
             }
+            // `go guild <guild> <channel>`: a server's channel by id, wherever the server sits in the rail.
+            ["guild", guild, channel] => {
+                let (Ok(guild), Ok(channel)) = (
+                    guild.parse::<dc_state::Id>(),
+                    channel.parse::<dc_state::Id>(),
+                ) else {
+                    return "expected <guild> <channel>".to_owned();
+                };
+                if self.stores.guild(guild).is_none() {
+                    return "no such guild".to_owned();
+                }
+                self.select(guild, Some(channel));
+                cx.notify();
+                "guild opened".to_owned()
+            }
             ["shop"] => {
                 self.open_shop(cx);
                 "shop".to_owned()

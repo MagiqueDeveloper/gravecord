@@ -598,15 +598,9 @@ impl Root {
                         .p(px(8.))
                         .rounded(px(8.))
                         .border_1()
-                        .border_color(color("--border-subtle"))
+                        .border_color(color(super::settings::client_theme::menu_border()))
                         .bg(color("--background-surface-higher"))
-                        .shadow(vec![gpui::BoxShadow {
-                            color: gpui::hsla(0., 0., 0., 0.24),
-                            offset: gpui::point(px(0.), px(12.)),
-                            blur_radius: px(24.),
-                            spread_radius: px(0.),
-                            inset: false,
-                        }])
+                        .shadow(vec![super::shadow_high()])
                         .on_mouse_down_out(cx.listener(
                             |this, event: &gpui::MouseDownEvent, _, cx| {
                                 let anchors = this.tip_anchors.borrow();

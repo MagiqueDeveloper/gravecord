@@ -527,6 +527,10 @@ fn run() -> Result<()> {
     #[cfg(feature = "capture")]
     perf::start_heap_profile();
     #[cfg(feature = "capture")]
+    if perf::legacy("counts") {
+        dc_state::unread::FIXED_TTL.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+    #[cfg(feature = "capture")]
     perf::checkpoint("main");
     // The installer's call: register `discord://` for this executable and exit. A capture run never does.
     if std::env::args().any(|arg| arg == deep_link::ARG_REGISTER) {

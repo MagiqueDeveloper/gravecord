@@ -2596,6 +2596,8 @@ pub struct Stores {
     pub users: HashMap<Id, User>,
     /// Channel to who is typing and when that notice ends.
     pub typing: HashMap<Id, Vec<(Id, Instant)>>,
+    /// Channels whose typing was ever asked for (`typing_users`); a notice anywhere else changes nothing on screen.
+    typing_asked: std::sync::Mutex<std::collections::HashSet<Id>>,
     /// User id to relationship type.
     pub relationships: HashMap<Id, u64>,
     pub relationship_nicknames: HashMap<Id, String>,
@@ -3409,6 +3411,14 @@ impl Stores {
         self.after_dispatch(name, data);
     }
 
+    /// Events that change only the counts of the guild they name (`guild_id`).
+    const GUILD_SCOPED: [&'static str; 4] = [
+        "MESSAGE_CREATE",
+        "MESSAGE_UPDATE",
+        "MESSAGE_DELETE",
+        "MESSAGE_DELETE_BULK",
+    ];
+
     /// Events that cannot change a guild's unread or mention counts.
     const COUNT_NEUTRAL: [&'static str; 12] = [
         "PRESENCE_UPDATE",
@@ -3470,7 +3480,16 @@ impl Stores {
             self.sync_thread_members();
         }
         if !Self::COUNT_NEUTRAL.contains(&name) {
-            self.invalidate_counts();
+            // A message of one server changes that server's counts and no other's.
+            match id(&data["guild_id"]) {
+                Some(guild) if Self::GUILD_SCOPED.contains(&name) => {
+                    self.counts_cache
+                        .get_mut()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .remove(&guild);
+                }
+                _ => self.invalidate_counts(),
+            }
         }
     }
 
@@ -4645,15 +4664,20 @@ impl Stores {
     /// Who is typing in a channel right now, without this client's own user.
     pub fn typing_users(&self, channel: Id, now: Instant) -> Vec<Id> {
         let me = self.current_user.as_ref().map(|user| user.id);
-        self.typing
-            .get(&channel)
-            .map(|list| {
-                list.iter()
-                    .filter(|(user, ends)| *ends > now && Some(*user) != me)
-                    .map(|(user, _)| *user)
-                    .collect()
-            })
-            .unwrap_or_default()
+        self.typing_in(channel)
+            .filter(|(user, ends)| *ends > now && Some(*user) != me)
+            .map(|(user, _)| *user)
+            .collect()
+    }
+
+    /// Every typing notice of `channel`, ended or not, this client's own included; remembered as asked, so a later
+    /// notice there redraws (`unseen_by_views`).
+    pub fn typing_in(&self, channel: Id) -> impl Iterator<Item = &(Id, Instant)> {
+        self.typing_asked
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(channel);
+        self.typing.get(&channel).into_iter().flatten()
     }
 
     /// Merges a user object into `UserStore` (`287809` `mergeUser` / `USER_PROFILE_FETCH_SUCCESS`), updating present
@@ -4704,12 +4728,53 @@ impl Stores {
             .collect()
     }
 
+    /// The status the last presence carried for `user`, if any (`presences`), remembered as asked like
+    /// `PresenceStore::get`.
+    pub fn known_status(&self, user: Id) -> Option<&String> {
+        self.presence.mark_asked(user);
+        self.presences.get(&user)
+    }
+
+    /// Whether every view that could show this gateway event has never asked for what it changes, so the stores take
+    /// it and nothing needs a redraw: a presence of someone whose presence nobody asked for (and that carries no more
+    /// of the user than the id), or a typing notice in a channel whose typing nobody asked for. Presences are read
+    /// through `PresenceStore::get` and `known_status`, typing through `typing_users`, which remember what was asked.
+    pub fn unseen_by_views(&self, event: &str, data: &Value) -> bool {
+        let me = self.current_user.as_ref().map(|user| user.id);
+        match event {
+            "PRESENCE_UPDATE" => {
+                let user = &data["user"];
+                if user
+                    .as_object()
+                    .is_some_and(|fields| fields.keys().any(|key| key != "id"))
+                {
+                    return false;
+                }
+                id(&user["id"])
+                    .or_else(|| id(&data["user_id"]))
+                    .is_some_and(|user| Some(user) != me && !self.presence.was_asked(user))
+            }
+            "TYPING_START" => {
+                id(&data["channel_id"]).is_some_and(|channel| !self.typing_was_asked(channel))
+            }
+            _ => false,
+        }
+    }
+
+    /// Whether anything ever asked who types in `channel`.
+    pub fn typing_was_asked(&self, channel: Id) -> bool {
+        self.typing_asked
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .contains(&channel)
+    }
+
     /// `offline` when nothing says otherwise, as the official presence store answers.
     pub fn status(&self, user: Id) -> &str {
         self.presence
             .get(user, None)
             .map(|presence| presence.status.as_str())
-            .or_else(|| self.presences.get(&user).map(String::as_str))
+            .or_else(|| self.known_status(user).map(String::as_str))
             .unwrap_or("offline")
     }
 
@@ -6655,6 +6720,47 @@ mod tests {
                 .typing_users(23, now + TYPING_DURATION + Duration::from_secs(1))
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn only_events_for_what_a_view_asked_for_need_a_redraw() {
+        let mut stores = Stores {
+            current_user: Some(User {
+                id: 10,
+                ..User::default()
+            }),
+            ..Stores::default()
+        };
+        let presence =
+            |user: &str| json!({"user": {"id": user}, "guild_id": "3", "status": "online"});
+        // Nobody asked for user 11 yet: the store takes the update, nothing redraws.
+        assert!(stores.unseen_by_views("PRESENCE_UPDATE", &presence("11")));
+        stores.dispatch("PRESENCE_UPDATE", &presence("11"));
+        assert!(stores.unseen_by_views("PRESENCE_UPDATE", &presence("11")));
+        // A view asks, even before anything is known for them: every later update of theirs redraws.
+        assert!(stores.presence.get(12, Some(3)).is_none());
+        assert!(!stores.unseen_by_views("PRESENCE_UPDATE", &presence("12")));
+        assert_eq!(stores.status(13), "offline");
+        assert!(!stores.unseen_by_views("PRESENCE_UPDATE", &presence("13")));
+        assert!(stores.known_status(14).is_none());
+        assert!(!stores.unseen_by_views("PRESENCE_UPDATE", &presence("14")));
+        // The account itself, a user object that can rename someone, and other events always redraw.
+        assert!(!stores.unseen_by_views("PRESENCE_UPDATE", &presence("10")));
+        let renamed = json!({"user": {"id": "15", "username": "new"}, "status": "online"});
+        assert!(!stores.unseen_by_views("PRESENCE_UPDATE", &renamed));
+        assert!(!stores.unseen_by_views("MESSAGE_CREATE", &message("5", "x")));
+        // Typing: unseen until a view asks who types in that channel.
+        let typing = json!({"channel_id": "23", "user_id": "11"});
+        assert!(stores.unseen_by_views("TYPING_START", &typing));
+        stores.dispatch("TYPING_START", &typing);
+        assert!(!stores.typing_was_asked(23));
+        assert_eq!(stores.typing_users(23, Instant::now()), [11]);
+        assert!(stores.typing_was_asked(23));
+        assert!(!stores.unseen_by_views("TYPING_START", &typing));
+        // Reading every presence at once makes every update count.
+        assert!(stores.unseen_by_views("PRESENCE_UPDATE", &presence("16")));
+        let _ = stores.presence.all().count();
+        assert!(!stores.unseen_by_views("PRESENCE_UPDATE", &presence("16")));
     }
 
     #[test]

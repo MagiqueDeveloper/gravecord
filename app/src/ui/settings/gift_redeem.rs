@@ -840,7 +840,7 @@ impl Root {
                         .emoji_name
                         .as_deref()
                         .filter(|s| !s.is_empty())
-                        .unwrap_or("Emoji");
+                        .unwrap_or(dc_intl::tr("Emoji"));
                     pills = pills.child(
                         div()
                             .px(px(8.))

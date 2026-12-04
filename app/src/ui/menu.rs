@@ -2580,7 +2580,7 @@ impl Root {
                         .rounded(px(8.))
                         .bg(color("--background-surface-higher"))
                         .border_1()
-                        .border_color(color("--border-subtle"))
+                        .border_color(color(super::settings::client_theme::menu_border()))
                         .shadow(vec![super::shadow_high()])
                         .on_mouse_down_out(cx.listener(
                             |this, event: &gpui::MouseDownEvent, _, cx| {
@@ -2716,7 +2716,7 @@ impl Root {
                 .w(px(width))
                 .rounded(px(8.))
                 .border_1()
-                .border_color(color("--border-subtle"))
+                .border_color(color(super::settings::client_theme::menu_border()))
                 .bg(color("--background-surface-higher"))
                 .shadow(vec![super::shadow_high()])
                 .p(px(8.))

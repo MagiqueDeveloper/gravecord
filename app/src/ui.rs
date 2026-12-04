@@ -2755,6 +2755,8 @@ impl Root {
                     self.row_heights.remove(&RowKey::Message { id, head: true });
                     self.row_heights.remove(&RowKey::Message { id, head: false });
                 }
+                // Nothing on screen reads what this event changes: the stores take it without a redraw.
+                let unseen = self.dispatch_unseen(&name, &data);
                 self.stores.dispatch(&name, &data);
                 plugin_hooks::unread_count_badge::dispatch_event(&name, &data, &self.stores);
                 self.incoming_arrival_after(incoming_arrival);
@@ -2866,7 +2868,7 @@ impl Root {
                 ) {
                     self.spotify_presence_changed(cx);
                 }
-                self.calls_after_dispatch(&name, cx);
+                self.calls_after_dispatch(&name, !unseen, cx);
                 self.interaction_dispatched(&name, &data, cx);
                 if name == "READY" {
                     self.voice_after_dispatch(&name, cx);
@@ -3195,15 +3197,24 @@ impl Root {
                 }
                 if name == "TYPING_START" {
                     self.wake_chat_fade(cx);
-                    // Redraw when the notice runs out.
+                    // Redraw when the notice runs out, if anything has shown that channel's typing by then.
+                    let channel = data["channel_id"]
+                        .as_str()
+                        .and_then(|id| id.parse::<Id>().ok());
                     cx.spawn(async move |this, cx| {
                         cx.background_executor().timer(TYPING_DURATION).await;
                         let _ = this.update(cx, |this, cx| {
                             this.wake_chat_fade(cx);
-                            cx.notify()
+                            if this.typing_expiry_shows(channel) {
+                                cx.notify();
+                            }
                         });
                     })
                     .detach();
+                }
+                // Nothing on screen read what changed: no redraw at the end of the update either.
+                if unseen {
+                    return;
                 }
             }
             Update::Messages {
@@ -6137,6 +6148,10 @@ impl Root {
                     .pl(px(16.))
                     .flex()
                     .flex_row()
+                    // `container_kRH1UI` (module 485947): `white-space: nowrap; text-overflow: ellipsis` with no
+                    // overflow of its own, so a long role name stays on one line and the list clips it.
+                    .whitespace_nowrap()
+                    .overflow_hidden()
                     .text_size(px(14.))
                     .line_height(px(18.))
                     .font_weight(FontWeight(500.))
@@ -7522,6 +7537,11 @@ impl Root {
                 .child(
                     div()
                         .ml(px(24.))
+                        // `.base_U9Tvvz .text_U9Tvvz`: `min-width: 0; overflow: hidden; text-overflow: ellipsis;
+                        // white-space: nowrap`: a long line of names is cut, never pushed past the row.
+                        .min_w(px(0.))
+                        .overflow_hidden()
+                        .text_ellipsis()
                         .flex()
                         .whitespace_nowrap()
                         .map(|this| match tweaks {
@@ -10619,7 +10639,7 @@ impl Root {
                 .get(&format!("coded-app:{app_id}"))
                 .and_then(|v| v["name"].as_str())
                 .filter(|s| !s.is_empty())
-                .map(|name| format!("Linked to {name}"))
+                .map(|name| dc_intl::t!("xdHk1z", applicationName = name))
                 .unwrap_or_else(|| "Linked to Lobby".to_owned());
             div()
                 .id(SharedString::from(format!("header-linked-lobby-{id}")))
@@ -13131,9 +13151,10 @@ impl Root {
                             this.text_color(color("--reaction-text-hover"))
                         }),
                 );
+            let (pad_top, pad_bottom) = reaction_row_padding();
             let row = div()
-                .pt(px(2.))
-                .pb(px(2.))
+                .pt(px(pad_top))
+                .pb(px(pad_bottom))
                 .flex()
                 .flex_wrap()
                 .items_center()
@@ -15615,6 +15636,11 @@ impl Root {
                 .child(
                     div()
                         .id("reply-bar-jump")
+                        // `text_rE8-46` in the `1fr` column of `replyBar_rE8-46`: `overflow: hidden;
+                        // text-overflow: ellipsis; white-space: nowrap`, so a long name is cut before the buttons.
+                        .flex_1()
+                        .min_w(px(0.))
+                        .overflow_hidden()
                         .flex()
                         .items_center()
                         .cursor_pointer()
@@ -15630,14 +15656,18 @@ impl Root {
                             .map(|(text, tag)| {
                                 div()
                                     .whitespace_nowrap()
+                                    // The name run takes the ellipsis; the words around it keep their width.
                                     .when(tag.is_some(), |this| {
-                                        this.font_weight(FontWeight(600.)).text_color(author_color)
+                                        this.min_w(px(0.))
+                                            .truncate()
+                                            .font_weight(FontWeight(600.))
+                                            .text_color(author_color)
                                     })
+                                    .when(tag.is_none(), |this| this.flex_none())
                                     .child(text)
                             }),
                         ),
                 )
-                .child(div().flex_1())
                 .children((!own).then(|| {
                     div()
                         .flex()
@@ -15927,30 +15957,34 @@ impl Root {
                                 menu_row(
                                     "composer-gift-nitro",
                                     "nitro_wheel",
-                                    "Gift Nitro".to_owned(),
+                                    dc_intl::tr("Gift Nitro").to_owned(),
                                 )
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.gift_menu_open = false;
-                                    this.open_purchase(true, cx);
-                                })),
+                                .on_click(cx.listener(
+                                    |this, _, _, cx| {
+                                        this.gift_menu_open = false;
+                                        this.open_purchase(true, cx);
+                                    },
+                                )),
                             )
                             .child(
                                 menu_row(
                                     "composer-gift-shop",
                                     "shop",
-                                    "Gift a Shop Item".to_owned(),
+                                    dc_intl::tr("Gift a Shop Item").to_owned(),
                                 )
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.gift_menu_open = false;
-                                    this.open_shop(cx);
-                                })),
+                                .on_click(cx.listener(
+                                    |this, _, _, cx| {
+                                        this.gift_menu_open = false;
+                                        this.open_shop(cx);
+                                    },
+                                )),
                             )
                             .when_some(dm_wishlist_peer, |col, (uid, name)| {
                                 col.child(
                                     menu_row(
                                         "composer-gift-wishlist",
                                         "golive_heart",
-                                        format!("{name}'s Wishlist"),
+                                        dc_intl::t!("YcL/Vr", username = name.as_str()),
                                     )
                                     .on_click(cx.listener(
                                         move |this, _, window, cx| {
@@ -16761,6 +16795,18 @@ fn relative_time_rounded(seconds_ago: i64, down: bool) -> String {
 }
 
 /// `code.inline` from the captured DOM: 0.2em padding plus the border, 20px tall, 1px below the line top.
+/// The space above and below the reaction pills. Officially they sit inside the accessories grid
+/// (`container_YUQhib`: 2px padding top and bottom) as `.reactions_MmKct8` (2px top, 6px bottom, -8px bottom
+/// margin). Ours draws the row after that container, so it takes the container's top padding and its own, and
+/// gives back the bottom: pills 4px under the content, the pills' own 4px margin the last space before the
+/// message's padding.
+fn reaction_row_padding() -> (f32, f32) {
+    let (container_top, container_bottom) = (2., 2.);
+    let (top, bottom, margin_bottom) = (2., 6., -8.);
+    let below: f32 = container_bottom + bottom + margin_bottom;
+    (container_top + top, below.max(0.))
+}
+
 fn inline_code_box() -> BoxStyle {
     BoxStyle {
         picture: None,
@@ -17085,6 +17131,8 @@ impl Render for Root {
         self.upload_area_frame(cx);
         #[cfg(feature = "capture")]
         let _build = crate::perf::Timer::build();
+        // What the main view reads is its own, never a region's left from an earlier build.
+        motion::leave_view();
         // The motion clock for this frame; reduced motion as module 775602 decides it.
         motion::begin_frame(motion::decide_reduced(
             self.pref_on("sync_reduced_motion", true),
@@ -20316,6 +20364,14 @@ pub(super) fn unwrap_rest_response(envelope: &serde_json::Value) -> (bool, &serd
 mod tests {
     use super::{block_gaps, relative_time};
     use dc_markdown::parse;
+
+    #[test]
+    fn reaction_pills_sit_four_px_under_the_content_and_the_row_stays_38px() {
+        let (top, bottom) = super::reaction_row_padding();
+        assert_eq!((top, bottom), (4., 0.));
+        // 30px pills with their 4px bottom margin: the collapse animation's full height.
+        assert_eq!(top + 30. + 4. + bottom, 38.);
+    }
 
     #[test]
     fn composer_condenses_at_450_and_narrower() {

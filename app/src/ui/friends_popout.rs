@@ -124,8 +124,7 @@ impl Root {
             .filter_map(|(&uid, &kind)| {
                 let status = self
                     .stores
-                    .presences
-                    .get(&uid)
+                    .known_status(uid)
                     .map(String::as_str)
                     .unwrap_or("offline");
                 let keep = match tab {

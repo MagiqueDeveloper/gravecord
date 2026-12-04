@@ -896,6 +896,7 @@ impl Cache {
         tile.frame.clone().or_else(|| tile.poster.clone())
     }
 
+    /// Whether the tile has a picture to draw (its poster or a frame).
     pub(super) fn has_frame(&self, key: &str) -> bool {
         self.frame(key).is_some()
     }

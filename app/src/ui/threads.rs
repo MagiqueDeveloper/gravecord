@@ -1519,14 +1519,10 @@ impl Root {
             .occlude()
             .w(px(width))
             .rounded(px(8.))
-            .bg(color("--background-surface-high"))
-            .shadow(vec![gpui::BoxShadow {
-                color: gpui::hsla(0., 0., 0., 0.24),
-                offset: gpui::point(px(0.), px(12.)),
-                blur_radius: px(24.),
-                spread_radius: px(0.),
-                inset: false,
-            }])
+            .bg(super::settings::client_theme::solid(
+                "--background-surface-high",
+            ))
+            .shadow(vec![super::shadow_high()])
             .on_mouse_down_out(cx.listener(|this, event: &gpui::MouseDownEvent, _, cx| {
                 if this.press_outside(super::keyboard::Layer::ThreadBrowser, cx)
                     && event.button != gpui::MouseButton::Right
@@ -1761,7 +1757,7 @@ impl Root {
                     .occlude()
                     .absolute()
                     .inset_0()
-                    .bg(pose.dim(gpui::rgba(0x000000b8)))
+                    .bg(pose.dim(color("--background-scrim")))
                     .flex()
                     .items_start()
                     .justify_center()

@@ -3862,8 +3862,7 @@ impl Root {
                     }
                     let status = self
                         .stores
-                        .presences
-                        .get(&friend.id)
+                        .known_status(friend.id)
                         .cloned()
                         .unwrap_or_else(|| "offline".to_owned());
                     let mobile = super::plugin_hooks::mobile_status(

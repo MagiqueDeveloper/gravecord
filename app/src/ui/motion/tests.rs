@@ -889,6 +889,38 @@ fn unmounted_hover_probes_clear_after_two_frames() {
 }
 
 #[test]
+fn a_popout_entrance_always_drives_the_frame_that_draws_it_at_rest() {
+    reset_for_tests();
+    let region = gpui::EntityId::from(7);
+    freeze(Some(0.));
+    begin_frame(false);
+    // The read is counted for a region that is not where the popout is drawn (a view left over from an earlier
+    // build), and that region then renders and forgets what it asked for.
+    enter_view(region);
+    let opening = popout_pose("entrance", PopKind::Fade, PopSide::Right);
+    assert!(opening.opacity < 1.);
+    begin_view(region);
+    leave_view();
+    // The whole window is still driven, so the next frame comes.
+    assert!(is_active());
+    for at in [16., 33., 50., 66.] {
+        freeze(Some(at));
+        begin_frame(false);
+        let pose = popout_pose("entrance", PopKind::Fade, PopSide::Right);
+        assert!(pose.opacity < 1. && is_active(), "{at}: {}", pose.opacity);
+    }
+    // At rest it is fully opaque and asks for nothing more.
+    freeze(Some(100.));
+    begin_frame(false);
+    assert_eq!(
+        popout_pose("entrance", PopKind::Fade, PopSide::Right).opacity,
+        1.
+    );
+    assert!(!is_active());
+    freeze(None);
+}
+
+#[test]
 fn the_main_view_alone_is_redrawn_for_what_it_alone_draws() {
     assert_eq!(root_wake(true, false, false, true), RootWake::Main);
     // Something it prepares for the regions still redraws them all.

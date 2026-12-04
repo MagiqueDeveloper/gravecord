@@ -164,10 +164,10 @@ impl Root {
                 return prod.name;
             }
             match sku_id {
-                "978380684370378762" => "Nitro Basic".to_owned(),
-                "521846918637420545" => "Nitro Classic".to_owned(),
-                "521847234246082599" => "Nitro".to_owned(),
-                "590663762298667008" => "Server Boost".to_owned(),
+                "978380684370378762" => dc_intl::tr("Nitro Basic").to_owned(),
+                "521846918637420545" => dc_intl::tr("Nitro Classic").to_owned(),
+                "521847234246082599" => dc_intl::tr("Nitro").to_owned(),
+                "590663762298667008" => dc_intl::tr("Server Boost").to_owned(),
                 _ => "Discord Gift".to_owned(),
             }
         };

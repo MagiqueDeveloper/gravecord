@@ -431,6 +431,8 @@ mod guard {
         "ui/voice_panel/rtc_debug.rs",
         "ui/video_player.rs",
         "ui/picker/nitro_packs.rs",
+        "ui/nitro.rs",
+        "ui/boost_page.rs",
     ];
 
     /// Literals that read like a message but are not shown as written, with why: (file, text, reason).
@@ -571,6 +573,8 @@ mod guard {
             "Display the game you're playing on Discord",
             "props table",
         ),
+        // A plugin's row keeps the English label of the original plugin.
+        ("ui/context_menu.rs", "Remix", "RemixRevived plugin row"),
         // Module 338659 `getStats` writes the unknown resolution in English.
         (
             "ui/video_player.rs",
@@ -581,38 +585,14 @@ mod guard {
 
     /// `format!` templates that read as an en-US message taking values and still compose it in English: (file,
     /// template). Each is a site to move to `t!`; the list only shrinks.
-    pub(super) const COMPOSED_IN_ENGLISH: &[(&str, &str)] = &[
-        ("ui.rs", "Linked to {name}"),
-        ("ui.rs", "{name}'s Wishlist"),
-        (
-            "ui/settings/account_dialogs.rs",
-            "To finish, we sent a verification email to: {}",
-        ),
-        ("ui/settings/account_panels.rs", "{n} {unit}{} ago"),
-        ("ui/settings/account_panels.rs", "Last used {ago}"),
-        ("ui/settings/clips.rs", "save {outcome}"),
-        (
-            "ui/settings/connection_dialogs.rs",
-            "Connect your {name} Account",
-        ),
-        (
-            "ui/settings/connection_dialogs.rs",
-            "Verify your {name} account and show it off on your profile!",
-        ),
-        ("ui/settings/privacy.rs", "{grouped} member"),
-        ("ui/settings/privacy.rs", "{grouped} members"),
-        ("ui/settings/privacy.rs", "{count} servers"),
-        ("ui/settings/server_boost_page.rs", "{boosts} Boosts"),
-        ("ui/settings/server_boost_page.rs", "Cooldown until {date}"),
-        ("ui/settings/voice.rs", "{a} and {b}"),
-        ("ui/settings/voice.rs", "{a}, {b}, and {c}"),
-        ("ui/settings/voice.rs", "{a} and more"),
-        ("ui/settings/voice.rs", "{a}, {b}, and more"),
-        ("ui/settings/voice.rs", "{a}, {b}, {c}, and more"),
-        ("ui/settings/voice/extra.rs", "Error: {NO_AUDIO_INPUT_CODE}"),
-        ("ui/settings/voice/extra.rs", "Error: {code}"),
-        ("ui/settings/voice/extra.rs", "Don't suggest {name} again"),
-    ];
+    pub(super) const COMPOSED_IN_ENGLISH: &[(&str, &str)] = &[];
+
+    /// `format!` templates that read like a message but are not interface text: (file, template, reason).
+    pub(super) const COMPOSED_NOT_SHOWN: &[(&str, &str, &str)] = &[(
+        "ui/settings/clips.rs",
+        "save {outcome}",
+        "the capture harness's reply to its save command",
+    )];
 
     /// The skeleton of a `format!` template: its words with each run of `{...}` arguments as one
     /// `dc_intl::TEMPLATE_HOLE`, `{{` and `}}` as braces.
@@ -656,6 +636,9 @@ mod guard {
                 !COMPOSED_IN_ENGLISH
                     .iter()
                     .any(|(known, text)| *known == file && *text == literal.text)
+                    && !COMPOSED_NOT_SHOWN
+                        .iter()
+                        .any(|(known, text, _)| *known == file && *text == literal.text)
             })
             .filter_map(|literal| {
                 let skeleton = template_skeleton(&literal.text);
@@ -729,6 +712,7 @@ mod guard {
         "run_label",
         "font",
         "log_effect",
+        "open_settings_section",
     ];
 
     pub(super) struct Literal {
@@ -858,9 +842,14 @@ mod guard {
             {
                 continue;
             }
-            let start: usize = source.lines().take(index).map(|line| line.len() + 1).sum();
+            let start: usize = source.split_inclusive('\n').take(index).map(str::len).sum();
+            // `;` at a line's end, CRLF too: a checkout with `core.autocrlf` would otherwise run the item to
+            // the end of the file.
             let end = source[start..]
                 .find(";\n")
+                .into_iter()
+                .chain(source[start..].find(";\r\n"))
+                .min()
                 .map_or(source.len(), |end| start + end);
             spans.push((start, end));
         }
@@ -939,6 +928,10 @@ mod guard {
         if compact.starts_with(",false") || compact.starts_with(",true") {
             return Some("runs part");
         }
+        // An analytics location (`location: "Message"`), sent with the request and never drawn.
+        if before.ends_with("location:") {
+            return Some("analytics location");
+        }
         if after.starts_with("=>") || after.starts_with('|') || before.ends_with('|') {
             return Some("pattern");
         }
@@ -970,10 +963,23 @@ mod guard {
         if line.starts_with("#[") || line.starts_with("tracing::") {
             return Some("attribute or log");
         }
-        if source[..literal.start].rfind("json!(").is_some_and(|at| {
-            let open = &source[at..literal.start];
-            open.matches(['(', '[', '{']).count() > open.matches([')', ']', '}']).count()
-        }) {
+        // Inside a `json!(...)` that has not closed before the literal; a deeper literal after a closed one is not.
+        if source[..literal.start]
+            .match_indices("json!(")
+            .any(|(at, call)| {
+                let mut depth = 0i32;
+                source[at + call.len() - 1..literal.start]
+                    .chars()
+                    .all(|ch| {
+                        match ch {
+                            '(' | '[' | '{' => depth += 1,
+                            ')' | ']' | '}' => depth -= 1,
+                            _ => {}
+                        }
+                        depth > 0
+                    })
+            })
+        {
             return Some("json");
         }
         let function = source[..literal.start]
@@ -1088,12 +1094,23 @@ mod tests {
             "    div().child(dc_intl::tr(if on { \"Mute\" } else { \"Unmute\" }));\n",
             "    if label == \"Settings\" {}\n",
             "    div().id(\"Settings\");\n",
+            "    send(json!({ \"name\": \"Settings\" }));\n",
+            "    if open { div().child(\"Settings\"); }\n",
             "}\n",
             "const LABELS: [&str; 1] = [\"Settings\"];\n",
             "#[cfg(test)]\nmod tests {\n    const X: &str = \"Settings\";\n    fn t() { div().child(\"Settings\"); }\n}\n",
         );
         let found = super::guard::untranslated("example.rs", source);
-        assert_eq!(found, ["example.rs:2: \"Settings\""]);
+        assert_eq!(
+            found,
+            ["example.rs:2: \"Settings\"", "example.rs:8: \"Settings\""]
+        );
+        // A CRLF checkout ends a `const` at its own line too.
+        let crlf = "const KEY: &str = \"Settings\";\r\nfn view() {\r\n    div().child(\"Settings\");\r\n}\r\n";
+        assert_eq!(
+            super::guard::untranslated("example.rs", crlf),
+            ["example.rs:3: \"Settings\""]
+        );
     }
 
     /// The string literals inside every `dc_intl::tr(...)` of the app's sources.
