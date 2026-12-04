@@ -490,11 +490,17 @@ fn mac_app_menu(cx: &mut App) {
     ]);
     cx.set_menus([
         Menu::new(crate::branding::PRODUCT_NAME).items([
-            MenuItem::action("Hide gravecord-macOS", Hide),
+            MenuItem::action(
+                format!("Hide {}", crate::branding::PRODUCT_NAME),
+                Hide,
+            ),
             MenuItem::action("Hide Others", HideOthers),
             MenuItem::action("Show All", ShowAll),
             MenuItem::separator(),
-            MenuItem::action("Quit gravecord-macOS", Quit),
+            MenuItem::action(
+                format!("Quit {}", crate::branding::PRODUCT_NAME),
+                Quit,
+            ),
         ]),
         Menu::new("Window").items([MenuItem::action("Close Window", CloseWindow)]),
     ]);

@@ -120,7 +120,13 @@ impl Binding {
         }
         let menu = NSMenu::new(mtm);
         menu.setAutoenablesItems(false);
-        self.add_item(&menu, "Show gravecord-macOS", Some(OPEN_WINDOW_TAG), false, true);
+        self.add_item(
+            &menu,
+            &format!("Show {}", crate::branding::PRODUCT_NAME),
+            Some(OPEN_WINDOW_TAG),
+            false,
+            true,
+        );
         for item in items.into_iter().skip(1) {
             if let Some(item) = item {
                 let label = item.label.replace("&&", "&");

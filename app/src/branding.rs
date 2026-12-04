@@ -3,8 +3,9 @@ use crate::storage;
 use gpui::{Image, ImageFormat};
 use std::{path::Path, sync::Arc};
 
-/// User-facing product name for this macOS-focused fork of gravecord.
-pub const PRODUCT_NAME: &str = "gravecord-macOS";
+/// User-facing product name. The fork's release identity, update repository and asset names stay
+/// `gravecord-macOS` in `crates/dc-release` and `updater`.
+pub const PRODUCT_NAME: &str = "gravecord";
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum IconSet {
