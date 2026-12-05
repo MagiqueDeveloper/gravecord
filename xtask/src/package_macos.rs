@@ -11,21 +11,86 @@ mod macos_icon;
 /// The release asset the macOS updater downloads (`app/src/updater.rs`).
 pub const UPDATE_ASSET: &str = "gravecord-aarch64-macos.zip";
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Options {
+    debug: bool,
+    nightly: bool,
+    allow_dirty: bool,
+}
+
+impl Options {
+    fn parse(args: &[&str]) -> Result<Self> {
+        let mut opts = Self::default();
+        let mut i = 0;
+        while i < args.len() {
+            match args[i] {
+                "--debug" => opts.debug = true,
+                "--allow-dirty" => opts.allow_dirty = true,
+                "--channel" => {
+                    let Some(value) = args.get(i + 1).copied() else {
+                        bail!("--channel requires `stable` or `nightly`");
+                    };
+                    opts.nightly = parse_channel(value)?;
+                    i += 1;
+                }
+                arg if arg.starts_with("--channel=") => {
+                    opts.nightly = parse_channel(&arg["--channel=".len()..])?;
+                }
+                other => {
+                    bail!(
+                        "unknown option {other:?}; usage: cargo xtask package-macos [--debug] [--channel stable|nightly] [--allow-dirty]"
+                    );
+                }
+            }
+            i += 1;
+        }
+        Ok(opts)
+    }
+}
+
+fn parse_channel(value: &str) -> Result<bool> {
+    match value {
+        "stable" => Ok(false),
+        "nightly" => Ok(true),
+        other => bail!("unknown channel {other:?}; expected `stable` or `nightly`"),
+    }
+}
+
 pub fn run(repo: &Path, args: &[&str]) -> Result<()> {
     if !cfg!(all(target_os = "macos", target_arch = "aarch64")) {
         bail!("package-macos must run natively on an Apple Silicon Mac");
     }
-    let debug = match args {
-        [] => false,
-        ["--debug"] => true,
-        _ => bail!("usage: cargo xtask package-macos [--debug]"),
+    let opts = Options::parse(args)?;
+    let channel = if opts.nightly { "nightly" } else { "stable" };
+    let base = package::app_version(repo)?;
+    let version = if opts.nightly {
+        package::nightly_version(&base)?
+    } else {
+        base
     };
-    let binary = build_executable(repo, debug)?;
-    let profile = if debug { "debug" } else { "release" };
-    let version = package::app_version(repo)?;
+    let (commit, dirty) = if opts.debug || opts.allow_dirty {
+        (None, None)
+    } else if let Ok(source) = package::read_source(repo) {
+        let dirty = package::verdict(&source, opts.allow_dirty)?;
+        (Some(source.commit), Some(dirty))
+    } else {
+        (None, None)
+    };
+    let binary = build_executable(
+        repo,
+        opts.debug,
+        opts.nightly.then_some(version.as_str()),
+        commit.as_deref(),
+        dirty,
+    )?;
+    let profile = if opts.debug { "debug" } else { "release" };
     let key = package::signing_key(&package::keys_dir()?)?;
     package::ensure_key_source(repo, &key)?;
-    let dist = package::dist_dir(repo).join("macos");
+    let dist = if opts.nightly {
+        package::dist_dir(repo).join("nightly").join("macos")
+    } else {
+        package::dist_dir(repo).join("macos")
+    };
     fs::create_dir_all(&dist)?;
     let staging = tempfile::Builder::new()
         .prefix(".gravecord-")
@@ -53,8 +118,8 @@ pub fn run(repo: &Path, args: &[&str]) -> Result<()> {
     )?;
     run_command(Command::new("unzip").arg("-tq").arg(&plain_archive))?;
     let body = fs::read(&plain_archive).context("could not read the macOS zip")?;
-    let signed = package::sign(&body, &version, "stable", UPDATE_ASSET, &key)?;
-    let archive_name = if debug {
+    let signed = package::sign(&body, &version, channel, UPDATE_ASSET, &key)?;
+    let archive_name = if opts.debug {
         format!("gravecord-{version}-aarch64-macos-debug.zip")
     } else {
         UPDATE_ASSET.to_owned()
@@ -85,13 +150,45 @@ pub fn run(repo: &Path, args: &[&str]) -> Result<()> {
         }
         return Err(error);
     }
+    fs::write(dist.join("version.txt"), format!("{version}\n"))?;
     println!("{}", bundle.display());
     println!("{}", archive.display());
+    if opts.nightly {
+        println!(
+            "publish: the `nightly` pre-release of the update repository, its name `{version}`, {UPDATE_ASSET} as its asset"
+        );
+    } else {
+        println!("publish: a release tagged v{version} with {UPDATE_ASSET}");
+    }
     Ok(())
 }
 
-fn build_executable(repo: &Path, debug: bool) -> Result<PathBuf> {
+fn build_executable(
+    repo: &Path,
+    debug: bool,
+    nightly_version: Option<&str>,
+    commit: Option<&str>,
+    dirty: Option<bool>,
+) -> Result<PathBuf> {
     let mut build = Command::new("cargo");
+    match nightly_version {
+        Some(version) => {
+            build
+                .env("GRAVECORD_CHANNEL", "nightly")
+                .env("GRAVECORD_BUILD_VERSION", version);
+        }
+        None => {
+            build
+                .env_remove("GRAVECORD_CHANNEL")
+                .env_remove("GRAVECORD_BUILD_VERSION");
+        }
+    }
+    if let Some(commit) = commit {
+        build.env("GRAVECORD_BUILD_COMMIT", commit);
+    }
+    if let Some(dirty) = dirty {
+        build.env("GRAVECORD_BUILD_DIRTY", if dirty { "1" } else { "0" });
+    }
     build.current_dir(repo).args([
         "build",
         "--locked",
@@ -225,6 +322,33 @@ fn stage(repo: &Path, bundle: &Path, binary: &Path, version: &str) -> Result<()>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn options_parse_channels_and_flags() {
+        assert_eq!(Options::parse(&[]).unwrap(), Options::default());
+        assert_eq!(
+            Options::parse(&["--channel", "nightly"]).unwrap(),
+            Options {
+                nightly: true,
+                ..Options::default()
+            }
+        );
+        assert_eq!(
+            Options::parse(&["--channel=nightly", "--allow-dirty", "--debug"]).unwrap(),
+            Options {
+                debug: true,
+                nightly: true,
+                allow_dirty: true,
+            }
+        );
+        assert_eq!(
+            Options::parse(&["--channel", "stable"]).unwrap(),
+            Options::default()
+        );
+        assert!(Options::parse(&["--channel"]).is_err());
+        assert!(Options::parse(&["--channel", "beta"]).is_err());
+        assert!(Options::parse(&["--unknown"]).is_err());
+    }
 
     #[test]
     fn finds_the_executable_reported_for_explicit_targets() {

@@ -1,0 +1,79 @@
+name: Rolling Nightly (macOS Apple Silicon)
+
+on:
+  schedule:
+    - cron: "0 4 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: nightly-macos
+  cancel-in-progress: true
+
+jobs:
+  nightly:
+    runs-on: macos-15
+    env:
+      CARGO_NET_GIT_FETCH_WITH_CLI: "true"
+      CARGO_BUILD_JOBS: "3"
+      GRAVECORD_DIST_DIR: ${{ github.workspace }}/gravecord-dist
+      GRAVECORD_RELEASE_KEYS: ${{ runner.temp }}/gravecord-release-keys
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Prepare release signing key
+        env:
+          GRAVECORD_RELEASE_KEY: ${{ secrets.GRAVECORD_RELEASE_KEY }}
+        run: |
+          if [ -z "$GRAVECORD_RELEASE_KEY" ]; then
+            echo "::error::Add the 64-hex-digit Ed25519 seed (gravecord-release-ed25519.seed) as the GRAVECORD_RELEASE_KEY repository secret."
+            exit 1
+          fi
+          mkdir -p "$GRAVECORD_RELEASE_KEYS"
+          chmod 700 "$GRAVECORD_RELEASE_KEYS"
+          printf '%s' "$GRAVECORD_RELEASE_KEY" > "$GRAVECORD_RELEASE_KEYS/gravecord-release-ed25519.seed"
+          chmod 600 "$GRAVECORD_RELEASE_KEYS/gravecord-release-ed25519.seed"
+      - name: Prepare native tools
+        run: |
+          test "$(uname -m)" = arm64
+          rustup show
+          echo "LIBCLANG_PATH=$(xcode-select -p)/Toolchains/XcodeDefault.xctoolchain/usr/lib" >> "$GITHUB_ENV"
+      - name: Prepare pinned GPUI checkout
+        run: |
+          git init vendor/zed
+          git -C vendor/zed fetch --depth=1 https://github.com/zed-industries/zed.git b5cd310b3b54dfc659fcc06453e6358843dfe216
+          git -C vendor/zed checkout --detach FETCH_HEAD
+          git -C vendor/zed apply ../../patches/gpui.patch
+      - name: Package rolling nightly arm64 app
+        run: cargo xtask package-macos --channel nightly
+      - name: Check packaged resources and text rendering
+        run: |
+          "$GRAVECORD_DIST_DIR/nightly/macos/release-aarch64/gravecord.app/Contents/MacOS/gravecord" --check-macos-bundle
+      - name: Publish rolling nightly pre-release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          VERSION="$(tr -d '\r\n' < "$GRAVECORD_DIST_DIR/nightly/macos/version.txt")"
+          ARCHIVE="$GRAVECORD_DIST_DIR/nightly/macos/gravecord-aarch64-macos.zip"
+          COMMIT="$(git rev-parse --short HEAD)"
+          NOTES="Rolling macOS Apple Silicon nightly build \`$VERSION\` from commit \`$COMMIT\`."
+          if gh release view nightly >/dev/null 2>&1; then
+            gh release edit nightly \
+              --prerelease \
+              --target main \
+              --title "$VERSION" \
+              --notes "$NOTES"
+            gh release upload nightly "$ARCHIVE" --clobber
+          else
+            gh release create nightly "$ARCHIVE" \
+              --prerelease \
+              --target main \
+              --title "$VERSION" \
+              --notes "$NOTES"
+          fi
+      - name: Clean up release key
+        if: always()
+        run: rm -rf "$GRAVECORD_RELEASE_KEYS"
