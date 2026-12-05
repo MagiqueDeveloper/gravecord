@@ -19,7 +19,7 @@
 > **gravecord-macOS is a fork of [gravecord](https://github.com/LoreanXavier/gravecord) focused on native Apple Silicon macOS.** Upstream gravecord is made by one person in their spare time; if you want to see that project finished, please consider supporting it on [**Patreon**](https://www.patreon.com/loreanxavier).
 
 > [!WARNING]
-> **Early release (0.4.0).** Parts of it work well, others are not built yet. It is an unofficial client, not made or endorsed by Discord, and third-party clients are against Discord's terms: using one is your own decision, on your own account.
+> **Early release (0.4.1).** Parts of it work well, others are not built yet. It is an unofficial client, not made or endorsed by Discord, and third-party clients are against Discord's terms: using one is your own decision, on your own account.
 
 ## What it is
 
