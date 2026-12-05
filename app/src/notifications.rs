@@ -309,6 +309,12 @@ impl Runtime {
 
     /// Clears the taskbar overlay badge only if a non-zero badge is currently applied.
     pub fn clear_badge_if_shown(&mut self) {
+        #[cfg(target_os = "macos")]
+        if !self.capture && macos::has_badge() {
+            macos::clear_badge();
+            self.badge = Some((0, crate::branding::selected()));
+            return;
+        }
         if self.badge.is_some_and(|(count, _)| count != 0) {
             self.badge(0);
         }
@@ -318,13 +324,15 @@ impl Runtime {
             record(if enabled { "flash-start" } else { "flash-stop" });
             return;
         }
-        // macOS shows the counted Dock badge instead of bouncing the icon.
+        // macOS shows the counted Dock badge instead of bouncing the icon; focusing clears unseen notices.
         #[cfg(not(target_os = "macos"))]
         if let Some(sender) = &self.sender {
             let _ = sender.try_send(Command::Flash(enabled));
         }
         #[cfg(target_os = "macos")]
-        let _ = enabled;
+        if !enabled {
+            macos::clear_unseen_notifications();
+        }
     }
     pub fn show(&self, notice: Notice) {
         self.show_with_icon(notice, None);

@@ -1218,6 +1218,13 @@ impl Root {
         }
     }
 
+    #[cfg(target_os = "macos")]
+    pub(crate) fn open_settings_if_closed(&mut self, cx: &mut Context<Self>) {
+        if self.settings.is_none() {
+            self.open_settings(cx);
+        }
+    }
+
     pub(super) fn open_settings(&mut self, cx: &mut Context<Self>) {
         self.dismiss_high_contrast_badge_on_leave();
         self.full_profile = None;

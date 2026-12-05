@@ -2,13 +2,38 @@ use crate::notifications::macos::native_window;
 use gpui::{WindowId, div, prelude::*};
 use objc2::rc::Weak;
 use objc2_app_kit::NSWindowStyleMask;
-use objc2_foundation::NSRect;
+use objc2_foundation::{NSRect, NSString, NSUserDefaults};
 use std::cell::Cell;
 
 struct FilledFrame {
     window_id: WindowId,
     filled: NSRect,
     previous: NSRect,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DoubleClickAction {
+    Fill,
+    Minimize,
+    None,
+}
+
+impl DoubleClickAction {
+    fn from_default(value: Option<&str>) -> Self {
+        match value.map(str::trim) {
+            Some("Minimize") => Self::Minimize,
+            Some("None") => Self::None,
+            _ => Self::Fill,
+        }
+    }
+
+    fn system() -> Self {
+        let key = NSString::from_str("AppleActionOnDoubleClick");
+        let value = NSUserDefaults::standardUserDefaults()
+            .stringForKey(&key)
+            .map(|value| value.to_string());
+        Self::from_default(value.as_deref())
+    }
 }
 
 thread_local! {
@@ -24,9 +49,14 @@ pub fn fill_target() -> impl IntoElement {
         .inset_0()
         .on_click(|event, window, cx| {
             if event.click_count() != 2
-                || !window.is_resizable()
                 || window.is_simple_fullscreen()
                 || RESIZING.get()
+            {
+                return;
+            }
+            let action = DoubleClickAction::system();
+            if action == DoubleClickAction::None
+                || (action == DoubleClickAction::Fill && !window.is_resizable())
             {
                 return;
             }
@@ -43,6 +73,10 @@ pub fn fill_target() -> impl IntoElement {
                         return;
                     };
                     if native.styleMask().contains(NSWindowStyleMask::FullScreen) {
+                        return;
+                    }
+                    if action == DoubleClickAction::Minimize {
+                        native.miniaturize(None);
                         return;
                     }
                     let Some(screen) = native.screen() else {
@@ -71,4 +105,30 @@ pub fn fill_target() -> impl IntoElement {
                 })
                 .detach();
         })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::DoubleClickAction;
+
+    #[test]
+    fn titlebar_double_click_follows_macos_system_setting() {
+        assert_eq!(DoubleClickAction::from_default(None), DoubleClickAction::Fill);
+        assert_eq!(
+            DoubleClickAction::from_default(Some("Maximize")),
+            DoubleClickAction::Fill
+        );
+        assert_eq!(
+            DoubleClickAction::from_default(Some("Fill")),
+            DoubleClickAction::Fill
+        );
+        assert_eq!(
+            DoubleClickAction::from_default(Some("Minimize")),
+            DoubleClickAction::Minimize
+        );
+        assert_eq!(
+            DoubleClickAction::from_default(Some("None")),
+            DoubleClickAction::None
+        );
+    }
 }

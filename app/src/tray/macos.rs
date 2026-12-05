@@ -13,13 +13,15 @@ use std::rc::Rc;
 use tokio::sync::mpsc::UnboundedSender;
 
 const OPEN_WINDOW_TAG: isize = 0;
-const ACTIONS: [Action; 6] = [
+const ACTIONS: [Action; 8] = [
     Action::Mute,
     Action::Deafen,
     Action::VoiceSettings,
     Action::Acknowledgements,
     Action::Quit,
     Action::CheckUpdates,
+    Action::Camera,
+    Action::Disconnect,
 ];
 
 struct TargetIvars {

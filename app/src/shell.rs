@@ -128,6 +128,13 @@ impl Shell {
         }
     }
 
+    #[cfg(target_os = "macos")]
+    pub fn open_settings(&self, cx: &mut gpui::App) {
+        if let Some(root) = self.root() {
+            root.update(cx, |root, cx| root.open_settings_if_closed(cx));
+        }
+    }
+
     /// Whether the screen is drawn completely enough to capture.
     #[cfg_attr(not(feature = "capture"), allow(dead_code))]
     pub fn ready(&self, cx: &gpui::App) -> bool {

@@ -22,7 +22,9 @@ pub(crate) fn native_window(window: &gpui::Window) -> Option<Retained<NSWindow>>
 }
 
 pub(crate) fn restore(window: &NSWindow) {
-    NSApplication::sharedApplication(window.mtm()).activate();
+    let app = NSApplication::sharedApplication(window.mtm());
+    app.unhide(None);
+    app.activate();
     if window.isMiniaturized() {
         window.deminiaturize(None);
     }
@@ -32,6 +34,25 @@ pub(crate) fn restore(window: &NSWindow) {
         view.setNeedsDisplay(true);
     }
     window.makeKeyAndOrderFront(None);
+    clear_unseen_notifications();
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct BadgeState {
+    /// The unread/mention count from `dc-state` (`< 0` = unread dot, `0` = none, `> 0` = count).
+    unread: i64,
+    /// Desktop notifications delivered while the app was unfocused, cleared on focus.
+    unseen: u64,
+}
+
+/// Combines the unread/mention count with any unseen desktop notifications delivered while unfocused.
+fn effective_badge(unread: i64, unseen: u64) -> i64 {
+    let unseen = unseen.min(i64::MAX as u64) as i64;
+    if unseen > 0 {
+        unread.max(unseen)
+    } else {
+        unread
+    }
 }
 
 /// The Dock's red badge: a count, a dot when something is unread but nothing is counted, or nothing at all.
@@ -43,22 +64,74 @@ pub(super) fn badge_text(count: i64) -> Option<String> {
     }
 }
 
+fn apply_badge(mtm: MainThreadMarker, state: BadgeState) {
+    let dock = NSApplication::sharedApplication(mtm).dockTile();
+    let count = effective_badge(state.unread, state.unseen);
+    let label = badge_text(count).map(|text| NSString::from_str(&text));
+    // The badge is the unread indicator. Leave it enabled and flush the tile immediately.
+    dock.setShowsApplicationBadge(true);
+    dock.setBadgeLabel(label.as_deref());
+    dock.display();
+}
+
 /// Sets the Dock badge on the main thread. Returns false when called from anywhere else.
 pub(super) fn set_badge(count: i64) -> bool {
     let Some(mtm) = MainThreadMarker::new() else {
         return false;
     };
-    let dock = NSApplication::sharedApplication(mtm).dockTile();
-    let label = badge_text(count).map(|text| NSString::from_str(&text));
-    // The badge is the unread indicator. Leave it enabled so a later count is not hidden.
-    dock.setShowsApplicationBadge(true);
-    dock.setBadgeLabel(label.as_deref());
-    *last_badge().lock().unwrap() = count;
+    let state = {
+        let mut guard = badge_state().lock().unwrap();
+        guard.unread = count;
+        *guard
+    };
+    apply_badge(mtm, state);
     true
 }
 
+/// Records a new desktop notification delivered while unfocused so the Dock always shows a red badge.
+fn note_notification(mtm: MainThreadMarker) {
+    if crate::plugin_on!("NoSystemBadge") {
+        return;
+    }
+    let state = {
+        let mut guard = badge_state().lock().unwrap();
+        guard.unseen = guard.unseen.saturating_add(1);
+        *guard
+    };
+    apply_badge(mtm, state);
+}
+
+/// Clears unseen notification badges once the app is focused or a notification is dismissed.
+pub(super) fn clear_unseen_notifications() {
+    let Some(mtm) = MainThreadMarker::new() else {
+        return;
+    };
+    let state = {
+        let mut guard = badge_state().lock().unwrap();
+        if guard.unseen == 0 {
+            return;
+        }
+        guard.unseen = 0;
+        *guard
+    };
+    apply_badge(mtm, state);
+}
+
+pub(super) fn has_badge() -> bool {
+    let guard = badge_state().lock().unwrap();
+    effective_badge(guard.unread, guard.unseen) != 0
+}
+
 pub(super) fn clear_badge() {
-    let _ = set_badge(0);
+    let Some(mtm) = MainThreadMarker::new() else {
+        return;
+    };
+    let state = {
+        let mut guard = badge_state().lock().unwrap();
+        *guard = BadgeState::default();
+        *guard
+    };
+    apply_badge(mtm, state);
 }
 
 pub(super) fn refresh_icon() {
@@ -80,16 +153,15 @@ pub(super) fn refresh_icon() {
         let app = NSApplication::sharedApplication(mtm);
         // SAFETY: The owned image is retained throughout the AppKit call on the main thread.
         unsafe { app.setApplicationIconImage(Some(&image)) };
-        // Replacing the Dock icon drops the badge, so put the last count back.
-        // Copy first: `set_badge` locks the same mutex.
-        let count = *last_badge().lock().unwrap();
-        let _ = set_badge(count);
+        // Replacing the Dock icon drops the badge, so put the last badge state back and flush.
+        let state = *badge_state().lock().unwrap();
+        apply_badge(mtm, state);
     }
 }
 
-fn last_badge() -> &'static std::sync::Mutex<i64> {
-    static COUNT: std::sync::OnceLock<std::sync::Mutex<i64>> = std::sync::OnceLock::new();
-    COUNT.get_or_init(|| std::sync::Mutex::new(0))
+fn badge_state() -> &'static std::sync::Mutex<BadgeState> {
+    static STATE: std::sync::OnceLock<std::sync::Mutex<BadgeState>> = std::sync::OnceLock::new();
+    STATE.get_or_init(|| std::sync::Mutex::new(BadgeState::default()))
 }
 
 pub(super) fn start(
@@ -112,11 +184,14 @@ pub(super) fn start(
                 }
             });
         });
-        let _mtm = MainThreadMarker::new()
+        let mtm = MainThreadMarker::new()
             .expect("GPUI's foreground notifications task runs on the main thread");
         while let Some(command) = commands.recv().await {
             match command {
                 Command::Show(notice, _) => {
+                    if !NSApplication::sharedApplication(mtm).isActive() {
+                        note_notification(mtm);
+                    }
                     cx.update(|cx| {
                         cx.show_system_notification(gpui::SystemNotification {
                             tag: format!("{prefix}{}", notice.channel).into(),
@@ -127,13 +202,17 @@ pub(super) fn start(
                     });
                 }
                 Command::Clear(channel) => {
+                    clear_unseen_notifications();
                     cx.update(|cx| cx.dismiss_system_notification(&format!("{prefix}{channel}")));
                 }
                 Command::Badge(count, _) => {
                     let _ = set_badge(count);
                 }
+                Command::Flash(false) => {
+                    clear_unseen_notifications();
+                }
                 // The Dock badge carries the count. Bouncing the icon for each notice does not.
-                Command::Window(_) | Command::TaskbarReady | Command::Flash(_) => {}
+                Command::Window(_) | Command::TaskbarReady | Command::Flash(true) => {}
             }
         }
     })
@@ -141,7 +220,7 @@ pub(super) fn start(
 
 #[cfg(test)]
 mod tests {
-    use super::badge_text;
+    use super::{badge_text, effective_badge};
 
     #[test]
     fn dock_badge_is_a_count_a_dot_or_cleared() {
@@ -149,5 +228,15 @@ mod tests {
         assert_eq!(badge_text(-1).as_deref(), Some("•"));
         assert_eq!(badge_text(1).as_deref(), Some("1"));
         assert_eq!(badge_text(42).as_deref(), Some("42"));
+    }
+
+    #[test]
+    fn unseen_notifications_show_red_dock_badge_without_double_counting() {
+        assert_eq!(effective_badge(0, 0), 0);
+        assert_eq!(effective_badge(0, 1), 1);
+        assert_eq!(effective_badge(-1, 0), -1);
+        assert_eq!(effective_badge(-1, 2), 2);
+        assert_eq!(effective_badge(3, 1), 3);
+        assert_eq!(effective_badge(1, 3), 3);
     }
 }

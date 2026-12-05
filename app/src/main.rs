@@ -470,16 +470,78 @@ fn main() -> std::process::ExitCode {
 }
 
 #[cfg(target_os = "macos")]
-gpui::actions!(gravecord, [Quit, Hide, HideOthers, ShowAll, CloseWindow]);
+gpui::actions!(
+    gravecord,
+    [
+        Quit,
+        Hide,
+        HideOthers,
+        ShowAll,
+        OpenSettings,
+        CheckUpdates,
+        ToggleFullScreen,
+        MinimizeWindow,
+        ZoomWindow,
+        CloseWindow,
+    ]
+);
 
 #[cfg(target_os = "macos")]
-fn mac_app_menu(cx: &mut App) {
+fn mac_app_menu(
+    cx: &mut App,
+    main_window: std::rc::Rc<std::cell::Cell<Option<gpui::WindowHandle<shell::Shell>>>>,
+) {
     use gpui::{KeyBinding, Menu, MenuItem};
 
     cx.on_action(|_: &Quit, cx| cx.quit());
     cx.on_action(|_: &Hide, cx| cx.hide());
     cx.on_action(|_: &HideOthers, cx| cx.hide_other_apps());
     cx.on_action(|_: &ShowAll, cx| cx.unhide_other_apps());
+    cx.on_action(move |_: &OpenSettings, cx| {
+        let Some(window) = main_window.get() else {
+            return;
+        };
+        cx.defer(move |cx| {
+            let _ = window.update(cx, |shell, window, cx| {
+                notifications::restore_window(window);
+                shell.open_settings(cx);
+            });
+        });
+    });
+    cx.on_action(|_: &CheckUpdates, _| {
+        updater::request_check();
+    });
+    cx.on_action(|_: &ToggleFullScreen, cx| {
+        let Some(active) = cx.active_window() else {
+            return;
+        };
+        cx.defer(move |cx| {
+            let _ = active.update(cx, |_, window, _| window.toggle_fullscreen());
+        });
+    });
+    cx.on_action(|_: &MinimizeWindow, cx| {
+        let Some(active) = cx.active_window() else {
+            return;
+        };
+        cx.defer(move |cx| {
+            let _ = active.update(cx, |_, window, _| window.minimize_window());
+        });
+    });
+    cx.on_action(|_: &ZoomWindow, cx| {
+        let Some(active) = cx.active_window() else {
+            return;
+        };
+        cx.defer(move |cx| {
+            let Ok(Some(native)) = active.update(cx, |_, window, _| {
+                notifications::macos::native_window(window)
+            }) else {
+                return;
+            };
+            cx.foreground_executor()
+                .spawn(async move { native.performZoom(None) })
+                .detach();
+        });
+    });
     cx.on_action(|_: &CloseWindow, cx| {
         let Some(active) = cx.active_window() else {
             return;
@@ -498,13 +560,19 @@ fn mac_app_menu(cx: &mut App) {
         });
     });
     cx.bind_keys([
+        KeyBinding::new("cmd-,", OpenSettings, None),
         KeyBinding::new("cmd-q", Quit, None),
         KeyBinding::new("cmd-h", Hide, None),
         KeyBinding::new("cmd-alt-h", HideOthers, None),
+        KeyBinding::new("ctrl-cmd-f", ToggleFullScreen, None),
+        KeyBinding::new("cmd-m", MinimizeWindow, None),
         KeyBinding::new("cmd-w", CloseWindow, None),
     ]);
     cx.set_menus([
         Menu::new(crate::branding::PRODUCT_NAME).items([
+            MenuItem::action("Settings…", OpenSettings),
+            MenuItem::action("Check for Updates…", CheckUpdates),
+            MenuItem::separator(),
             MenuItem::action(
                 format!("Hide {}", crate::branding::PRODUCT_NAME),
                 Hide,
@@ -517,7 +585,13 @@ fn mac_app_menu(cx: &mut App) {
                 Quit,
             ),
         ]),
-        Menu::new("Window").items([MenuItem::action("Close Window", CloseWindow)]),
+        Menu::new("View").items([MenuItem::action("Toggle Full Screen", ToggleFullScreen)]),
+        Menu::new("Window").items([
+            MenuItem::action("Minimize", MinimizeWindow),
+            MenuItem::action("Zoom", ZoomWindow),
+            MenuItem::separator(),
+            MenuItem::action("Close Window", CloseWindow),
+        ]),
     ]);
 }
 
@@ -684,7 +758,7 @@ fn run() -> Result<()> {
         .run(move |cx: &mut App| {
             #[cfg(target_os = "macos")]
             {
-                mac_app_menu(cx);
+                mac_app_menu(cx, mac_main_window.clone());
                 cx.on_keyboard_layout_change(|_| dc_hotkey::refresh_keyboard_layout())
                     .detach();
             }
