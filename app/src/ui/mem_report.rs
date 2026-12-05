@@ -58,11 +58,28 @@ impl Root {
     pub(crate) fn mem_report_rows(&self, cx: &App) -> Vec<Row> {
         let _ = cx;
         let mut rows = Vec::new();
+        // Decoded pictures holding their pixels; those only the sprite atlas holds count their number.
+        let decoded = super::image_cache::pixels_size();
+        rows.push(row("images.decoded", decoded, Accuracy::Exact));
         rows.push(row(
-            "images.decoded",
-            super::image_cache::size(),
-            Accuracy::Exact,
+            "images.in_atlas_only",
+            Size {
+                items: super::image_cache::size()
+                    .items
+                    .saturating_sub(decoded.items),
+                bytes: 0,
+            },
+            Accuracy::Count,
         ));
+        let refills = super::image_cache::refills();
+        for (name, items) in [
+            ("images.stand_ins", gpui::image_stand_ins() as usize),
+            ("images.refills_asked", refills.asked),
+            ("images.refills_untracked", refills.untracked),
+            ("images.refills_done", refills.done),
+        ] {
+            rows.push(row(name, Size { items, bytes: 0 }, Accuracy::Count));
+        }
         rows.push(row(
             "images.encoded",
             Size {

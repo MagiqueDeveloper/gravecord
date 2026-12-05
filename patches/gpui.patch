@@ -1,5 +1,5 @@
 diff --git a/crates/gpui/src/app.rs b/crates/gpui/src/app.rs
-index 75da2eb..b21824c 100644
+index 75da2eb..a2a5765 100644
 --- a/crates/gpui/src/app.rs
 +++ b/crates/gpui/src/app.rs
 @@ -983,6 +983,8 @@ pub struct App {
@@ -107,7 +107,28 @@ index 75da2eb..b21824c 100644
          self.platform.open_with_system(path)
      }
  
-@@ -3888,3 +3929,50 @@ mod test {
+@@ -3126,6 +3167,20 @@ impl App {
+         self.loading_assets.remove(&asset_id);
+     }
+ 
++    /// Replaces the result of an asset that finished loading, so later reads get `output`. A load still running, or
++    /// an asset not in the cache, is left alone. Whether it was replaced.
++    pub fn replace_loaded_asset<A: Asset>(
++        &mut self,
++        source: &A::Source,
++        output: A::Output,
++    ) -> bool {
++        let asset_id = (TypeId::of::<A>(), hash(source));
++        self.loading_assets
++            .get(&asset_id)
++            .and_then(|entry| entry.downcast_ref::<CachedLoad<A::Output>>())
++            .is_some_and(|entry| entry.replace_loaded(output))
++    }
++
+     /// Check whether an asset is present in GPUI's cache (loading or loaded),
+     /// without fetching it.
+     #[cfg(any(test, feature = "test-support"))]
+@@ -3888,3 +3943,50 @@ mod test {
          MissingGlyph::new(grapheme.into(), FallbackFontClass::Proportional)
      }
  }
@@ -158,8 +179,31 @@ index 75da2eb..b21824c 100644
 +    }
 +    true
 +}
+diff --git a/crates/gpui/src/asset_cache.rs b/crates/gpui/src/asset_cache.rs
+index 4c7bee1..aa3d3ef 100644
+--- a/crates/gpui/src/asset_cache.rs
++++ b/crates/gpui/src/asset_cache.rs
+@@ -55,6 +55,18 @@ impl<T: Clone + Send + 'static> CachedLoad<T> {
+         }
+     }
+ 
++    /// Replaces a finished load's result; a load still running is left alone. Whether it was replaced.
++    pub(crate) fn replace_loaded(&self, value: T) -> bool {
++        let mut state = self.state.borrow_mut();
++        match &mut *state {
++            CachedLoadState::Loading(_) => false,
++            CachedLoadState::Loaded(result) => {
++                *result = value;
++                true
++            }
++        }
++    }
++
+     pub(crate) fn use_by(&self, view: EntityId) -> Option<T> {
+         match &mut *self.state.borrow_mut() {
+             CachedLoadState::Loading(views) => {
 diff --git a/crates/gpui/src/assets.rs b/crates/gpui/src/assets.rs
-index cb8b47e..b0ab08d 100644
+index cb8b47e..f53b8ba 100644
 --- a/crates/gpui/src/assets.rs
 +++ b/crates/gpui/src/assets.rs
 @@ -37,6 +37,8 @@ pub struct ImageId(pub usize);
@@ -171,24 +215,73 @@ index cb8b47e..b0ab08d 100644
  }
  
  /// A cached and processed image, in BGRA format
-@@ -45,6 +47,8 @@ pub struct RenderImage {
+@@ -45,7 +47,12 @@ pub struct RenderImage {
      pub id: ImageId,
      /// The scale factor of this image on render.
      pub(crate) scale_factor: f32,
 +    /// The picture is replaced often (a video frame): it is drawn as it is, never as a scaled-down copy.
 +    pub(crate) transient: bool,
      data: SmallVec<[Frame; 1]>,
++    /// The size and delay of each frame, kept when the pixels were let go ([`Self::without_pixels`]); `None` while the
++    /// frames hold their pixels.
++    released: Option<SmallVec<[(u32, u32, Delay); 1]>>,
  }
  
-@@ -64,10 +68,18 @@ impl RenderImage {
+ impl PartialEq for RenderImage {
+@@ -64,10 +71,63 @@ impl RenderImage {
          Self {
              id: ImageId(NEXT_ID.fetch_add(1, SeqCst)),
              scale_factor: 1.0,
 +            transient: false,
              data: data.into(),
++            released: None,
          }
      }
  
++    /// The same picture (its id, sizes and delays) without its pixels, for once the sprite atlas holds every copy that
++    /// is drawn: a window draws it from its tiles; a size with no tile yet needs the pixels back
++    /// ([`Self::with_pixels_from`]), asked for through `take_images_wanting_pixels`.
++    pub fn without_pixels(&self) -> Self {
++        Self {
++            id: self.id,
++            scale_factor: self.scale_factor,
++            transient: self.transient,
++            data: SmallVec::new(),
++            released: Some(
++                (0..self.frame_count())
++                    .map(|frame| {
++                        let size = self.size(frame);
++                        (size.width.0 as u32, size.height.0 as u32, self.delay(frame))
++                    })
++                    .collect(),
++            ),
++        }
++    }
++
++    /// This picture (its id) with the pixels of `decoded`, a fresh decode of the same image: `None` when the frames
++    /// differ in number or size.
++    pub fn with_pixels_from(&self, decoded: RenderImage) -> Option<Self> {
++        let matches = decoded.frame_count() == self.frame_count()
++            && (0..self.frame_count()).all(|frame| decoded.size(frame) == self.size(frame));
++        matches.then(|| Self {
++            id: self.id,
++            scale_factor: self.scale_factor,
++            transient: self.transient,
++            data: decoded.data,
++            released: None,
++        })
++    }
++
++    /// Whether the picture is replaced often (see [`Self::transient`]).
++    pub fn is_transient(&self) -> bool {
++        self.transient
++    }
++
++    /// Whether the frames hold their pixels (see [`Self::without_pixels`]).
++    pub fn has_pixels(&self) -> bool {
++        self.released.is_none()
++    }
++
 +    /// Marks a picture that is replaced often, such as a video frame: a scaled-down copy of it would be made and
 +    /// thrown away every frame.
 +    pub fn transient(mut self) -> Self {
@@ -199,6 +292,82 @@ index cb8b47e..b0ab08d 100644
      /// Convert this image into a byte slice.
      pub fn as_bytes(&self, frame_index: usize) -> Option<&[u8]> {
          self.data
+@@ -77,6 +137,12 @@ impl RenderImage {
+ 
+     /// Get the size of this image, in pixels.
+     pub fn size(&self, frame_index: usize) -> Size<DevicePixels> {
++        if let Some(released) = &self.released {
++            return released
++                .get(frame_index)
++                .map(|(width, height, _)| size((*width as i32).into(), (*height as i32).into()))
++                .unwrap_or_default();
++        }
+         self.data
+             .get(frame_index)
+             .map(|frame| {
+@@ -94,6 +160,12 @@ impl RenderImage {
+ 
+     /// Get the delay of this frame from the previous
+     pub fn delay(&self, frame_index: usize) -> Delay {
++        if let Some(released) = &self.released {
++            return released
++                .get(frame_index)
++                .map(|(_, _, delay)| *delay)
++                .unwrap_or(Delay::from_numer_denom_ms(100, 1));
++        }
+         self.data
+             .get(frame_index)
+             .map(|frame| frame.delay())
+@@ -102,7 +174,10 @@ impl RenderImage {
+ 
+     /// Get the number of frames for this image.
+     pub fn frame_count(&self) -> usize {
+-        self.data.len()
++        match &self.released {
++            Some(released) => released.len(),
++            None => self.data.len(),
++        }
+     }
+ }
+ 
+@@ -130,4 +205,37 @@ mod tests {
+         assert_eq!(image.delay(0), Delay::from_numer_denom_ms(100, 1));
+         let _ = format!("{image:?}");
+     }
++
++    #[test]
++    fn a_picture_without_pixels_keeps_its_id_and_shape_and_takes_them_back() {
++        let frame = Frame::new(image::RgbaImage::from_pixel(
++            3,
++            2,
++            image::Rgba([1, 2, 3, 4]),
++        ));
++        let image = RenderImage::new(SmallVec::from_elem(frame, 1));
++        let hollow = image.without_pixels();
++        assert_eq!(hollow.id, image.id);
++        assert!(!hollow.has_pixels());
++        assert_eq!(hollow.frame_count(), 1);
++        assert_eq!(hollow.size(0), image.size(0));
++        assert_eq!(hollow.as_bytes(0), None);
++        let decoded = RenderImage::new(SmallVec::from_elem(
++            Frame::new(image::RgbaImage::from_pixel(
++                3,
++                2,
++                image::Rgba([1, 2, 3, 4]),
++            )),
++            1,
++        ));
++        let full = hollow.with_pixels_from(decoded).expect("same shape");
++        assert_eq!(full.id, image.id);
++        assert!(full.has_pixels());
++        assert_eq!(full.as_bytes(0), image.as_bytes(0));
++        let other = RenderImage::new(SmallVec::from_elem(
++            Frame::new(image::RgbaImage::from_pixel(4, 2, image::Rgba([0; 4]))),
++            1,
++        ));
++        assert!(hollow.with_pixels_from(other).is_none());
++    }
+ }
 diff --git a/crates/gpui/src/element.rs b/crates/gpui/src/element.rs
 index 8f980bd..f6040e9 100644
 --- a/crates/gpui/src/element.rs
@@ -474,10 +643,10 @@ index 9b34aa2..03e071e 100644
                  ((), element_state)
              },
 diff --git a/crates/gpui/src/elements/img.rs b/crates/gpui/src/elements/img.rs
-index a9878f4..3695099 100644
+index a9878f4..21a1012 100644
 --- a/crates/gpui/src/elements/img.rs
 +++ b/crates/gpui/src/elements/img.rs
-@@ -24,6 +24,37 @@ use thiserror::Error;
+@@ -24,6 +24,87 @@ use thiserror::Error;
  
  use super::{Stateful, StatefulInteractiveElement};
  
@@ -512,10 +681,60 @@ index a9878f4..3695099 100644
 +    })
 +}
 +
++thread_local! {
++    static WANTING_PIXELS: std::cell::RefCell<
++        collections::FxHashMap<crate::ImageId, collections::FxHashSet<crate::EntityId>>,
++    > = std::cell::RefCell::new(Default::default());
++}
++
++/// Records that `view` drew `id`, a picture without its pixels ([`RenderImage::without_pixels`]), at a size the sprite
++/// atlas has no tile for. Whether the picture was not asked for already.
++pub(crate) fn note_image_wanting_pixels(id: crate::ImageId, view: crate::EntityId) -> bool {
++    WANTING_PIXELS.with(|wanting| {
++        let mut wanting = wanting.borrow_mut();
++        let fresh = !wanting.contains_key(&id);
++        wanting.entry(id).or_default().insert(view);
++        fresh
++    })
++}
++
++thread_local! {
++    static STAND_INS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
++}
++
++/// Counts a picture without pixels drawn from another of its tiles.
++pub(crate) fn note_image_stand_in() {
++    STAND_INS.with(|count| count.set(count.get() + 1));
++}
++
++/// How many times a picture without pixels was drawn from another of its tiles.
++pub fn image_stand_ins() -> u64 {
++    STAND_INS.with(|count| count.get())
++}
++
++/// The pictures without pixels that a window drew at a size with no tile since the last call, each with the views that
++/// drew it: the application decodes them again, puts them back with [`replace_decoded_image`] and notifies those views
++/// (a cached view would otherwise keep showing the stand-in). Until then each is drawn from another of its tiles.
++pub fn take_images_wanting_pixels() -> Vec<(crate::ImageId, Vec<crate::EntityId>)> {
++    WANTING_PIXELS.with(|wanting| {
++        wanting
++            .borrow_mut()
++            .drain()
++            .map(|(id, views)| (id, views.into_iter().collect()))
++            .collect()
++    })
++}
++
++/// Replaces the decoded picture `img()` uses for `image`, once its decode finished: with the same picture without its
++/// pixels, or with them again. Whether it was replaced.
++pub fn replace_decoded_image(image: &Arc<Image>, data: Arc<RenderImage>, cx: &mut App) -> bool {
++    cx.replace_loaded_asset::<AssetLogger<ImageDecoder>>(image, Ok(data))
++}
++
  /// The delay before showing the loading state.
  pub const LOADING_DELAY: Duration = Duration::from_millis(200);
  
-@@ -483,6 +514,9 @@ impl Element for Img {
+@@ -483,6 +564,9 @@ impl Element for Img {
                      if data.frame_count() == 0 {
                          return;
                      }
@@ -2050,7 +2269,7 @@ index 3741851..0f6d669 100644
                      },
                  )
 diff --git a/crates/gpui/src/window.rs b/crates/gpui/src/window.rs
-index 4e2e1a7..0a7f4d9 100644
+index 4e2e1a7..088f09a 100644
 --- a/crates/gpui/src/window.rs
 +++ b/crates/gpui/src/window.rs
 @@ -8,8 +8,8 @@ use crate::subscription::SingleSubscriberSet;
@@ -3373,7 +3592,7 @@ index 4e2e1a7..0a7f4d9 100644
          let visible_bounds = bounds.intersect(&image_bounds);
          if visible_bounds.size.width <= Pixels::ZERO || visible_bounds.size.height <= Pixels::ZERO {
              return Ok(());
-@@ -5319,23 +6126,60 @@ impl Window {
+@@ -5319,23 +6126,78 @@ impl Window {
              return Ok(());
          }
  
@@ -3407,9 +3626,12 @@ index 4e2e1a7..0a7f4d9 100644
 -                            .expect("It's the caller's job to pass a valid frame index"),
 -                    ),
 -                )))
-+                let bytes = data
-+                    .as_bytes(frame_index)
-+                    .expect("It's the caller's job to pass a valid frame index");
+-            })?
+-            .expect("Callback above only returns Some");
++                // A picture without its pixels (or a frame index past its frames) builds no tile.
++                let Some(bytes) = data.as_bytes(frame_index) else {
++                    return Ok(None);
++                };
 +                let source = data.size(frame_index);
 +                if let Some((width, height)) = fit
 +                    && let Some(buffer) = image::RgbaImage::from_raw(
@@ -3435,13 +3657,30 @@ index 4e2e1a7..0a7f4d9 100644
 +                    )));
 +                }
 +                Ok(Some((source, Cow::Borrowed(bytes))))
-             })?
-             .expect("Callback above only returns Some");
++            })?;
 +        drop(atlas_timer);
++        let tile = match tile {
++            Some(tile) => tile,
++            None if data.has_pixels() => return Ok(()),
++            None => {
++                // The pixels were let go once the atlas held the sizes drawn so far. Until they are back, another
++                // tile of the picture stands in, scaled by the sampler. A scale transition asks too: it draws a new
++                // size every frame, and the pixels stay a while once back.
++                if crate::elements::note_image_wanting_pixels(data.id, self.current_view()) {
++                    // The application takes the request when the window is drawn again.
++                    self.on_next_frame(|window, _| window.refresh());
++                }
++                crate::elements::note_image_stand_in();
++                match self.any_image_tile(&data, frame_index) {
++                    Some(tile) => tile,
++                    None => return Ok(()),
++                }
++            }
++        };
  
          let visible_bounds_snapped = self.snap_bounds(visible_bounds);
  
-@@ -5411,7 +6255,7 @@ impl Window {
+@@ -5411,7 +6273,7 @@ impl Window {
  
          self.invalidator.debug_assert_paint();
  
@@ -3450,7 +3689,7 @@ index 4e2e1a7..0a7f4d9 100644
          let content_mask = self.snapped_content_mask();
          self.next_frame.scene.insert_primitive(PaintSurface {
              order: 0,
-@@ -5421,15 +6265,75 @@ impl Window {
+@@ -5421,15 +6283,93 @@ impl Window {
          });
      }
  
@@ -3504,6 +3743,24 @@ index 4e2e1a7..0a7f4d9 100644
 +        Some(fit)
 +    }
 +
++    /// A tile the atlas already holds for this frame of the picture, at its own size or at any scaled size.
++    fn any_image_tile(&mut self, data: &RenderImage, frame_index: usize) -> Option<AtlasTile> {
++        let fits = self.image_fits.get(&data.id).cloned().unwrap_or_default();
++        std::iter::once(None)
++            .chain(fits.into_iter().map(Some))
++            .find_map(|fit| {
++                let params = RenderImageParams {
++                    image_id: data.id,
++                    frame_index,
++                    fit,
++                };
++                self.sprite_atlas
++                    .get_or_insert_with(params.into(), &mut || Ok(None))
++                    .ok()
++                    .flatten()
++            })
++    }
++
      /// Removes an image from the sprite atlas.
      pub fn drop_image(&mut self, data: Arc<RenderImage>) -> Result<()> {
 +        let fits = self.image_fits.remove(&data.id).unwrap_or_default();
@@ -3526,7 +3783,7 @@ index 4e2e1a7..0a7f4d9 100644
          }
  
          Ok(())
-@@ -5444,6 +6348,7 @@ impl Window {
+@@ -5444,6 +6384,7 @@ impl Window {
                      &RenderImageParams {
                          image_id: data.id,
                          frame_index,
@@ -3534,7 +3791,7 @@ index 4e2e1a7..0a7f4d9 100644
                      }
                      .into(),
                  )
-@@ -5525,6 +6430,7 @@ impl Window {
+@@ -5525,6 +6466,7 @@ impl Window {
      pub fn layout_bounds(&mut self, layout_id: LayoutId) -> Bounds<Pixels> {
          self.invalidator.debug_assert_prepaint();
  
@@ -3542,7 +3799,7 @@ index 4e2e1a7..0a7f4d9 100644
          let scale_factor = self.scale_factor();
          let mut bounds = self
              .layout_engine
-@@ -5665,6 +6571,11 @@ impl Window {
+@@ -5665,6 +6607,11 @@ impl Window {
          }
      }
  
@@ -3554,7 +3811,7 @@ index 4e2e1a7..0a7f4d9 100644
      /// Notifies native text services that the focused component's selection changed.
      ///
      /// Text components should call this after application-driven selection changes,
-@@ -5864,6 +6775,7 @@ impl Window {
+@@ -5864,6 +6811,7 @@ impl Window {
      /// Dispatch a mouse, keyboard, or touch event on the window.
      #[profiling::function]
      pub fn dispatch_event(&mut self, event: PlatformInput, cx: &mut App) -> DispatchEventResult {
@@ -3562,7 +3819,7 @@ index 4e2e1a7..0a7f4d9 100644
          #[cfg(feature = "profiler")]
          self.window_profiler.begin_input(event.kind_name());
          let update_count_before = self.invalidator.update_count();
-@@ -6918,6 +7830,13 @@ impl Window {
+@@ -6918,6 +7866,13 @@ impl Window {
          self.platform_window.activate();
      }
  
@@ -3576,7 +3833,7 @@ index 4e2e1a7..0a7f4d9 100644
      /// Requests that the operating system draw attention to this window.
      pub fn request_attention(&self) {
          self.platform_window.request_attention();
-@@ -6925,14 +7844,31 @@ impl Window {
+@@ -6925,14 +7880,31 @@ impl Window {
  
      /// Minimize the current window at the platform level.
      pub fn minimize_window(&self) {
@@ -3608,7 +3865,7 @@ index 4e2e1a7..0a7f4d9 100644
      /// Toggle simple (borderless) fullscreen, where the window covers the entire
      /// screen including the menu bar and, on notched displays, the area around the
      /// notch. Unlike [`Window::toggle_fullscreen`], this does not move the window
-@@ -7157,6 +8093,21 @@ impl Window {
+@@ -7157,6 +8129,21 @@ impl Window {
          }
      }
  
@@ -3630,7 +3887,7 @@ index 4e2e1a7..0a7f4d9 100644
      /// Register a callback that can interrupt the closing of the current window based the returned boolean.
      /// If the callback returns false, the window won't be closed.
      pub fn on_window_should_close(
-@@ -8163,6 +9114,37 @@ fn with_element_arena_erased(callback: &mut dyn FnMut(&mut Arena)) -> Result<(),
+@@ -8163,6 +9150,37 @@ fn with_element_arena_erased(callback: &mut dyn FnMut(&mut Arena)) -> Result<(),
      }
  }
  
@@ -3668,7 +3925,7 @@ index 4e2e1a7..0a7f4d9 100644
  #[cfg(test)]
  mod tests {
      use std::{
-@@ -8184,6 +9166,20 @@ mod tests {
+@@ -8184,6 +9202,20 @@ mod tests {
          size,
      };
  
@@ -3689,7 +3946,7 @@ index 4e2e1a7..0a7f4d9 100644
      #[gpui::test]
      async fn test_focus_handle_release(cx: &mut TestAppContext) {
          let (handle, survivor) = cx.update(|cx| (cx.focus_handle(), cx.focus_handle()));
-@@ -10517,6 +11513,69 @@ mod tests {
+@@ -10517,6 +11549,69 @@ mod tests {
      }
  }
  
@@ -3759,7 +4016,7 @@ index 4e2e1a7..0a7f4d9 100644
  #[cfg(all(test, any(feature = "inspector", debug_assertions)))]
  mod inspector_tests {
      use super::*;
-@@ -10677,4 +11736,121 @@ mod inspector_tests {
+@@ -10677,4 +11772,121 @@ mod inspector_tests {
          })
          .expect("closed inspector has no bookkeeping and no style overrides");
      }

@@ -221,6 +221,11 @@ pub(crate) fn watch_pressure(
     if !enabled() {
         return;
     }
+    // A perf run on a busy machine can measure without the system's pressure: `GRAVECORD_PERF_LEGACY=pressure`.
+    #[cfg(feature = "capture")]
+    if crate::perf::legacy("pressure") {
+        return;
+    }
     static STARTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
     if STARTED.swap(true, std::sync::atomic::Ordering::Relaxed) {
         return;

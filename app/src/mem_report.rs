@@ -96,6 +96,8 @@ pub(crate) enum BlockKind {
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Block {
     pub committed: u64,
+    /// Of `committed`, the pages in the working set that are not shared: what the private working set counts.
+    pub resident: u64,
     /// The protections of its committed regions, combined (`PAGE_*` flags).
     pub protect: u32,
     pub kind: BlockKind,
@@ -142,6 +144,25 @@ pub(crate) struct Process {
     pub cpu_window_ms: u64,
     /// The largest loaded modules: file name and mapped size.
     pub modules: Vec<(String, u64)>,
+    /// The private working set by where its pages are: [`WsPart`] by part, then the modules whose written pages
+    /// count most, largest first.
+    pub ws_parts: [u64; 5],
+    /// Each process heap's committed and allocated bytes, the default (Rust) heap first.
+    pub heap_list: Vec<(u64, u64)>,
+    pub ws_modules: Vec<(String, u64)>,
+}
+
+/// Where a page of the private working set is, as [`Process::ws_parts`] orders them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum WsPart {
+    /// A written (copied) page of a loaded module.
+    Image = 0,
+    /// A private page of a mapped view.
+    Mapped,
+    Heap,
+    Stack,
+    /// Any other private allocation.
+    Other,
 }
 
 fn mib(bytes: u64) -> String {
@@ -202,6 +223,17 @@ pub(crate) fn render(
             .heap_committed
             .saturating_sub(process.heap_allocated))
     ));
+    if !process.heap_list.is_empty() {
+        let listed: Vec<String> = process
+            .heap_list
+            .iter()
+            .map(|(committed, allocated)| format!("{}/{}", mib(*allocated), mib(*committed)))
+            .collect();
+        out.push_str(&format!(
+            "heaps allocated/committed, the process heap first: {}\n",
+            listed.join(", ")
+        ));
+    }
     out.push_str(&format!(
         "address space (exact): images {}, mapped {}, private {}\n",
         mib(process.image),
@@ -228,11 +260,38 @@ pub(crate) fn render(
         mib(other.bytes as u64),
         other.items
     ));
+    if process.ws_parts.iter().any(|bytes| *bytes > 0) {
+        let [image, mapped, heap, stack, other] = process.ws_parts;
+        out.push_str(&format!(
+            "private working set by place (exact): module pages {}, mapped {}, heaps {}, thread stacks {}, other {}\n",
+            mib(image),
+            mib(mapped),
+            mib(heap),
+            mib(stack),
+            mib(other)
+        ));
+        let listed: Vec<String> = process
+            .ws_modules
+            .iter()
+            .map(|(name, bytes)| format!("{name} {}", mib(*bytes)))
+            .collect();
+        out.push_str(&format!(
+            "private working set in modules: {}\n",
+            listed.join(", ")
+        ));
+    }
     if !process.large_other.is_empty() {
         let listed: Vec<String> = process
             .large_other
             .iter()
-            .map(|block| format!("{} {}", mib(block.committed), protection(block.protect)))
+            .map(|block| {
+                format!(
+                    "{} {} ({} in the working set)",
+                    mib(block.committed),
+                    protection(block.protect),
+                    mib(block.resident)
+                )
+            })
             .collect();
         out.push_str(&format!(
             "other private allocations of 1 MiB or more: {}\n",
@@ -354,6 +413,7 @@ pub(crate) fn process() -> Process {
     // A heap's handle is the base of its first segment.
     let mut heap_bases: std::collections::HashSet<usize> =
         heaps.iter().map(|heap| heap.0 as usize).collect();
+    let default_heap_handle = unsafe { GetProcessHeap() }.ok();
     for heap in heaps {
         let mut summary = HEAP_SUMMARY {
             cb: std::mem::size_of::<HEAP_SUMMARY>() as u32,
@@ -362,6 +422,12 @@ pub(crate) fn process() -> Process {
         if unsafe { HeapSummary(*heap, 0, &mut summary) }.as_bool() {
             process.heap_committed += summary.cbCommitted as u64;
             process.heap_allocated += summary.cbAllocated as u64;
+            let entry = (summary.cbCommitted as u64, summary.cbAllocated as u64);
+            if Some(*heap) == default_heap_handle {
+                process.heap_list.insert(0, entry);
+            } else {
+                process.heap_list.push(entry);
+            }
         }
     }
     // The default heap (the Rust heap) is walked for its further segments and the large blocks it took straight from
@@ -389,6 +455,12 @@ pub(crate) fn process() -> Process {
     // Private committed bytes by allocation, so a few large blocks (graphics driver heaps, big buffers) show apart
     // from the many small ones.
     let mut private_blocks: std::collections::HashMap<usize, Block> = Default::default();
+    let mut regions: Vec<(
+        usize,
+        usize,
+        windows::Win32::System::Memory::PAGE_TYPE,
+        usize,
+    )> = Vec::with_capacity(8192);
     let mut address = 0usize;
     loop {
         let mut info = MEMORY_BASIC_INFORMATION::default();
@@ -403,6 +475,12 @@ pub(crate) fn process() -> Process {
             break;
         }
         if info.State == MEM_COMMIT {
+            regions.push((
+                info.BaseAddress as usize,
+                info.RegionSize,
+                info.Type,
+                info.AllocationBase as usize,
+            ));
             let size = info.RegionSize as u64;
             if info.Type == MEM_IMAGE {
                 process.image += size;
@@ -414,6 +492,7 @@ pub(crate) fn process() -> Process {
                     .entry(info.AllocationBase as usize)
                     .or_insert(Block {
                         committed: 0,
+                        resident: 0,
                         protect: 0,
                         kind: BlockKind::Other,
                     });
@@ -435,12 +514,55 @@ pub(crate) fn process() -> Process {
             block.kind = BlockKind::Heap;
         }
     }
+    let own = unsafe { GetCurrentProcessId() };
+    let modules = snapshot_modules(own);
+
+    // Which committed pages count in the private working set: in the working set and not shared.
+    let resident = private_resident(&regions);
+    let mut by_module: std::collections::HashMap<usize, u64> = Default::default();
+    for ((_, _, kind, alloc_base), bytes) in regions.iter().zip(resident) {
+        if bytes == 0 {
+            continue;
+        }
+        if *kind == MEM_IMAGE {
+            process.ws_parts[WsPart::Image as usize] += bytes;
+            let module = modules
+                .iter()
+                .position(|(_, base, size)| {
+                    *alloc_base >= *base && *alloc_base < base + *size as usize
+                })
+                .unwrap_or(usize::MAX);
+            *by_module.entry(module).or_default() += bytes;
+        } else if *kind == MEM_MAPPED {
+            process.ws_parts[WsPart::Mapped as usize] += bytes;
+        } else if let Some(block) = private_blocks.get_mut(alloc_base) {
+            block.resident += bytes;
+            let part = match block.kind {
+                BlockKind::Heap => WsPart::Heap,
+                BlockKind::Stack => WsPart::Stack,
+                BlockKind::Other => WsPart::Other,
+            };
+            process.ws_parts[part as usize] += bytes;
+        }
+    }
+    let mut ws_modules: Vec<(String, u64)> = by_module
+        .into_iter()
+        .map(|(index, bytes)| {
+            let name = modules
+                .get(index)
+                .map(|(name, _, _)| name.clone())
+                .unwrap_or_else(|| "?".to_string());
+            (name, bytes)
+        })
+        .collect();
+    ws_modules.sort_by_key(|(_, bytes)| std::cmp::Reverse(*bytes));
+    ws_modules.truncate(LISTED_MODULES);
+    process.ws_modules = ws_modules;
+
     process.private_by_size = by_size(private_blocks.values().map(|block| block.committed));
     process.private_by_kind = by_kind(private_blocks.values());
     process.large_other = large_other(private_blocks.values());
 
-    let own = unsafe { GetCurrentProcessId() };
-    let modules = snapshot_modules(own);
     let mut threads: Vec<(String, String, u32, u64)> = Vec::new();
     if let Ok(snapshot) = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0) } {
         let mut entry = THREADENTRY32 {
@@ -515,6 +637,65 @@ pub(crate) fn process() -> Process {
 #[cfg(windows)]
 fn filetime(time: &windows::Win32::Foundation::FILETIME) -> u64 {
     (u64::from(time.dwHighDateTime) << 32) | u64::from(time.dwLowDateTime)
+}
+
+/// For each committed region `(base, size, ..)`, the bytes of its pages that are in the working set and not shared
+/// (`QueryWorkingSetEx`: valid bit 0, shared bit 15).
+#[cfg(windows)]
+fn private_resident<T, U>(regions: &[(usize, usize, T, U)]) -> Vec<u64> {
+    use windows::Win32::System::ProcessStatus::QueryWorkingSetEx;
+    use windows::Win32::System::Threading::GetCurrentProcess;
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    struct Page {
+        address: usize,
+        attributes: usize,
+    }
+    const PAGE: usize = 4096;
+    const BATCH: usize = 1 << 16;
+    let mut out = vec![0u64; regions.len()];
+    let mut batch: Vec<(usize, Page)> = Vec::with_capacity(BATCH);
+    let flush = |batch: &mut Vec<(usize, Page)>, out: &mut Vec<u64>| {
+        if batch.is_empty() {
+            return;
+        }
+        let mut pages: Vec<Page> = batch.iter().map(|(_, page)| *page).collect();
+        let read = unsafe {
+            QueryWorkingSetEx(
+                GetCurrentProcess(),
+                pages.as_mut_ptr().cast(),
+                (pages.len() * std::mem::size_of::<Page>()) as u32,
+            )
+        };
+        if read.is_ok() {
+            for ((region, _), page) in batch.iter().zip(&pages) {
+                let valid = page.attributes & 1 != 0;
+                let shared = page.attributes & (1 << 15) != 0;
+                if valid && !shared {
+                    out[*region] += PAGE as u64;
+                }
+            }
+        }
+        batch.clear();
+    };
+    for (index, (base, size, _, _)) in regions.iter().enumerate() {
+        let mut address = *base;
+        while address < base + size {
+            batch.push((
+                index,
+                Page {
+                    address,
+                    attributes: 0,
+                },
+            ));
+            if batch.len() == BATCH {
+                flush(&mut batch, &mut out);
+            }
+            address += PAGE;
+        }
+    }
+    flush(&mut batch, &mut out);
+    out
 }
 
 /// The loaded modules: file name, base and size.
@@ -696,6 +877,7 @@ mod tests {
     fn only_large_allocations_outside_heaps_and_stacks_are_listed() {
         let block = |mib: u64, kind| Block {
             committed: mib << 20,
+            resident: 0,
             protect: 0x04,
             kind,
         };
@@ -706,6 +888,7 @@ mod tests {
             block(2, BlockKind::Stack),
             Block {
                 committed: 4096,
+                resident: 0,
                 protect: 0x04,
                 kind: BlockKind::Other,
             },
@@ -747,6 +930,7 @@ mod tests {
             heap_allocated: 100 << 20,
             large_other: vec![Block {
                 committed: 12 << 20,
+                resident: 3 << 20,
                 protect: 0x404,
                 kind: BlockKind::Other,
             }],
@@ -764,7 +948,7 @@ mod tests {
         assert!(text.contains("periodic, 61 s after start, window unfocused"));
         assert!(text.contains("images.decoded"));
         assert!(text.contains("(exact)"));
-        assert!(text.contains("12.0 MiB rw+writecombine"));
+        assert!(text.contains("12.0 MiB rw+writecombine (3.0 MiB in the working set)"));
         assert!(text.contains("heap allocated but not counted: 60.0 MiB"));
         assert!(text.contains("private outside the heaps: 180.0 MiB"));
     }
