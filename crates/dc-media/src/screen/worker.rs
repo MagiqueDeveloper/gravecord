@@ -61,9 +61,6 @@ struct State {
     preview_taken: AtomicU64,
     /// When the pacing gate takes the next frame.
     cadence: Cadence,
-    /// A frame is waiting for the encoder.
-    #[cfg(any(windows, target_os = "linux"))]
-    pending: AtomicBool,
     #[cfg(target_os = "macos")]
     frames: ScreenFrames,
     /// The network side is behind: frames are skipped before they are encoded, never after.
@@ -221,8 +218,6 @@ impl Worker {
             local: Mutex::new(None),
             preview_taken: AtomicU64::new(0),
             cadence: Cadence::new(settings.fps),
-            #[cfg(any(windows, target_os = "linux"))]
-            pending: AtomicBool::new(false),
             #[cfg(target_os = "macos")]
             frames: ScreenFrames::default(),
             held: AtomicBool::new(false),
@@ -567,33 +562,30 @@ fn run(
     let _unthrottled = crate::throttle::Guard::acquire();
     #[cfg(any(windows, target_os = "linux"))]
     let (frames_send, frames) = mpsc::sync_channel::<Frame>(1);
+    #[cfg(any(windows, target_os = "linux"))]
+    let handoff = Arc::new(Handoff::default());
     let gate = state.clone();
     let want = move || {
-        if gate.stop.load(Ordering::Acquire) {
+        if gate.stop.load(Ordering::Acquire) || gate.held.load(Ordering::Acquire) {
             return false;
         }
         let paced = || gate.cadence.admit(micros(gate.origin).max(1));
         let held = gate.held.load(Ordering::Acquire);
         #[cfg(any(windows, target_os = "linux"))]
-        return !held && !gate.pending.load(Ordering::Acquire) && paced();
+        return paced();
         #[cfg(target_os = "macos")]
         return gate.frames.wants_frame(held, paced);
     };
     let delivered = state.clone();
+    #[cfg(any(windows, target_os = "linux"))]
+    let newer = handoff.clone();
     let deliver = move |frame: Frame| {
         delivered.captured.fetch_add(1, Ordering::AcqRel);
         if frame.hdr {
             delivered.hdr_frames.fetch_add(1, Ordering::AcqRel);
         }
         #[cfg(any(windows, target_os = "linux"))]
-        {
-            #[cfg(any(windows, target_os = "linux"))]
-            delivered.pending.store(true, Ordering::Release);
-            if frames_send.try_send(frame).is_err() {
-                #[cfg(any(windows, target_os = "linux"))]
-                delivered.pending.store(false, Ordering::Release);
-            }
-        }
+        newer.deliver(frame, &frames_send);
         #[cfg(target_os = "macos")]
         delivered.frames.show(frame);
     };
@@ -679,8 +671,8 @@ fn run(
         };
         #[cfg(any(windows, target_os = "linux"))]
         let fresh = match frames.recv_timeout(timeout) {
-            Ok(frame) => Some(frame),
-            Err(mpsc::RecvTimeoutError::Timeout) => None,
+            Ok(frame) => Some(handoff.newer().unwrap_or(frame)),
+            Err(mpsc::RecvTimeoutError::Timeout) => handoff.newer(),
             Err(mpsc::RecvTimeoutError::Disconnected) => break,
         };
         #[cfg(target_os = "macos")]
@@ -713,7 +705,6 @@ fn run(
                 keyframe_wait = None;
                 #[cfg(any(windows, target_os = "linux"))]
                 {
-                    state.pending.store(false, Ordering::Release);
                     last_fresh = Instant::now();
                     stale_taken = 0;
                 }
@@ -1170,6 +1161,35 @@ fn publish_local(sink: &LocalSink, width: u32, height: u32, chroma: Chroma, plan
     });
 }
 
+/// Pictures from the capture thread to the encoder. The channel holds one; a picture that arrives while it is full
+/// waits here in place of any older one, so the encoder takes the newest. Screen capture only delivers changes: a
+/// change skipped because the encoder was busy would otherwise leave viewers with the picture before it for as long
+/// as the screen stays still.
+struct Handoff<T> {
+    newest: Mutex<Option<T>>,
+}
+
+impl<T> Default for Handoff<T> {
+    fn default() -> Self {
+        Self {
+            newest: Mutex::new(None),
+        }
+    }
+}
+
+impl<T> Handoff<T> {
+    fn deliver(&self, frame: T, channel: &mpsc::SyncSender<T>) {
+        if let Err(mpsc::TrySendError::Full(frame)) = channel.try_send(frame) {
+            *self.newest.lock().unwrap_or_else(|e| e.into_inner()) = Some(frame);
+        }
+    }
+
+    /// The picture that came while the channel was full, if any.
+    fn newer(&self) -> Option<T> {
+        self.newest.lock().unwrap_or_else(|e| e.into_inner()).take()
+    }
+}
+
 /// The sender's congestion window drops one fresh picture in `every`, as libwebrtc's `VideoStreamEncoder::OnFrame` does
 /// with `cwnd_frame_counter_++ % cwnd_frame_drop_interval_ == 0`. A dropped picture is still read back and kept as the
 /// last one: a capturer that only delivers changes sends nothing more on a still screen, so the change that was
@@ -1202,6 +1222,32 @@ impl WindowDrop {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_picture_that_comes_while_the_encoder_is_busy_replaces_the_waiting_one() {
+        let (send, receive) = mpsc::sync_channel::<u32>(1);
+        let handoff = Handoff::default();
+        handoff.deliver(1, &send);
+        // The encoder is busy: the channel is full, and later changes wait, the newest last.
+        handoff.deliver(2, &send);
+        handoff.deliver(3, &send);
+        let taken = receive
+            .try_recv()
+            .ok()
+            .map(|older| handoff.newer().unwrap_or(older));
+        assert_eq!(
+            taken,
+            Some(3),
+            "the newest change is encoded, not the first"
+        );
+        assert_eq!(handoff.newer(), None);
+        assert!(receive.try_recv().is_err());
+        // A change that lands in the slot just after the encoder took the channel's is found on its next wait.
+        handoff.deliver(4, &send);
+        handoff.deliver(5, &send);
+        assert_eq!(receive.try_recv().ok(), Some(4));
+        assert_eq!(handoff.newer(), Some(5));
+    }
+
     #[test]
     fn a_change_dropped_by_the_congestion_window_goes_out_once_the_screen_is_still() {
         let interval = Duration::from_millis(16);
