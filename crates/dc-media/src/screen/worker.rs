@@ -566,13 +566,13 @@ fn run(
     let handoff = Arc::new(Handoff::default());
     let gate = state.clone();
     let want = move || {
-        if gate.stop.load(Ordering::Acquire) || gate.held.load(Ordering::Acquire) {
+        if gate.stop.load(Ordering::Acquire) {
             return false;
         }
-        let paced = || gate.cadence.admit(micros(gate.origin).max(1));
         let held = gate.held.load(Ordering::Acquire);
+        let paced = || gate.cadence.admit(micros(gate.origin).max(1));
         #[cfg(any(windows, target_os = "linux"))]
-        return paced();
+        return !held && paced();
         #[cfg(target_os = "macos")]
         return gate.frames.wants_frame(held, paced);
     };
@@ -703,9 +703,9 @@ fn run(
             Some(frame) => {
                 // Allow the capture thread to read back the next cadence-admitted frame in parallel with YUV/encode.
                 keyframe_wait = None;
+                last_fresh = Instant::now();
                 #[cfg(any(windows, target_os = "linux"))]
                 {
-                    last_fresh = Instant::now();
                     stale_taken = 0;
                 }
                 last_frame = Some(frame);

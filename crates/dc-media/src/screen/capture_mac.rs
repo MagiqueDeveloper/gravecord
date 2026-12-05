@@ -26,6 +26,7 @@ unsafe extern "C" {
         permission_denied: *mut bool,
     ) -> bool;
     fn gc_screen_window_dimensions(id: u32, width: *mut u32, height: *mut u32) -> bool;
+    fn gc_screen_window_exists(id: u32) -> bool;
     fn gc_screen_thumbnail(
         id: u32,
         window: bool,
@@ -330,6 +331,8 @@ extern "C" fn concealed(context: *mut c_void) {
 
 pub(super) struct Capture {
     native: NonNull<c_void>,
+    window_id: Option<u32>,
+    last_alive_check: Mutex<Instant>,
     _callbacks: Box<Callbacks>,
 }
 
@@ -337,9 +340,21 @@ impl Capture {
     /// macOS delivers capture events on its own queue; there is no window message queue to pump.
     pub(super) fn pump_events(&self) {}
 
-    /// A closed window or display is reported through the `closed` callback, which stops the worker.
+    /// Periodically verifies a shared window still exists in case ScreenCaptureKit does not fire `didStopWithError:`.
     pub(super) fn is_source_alive(&self) -> bool {
-        true
+        let Some(window_id) = self.window_id else {
+            return true;
+        };
+        let mut last = self
+            .last_alive_check
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        if last.elapsed() < std::time::Duration::from_millis(500) {
+            return true;
+        }
+        *last = Instant::now();
+        // SAFETY: Pure read-only CoreGraphics window list query.
+        unsafe { gc_screen_window_exists(window_id) }
     }
 
     pub(super) fn start(
@@ -390,6 +405,8 @@ impl Capture {
         Ok((
             Self {
                 native,
+                window_id: window.then_some(id),
+                last_alive_check: Mutex::new(Instant::now()),
                 _callbacks: callbacks,
             },
             audio_failed,

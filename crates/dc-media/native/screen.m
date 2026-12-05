@@ -16,19 +16,11 @@ static void gc_permission_error(bool *permission_denied, NSError *error) {
 }
 
 static SCShareableContent *gc_content(char *error, size_t capacity, bool *permission_denied) {
-    if (!CGPreflightScreenCaptureAccess() && !CGRequestScreenCaptureAccess()) {
-        if (permission_denied) {
-            *permission_denied = true;
-        }
-        gc_error(error, capacity,
-                 @"Allow Gravecord in System Settings > Privacy & Security > Screen & System Audio Recording");
-        return nil;
-    }
     dispatch_semaphore_t done = dispatch_semaphore_create(0);
     __block SCShareableContent *content = nil;
     __block NSError *failure = nil;
     [SCShareableContent getShareableContentExcludingDesktopWindows:YES
-                                              onScreenWindowsOnly:YES
+                                              onScreenWindowsOnly:NO
                                                 completionHandler:^(SCShareableContent *result, NSError *err) {
         content = result;
         failure = err;
@@ -40,7 +32,12 @@ static SCShareableContent *gc_content(char *error, size_t capacity, bool *permis
     }
     if (!content) {
         gc_permission_error(permission_denied, failure);
-        gc_error(error, capacity, failure.localizedDescription ?: @"Could not list shareable screens");
+        if (permission_denied && *permission_denied) {
+            gc_error(error, capacity,
+                     @"Allow gravecord in System Settings > Privacy & Security > Screen & System Audio Recording");
+        } else {
+            gc_error(error, capacity, failure.localizedDescription ?: @"Could not list shareable screens");
+        }
     }
     return content;
 }
@@ -68,8 +65,44 @@ static SCContentFilter *gc_filter(SCShareableContent *content, uint32_t id, bool
 
 static CGSize gc_pixel_size(SCContentFilter *filter) {
     CGSize size = filter.contentRect.size;
-    return CGSizeMake(round(size.width * filter.pointPixelScale),
-                      round(size.height * filter.pointPixelScale));
+    double scale = filter.pointPixelScale > 0 ? filter.pointPixelScale : 1.0;
+    return CGSizeMake(round(size.width * scale), round(size.height * scale));
+}
+
+static size_t gc_even_dim(double value) {
+    size_t rounded = (size_t)llround(fmax(2.0, value));
+    return rounded > 2 ? (rounded & ~(size_t)1) : 2;
+}
+
+static void gc_fit_size(CGSize source, uint32_t max_width, uint32_t max_height,
+                        size_t *out_width, size_t *out_height) {
+    double sw = fmax(source.width, 2.0);
+    double sh = fmax(source.height, 2.0);
+    double scale = fmin(1.0, fmin((double)max_width / sw, (double)max_height / sh));
+    *out_width = gc_even_dim(sw * scale);
+    *out_height = gc_even_dim(sh * scale);
+}
+
+static bool gc_is_system_chrome(SCWindow *window) {
+    NSString *bundle = window.owningApplication.bundleIdentifier;
+    if (!bundle) {
+        return false;
+    }
+    return [bundle isEqualToString:@"com.apple.dock"] ||
+           [bundle isEqualToString:@"com.apple.WindowManager"] ||
+           [bundle isEqualToString:@"com.apple.controlcenter"] ||
+           [bundle isEqualToString:@"com.apple.notificationcenterui"] ||
+           [bundle isEqualToString:@"com.apple.systemuiserver"];
+}
+
+bool gc_screen_window_dimensions(uint32_t source_id, uint32_t *width, uint32_t *height);
+
+bool gc_screen_window_exists(uint32_t source_id) {
+    @autoreleasepool {
+        NSArray<NSDictionary *> *windows = CFBridgingRelease(
+            CGWindowListCopyWindowInfo(kCGWindowListOptionIncludingWindow, source_id));
+        return windows.count > 0;
+    }
 }
 
 bool gc_screen_sources(GCScreenSource emit, void *context, char *error, size_t error_len, bool *permission_denied) {
@@ -85,6 +118,15 @@ bool gc_screen_sources(GCScreenSource emit, void *context, char *error, size_t e
             CGDisplayModeRef mode = CGDisplayCopyDisplayMode(display.displayID);
             SCContentFilter *filter = [[SCContentFilter alloc] initWithDisplay:display excludingWindows:@[]];
             CGSize size = gc_pixel_size(filter);
+            if (size.width < 2 || size.height < 2) {
+                if (mode) {
+                    size = CGSizeMake((double)CGDisplayModeGetPixelWidth(mode),
+                                      (double)CGDisplayModeGetPixelHeight(mode));
+                }
+                if (size.width < 2 || size.height < 2) {
+                    size = CGSizeMake((double)display.width, (double)display.height);
+                }
+            }
             double refresh = mode ? CGDisplayModeGetRefreshRate(mode) : 0;
             if (mode) {
                 CGDisplayModeRelease(mode);
@@ -94,7 +136,7 @@ bool gc_screen_sources(GCScreenSource emit, void *context, char *error, size_t e
         }
         for (SCWindow *window in content.windows) {
             pid_t pid = window.owningApplication.processID;
-            if (window.windowLayer != 0 || pid <= 0 || pid == getpid() || !window.isOnScreen) {
+            if (window.windowLayer != 0 || pid <= 0 || pid == getpid() || gc_is_system_chrome(window)) {
                 continue;
             }
             NSString *name = window.title.length > 0 ? window.title : window.owningApplication.applicationName;
@@ -102,6 +144,17 @@ bool gc_screen_sources(GCScreenSource emit, void *context, char *error, size_t e
                 continue;
             }
             CGSize size = gc_pixel_size(gc_window_filter(window));
+            if (size.width < 2 || size.height < 2) {
+                uint32_t w = 0, h = 0;
+                if (gc_screen_window_dimensions(window.windowID, &w, &h)) {
+                    size = CGSizeMake(w, h);
+                } else {
+                    size = window.frame.size;
+                }
+            }
+            if (size.width < 64 || size.height < 64) {
+                continue;
+            }
             emit(context, window.windowID, true, name.UTF8String,
                  (uint32_t)size.width, (uint32_t)size.height, 0, (uint32_t)pid);
         }
@@ -152,26 +205,39 @@ bool gc_screen_window_dimensions(uint32_t source_id, uint32_t *width, uint32_t *
     }
 }
 
-static SCStreamConfiguration *gc_configuration(
-    SCContentFilter *filter, uint32_t width, uint32_t height, bool cursor, bool audio
+static SCStreamConfiguration *gc_configuration_for_size(
+    CGSize source_size, uint32_t max_width, uint32_t max_height, bool is_window, bool cursor, bool audio
 ) {
-    CGSize size = gc_pixel_size(filter);
-    double scale = fmin(1, fmin(width / fmax(size.width, 1), height / fmax(size.height, 1)));
+    size_t target_w = 2;
+    size_t target_h = 2;
+    gc_fit_size(source_size, max_width, max_height, &target_w, &target_h);
     SCStreamConfiguration *config = [SCStreamConfiguration new];
-    config.width = MAX(2, (size_t)round(size.width * scale));
-    config.height = MAX(2, (size_t)round(size.height * scale));
+    config.width = target_w;
+    config.height = target_h;
     config.pixelFormat = kCVPixelFormatType_32BGRA;
     config.showsCursor = cursor;
-    config.scalesToFit = NO;
+    config.scalesToFit = YES;
     config.preservesAspectRatio = YES;
-    config.ignoreShadowsSingleWindow = YES;
-    config.ignoreGlobalClipSingleWindow = YES;
+    if (is_window) {
+        config.ignoreShadowsSingleWindow = YES;
+        config.ignoreGlobalClipSingleWindow = YES;
+    }
     config.shouldBeOpaque = YES;
     config.capturesAudio = audio;
     config.excludesCurrentProcessAudio = YES;
     config.sampleRate = 48000;
     config.channelCount = 2;
     return config;
+}
+
+static SCStreamConfiguration *gc_configuration(
+    SCContentFilter *filter, uint32_t width, uint32_t height, bool is_window, bool cursor, bool audio
+) {
+    CGSize size = gc_pixel_size(filter);
+    if (size.width < 2 || size.height < 2) {
+        size = CGSizeMake(width, height);
+    }
+    return gc_configuration_for_size(size, width, height, is_window, cursor, audio);
 }
 
 bool gc_screen_thumbnail(uint32_t source_id, bool window, uint32_t width, uint32_t height,
@@ -191,7 +257,7 @@ bool gc_screen_thumbnail(uint32_t source_id, bool window, uint32_t width, uint32
         // The completion block owns any sample even if it runs after the wait has timed out.
         __block id retainedSample = nil;
         [SCScreenshotManager captureSampleBufferWithFilter:filter
-                                            configuration:gc_configuration(filter, width, height, false, false)
+                                            configuration:gc_configuration(filter, width, height, window, false, false)
                                           completionHandler:^(CMSampleBufferRef result, NSError *err) {
             if (result) {
                 retainedSample = CFBridgingRelease(CFRetain(result));
@@ -214,6 +280,15 @@ bool gc_screen_thumbnail(uint32_t source_id, bool window, uint32_t width, uint32
 @interface GCScreen : NSObject <SCStreamOutput, SCStreamDelegate>
 @property(nonatomic, strong) SCStream *stream;
 @property(nonatomic, strong) dispatch_queue_t queue;
+@property(nonatomic) bool isWindow;
+@property(nonatomic) uint32_t maxWidth;
+@property(nonatomic) uint32_t maxHeight;
+@property(nonatomic) uint32_t fps;
+@property(nonatomic) bool cursor;
+@property(nonatomic) bool capturesAudio;
+@property(nonatomic) size_t configuredWidth;
+@property(nonatomic) size_t configuredHeight;
+@property(nonatomic) bool updatingConfig;
 @property(nonatomic) GCWantFrame wantFrame;
 @property(nonatomic) GCVideoFrame frame;
 @property(nonatomic) GCAudioFrame audio;
@@ -289,10 +364,42 @@ static void gc_audio(CMSampleBufferRef sample, GCAudioFrame callback, void *cont
             self.concealed(self.context);
             return;
         case SCFrameStatusComplete:
-        case SCFrameStatusStarted:
             break;
         default:
             return;
+    }
+    if (self.isWindow && !self.updatingConfig && self.stream) {
+        NSDictionary *rectDict = metadata[SCStreamFrameInfoContentRect];
+        CGRect contentRect;
+        if (rectDict &&
+            CGRectMakeWithDictionaryRepresentation((__bridge CFDictionaryRef)rectDict, &contentRect) &&
+            contentRect.size.width >= 2 && contentRect.size.height >= 2) {
+            NSNumber *scaleNum = metadata[SCStreamFrameInfoScaleFactor];
+            double scale = (scaleNum && scaleNum.doubleValue > 0) ? scaleNum.doubleValue : 1.0;
+            CGSize source = CGSizeMake(round(contentRect.size.width * scale),
+                                       round(contentRect.size.height * scale));
+            size_t nextW = 2;
+            size_t nextH = 2;
+            gc_fit_size(source, self.maxWidth, self.maxHeight, &nextW, &nextH);
+            if (nextW != self.configuredWidth || nextH != self.configuredHeight) {
+                self.updatingConfig = YES;
+                self.configuredWidth = nextW;
+                self.configuredHeight = nextH;
+                SCStreamConfiguration *updated = gc_configuration_for_size(
+                    source, self.maxWidth, self.maxHeight, self.isWindow, self.cursor, self.capturesAudio);
+                updated.queueDepth = 3;
+                updated.minimumFrameInterval = CMTimeMake(1, self.fps);
+                [self.stream updateConfiguration:updated completionHandler:^(NSError *err) {
+                    (void)err;
+                    dispatch_async(self.queue, ^{
+                        self.updatingConfig = NO;
+                    });
+                }];
+            }
+        }
+    }
+    if (!CMSampleBufferGetImageBuffer(sample)) {
+        return;
     }
     if (self.wantFrame(self.context)) {
         gc_video(sample, self.frame, self.context);
@@ -322,11 +429,21 @@ static void gc_disable_callbacks(GCScreen *capture) {
 }
 
 static GCScreen *gc_start_stream(SCContentFilter *filter, SCStreamConfiguration *config,
+                                 bool is_window, uint32_t max_width, uint32_t max_height,
+                                 uint32_t fps, bool cursor,
                                  GCWantFrame want, GCVideoFrame frame, GCAudioFrame audio,
                                  GCScreenConcealed concealed,
                                  void *context, char *error, size_t error_len, bool *permission_denied) {
     GCScreen *capture = [GCScreen new];
     capture.queue = dispatch_queue_create("gravecord.media.screen", DISPATCH_QUEUE_SERIAL);
+    capture.isWindow = is_window;
+    capture.maxWidth = max_width;
+    capture.maxHeight = max_height;
+    capture.fps = fps;
+    capture.cursor = cursor;
+    capture.capturesAudio = audio != NULL;
+    capture.configuredWidth = config.width;
+    capture.configuredHeight = config.height;
     capture.wantFrame = want;
     capture.frame = frame;
     capture.audio = audio;
@@ -379,18 +496,19 @@ void *gc_screen_start(uint32_t id, bool window, uint32_t width, uint32_t height,
             gc_error(error, error_len, @"The selected screen or window is no longer available");
             return NULL;
         }
-        SCStreamConfiguration *config = gc_configuration(filter, width, height, cursor, audio != NULL);
+        SCStreamConfiguration *config = gc_configuration(filter, width, height, window, cursor, audio != NULL);
         config.queueDepth = 3;
         config.minimumFrameInterval = CMTimeMake(1, fps);
         // Set the delegate's close callback only after startup succeeds. A failed audio attempt must
         // not mark the Rust worker as closed while its video-only fallback is opening.
-        GCScreen *capture = gc_start_stream(filter, config, want, frame, audio, concealed, context,
-                                             error, error_len, permission_denied);
-        if (!capture && audio) {
+        GCScreen *capture = gc_start_stream(filter, config, window, width, height, fps, cursor,
+                                            want, frame, audio, concealed, context,
+                                            error, error_len, permission_denied);
+        if (!capture && audio && (!permission_denied || !*permission_denied)) {
             *audio_failed = true;
-            *permission_denied = false;
             config.capturesAudio = NO;
-            capture = gc_start_stream(filter, config, want, frame, NULL, concealed, context,
+            capture = gc_start_stream(filter, config, window, width, height, fps, cursor,
+                                      want, frame, NULL, concealed, context,
                                       error, error_len, permission_denied);
         }
         if (!capture) {
