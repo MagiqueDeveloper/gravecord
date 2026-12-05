@@ -98,6 +98,16 @@ fn profile_store_identifier(data_dir: &Path) -> [u8; 16] {
     *Uuid::new_v5(&WEBKIT_STORE_NAMESPACE, data_dir.as_os_str().as_bytes()).as_bytes()
 }
 
+fn ipc_uri_matches(actual: &str, expected: &str) -> bool {
+    fn normalize(uri: &str) -> &str {
+        uri.split(['?', '#'])
+            .next()
+            .unwrap_or(uri)
+            .trim_end_matches('/')
+    }
+    normalize(actual) == normalize(expected)
+}
+
 pub(super) fn start(
     window: &impl HasWindowHandle,
     data_dir: &Path,
@@ -119,6 +129,7 @@ pub(super) fn start(
         return Err(Error::NoHandle);
     }
     let clip = ClipView(NSView::initWithFrame(mtm.alloc(), NSRect::default()));
+    clip.0.setWantsLayer(true);
     clip.0.setClipsToBounds(true);
     clip.0.setAutoresizesSubviews(false);
     clip.0.setHidden(true);
@@ -186,7 +197,8 @@ pub(super) fn start(
         let ipc_url = ipc_url.clone();
         let ipc = sender.clone();
         builder = builder.with_ipc_handler(move |request| {
-            if request.uri() == ipc_url.as_str()
+            let uri = request.uri().to_string();
+            if ipc_uri_matches(&uri, &ipc_url)
                 && let Some(event) = relay_event(request.body())
             {
                 let _ = ipc.send(event);
@@ -339,7 +351,11 @@ impl Surface {
                 shown.screen = layout.window;
                 shown.view = layout.view;
                 // AppKit automatically hides the view with its parent window.
+                let was_hidden = clip.isHidden();
                 clip.setHidden(false);
+                if was_hidden {
+                    native.setNeedsDisplay(true);
+                }
             } else {
                 self.hide();
             }
