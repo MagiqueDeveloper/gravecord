@@ -1,4 +1,5 @@
 #import "apple_media.h"
+#import <AppKit/AppKit.h>
 #import <AudioToolbox/AudioToolbox.h>
 #import <CoreGraphics/CoreGraphics.h>
 #import <ScreenCaptureKit/ScreenCaptureKit.h>
@@ -83,16 +84,9 @@ static void gc_fit_size(CGSize source, uint32_t max_width, uint32_t max_height,
     *out_height = gc_even_dim(sh * scale);
 }
 
-static bool gc_is_system_chrome(SCWindow *window) {
-    NSString *bundle = window.owningApplication.bundleIdentifier;
-    if (!bundle) {
-        return false;
-    }
-    return [bundle isEqualToString:@"com.apple.dock"] ||
-           [bundle isEqualToString:@"com.apple.WindowManager"] ||
-           [bundle isEqualToString:@"com.apple.controlcenter"] ||
-           [bundle isEqualToString:@"com.apple.notificationcenterui"] ||
-           [bundle isEqualToString:@"com.apple.systemuiserver"];
+static bool gc_is_regular_app(pid_t pid) {
+    NSRunningApplication *app = [NSRunningApplication runningApplicationWithProcessIdentifier:pid];
+    return app && app.activationPolicy == NSApplicationActivationPolicyRegular;
 }
 
 bool gc_screen_window_dimensions(uint32_t source_id, uint32_t *width, uint32_t *height);
@@ -136,7 +130,10 @@ bool gc_screen_sources(GCScreenSource emit, void *context, char *error, size_t e
         }
         for (SCWindow *window in content.windows) {
             pid_t pid = window.owningApplication.processID;
-            if (window.windowLayer != 0 || pid <= 0 || pid == getpid() || gc_is_system_chrome(window)) {
+            if (window.windowLayer != 0 || pid <= 0 || pid == getpid() || !gc_is_regular_app(pid)) {
+                continue;
+            }
+            if (!window.isOnScreen && window.title.length == 0) {
                 continue;
             }
             NSString *name = window.title.length > 0 ? window.title : window.owningApplication.applicationName;
@@ -152,7 +149,7 @@ bool gc_screen_sources(GCScreenSource emit, void *context, char *error, size_t e
                     size = window.frame.size;
                 }
             }
-            if (size.width < 64 || size.height < 64) {
+            if (size.width < 100 || size.height < 100) {
                 continue;
             }
             emit(context, window.windowID, true, name.UTF8String,

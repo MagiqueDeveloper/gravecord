@@ -48,6 +48,7 @@ fn main() {
     println!("cargo:rustc-link-lib=static=gravecord_apple_media");
     println!("cargo:rustc-link-lib=objc");
     for framework in [
+        "AppKit",
         "AVFoundation",
         "CoreGraphics",
         "CoreMedia",
