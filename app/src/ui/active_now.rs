@@ -1063,7 +1063,7 @@ impl Root {
             )
         };
         let time_line = (rich && !music && activity.value["timestamps"].is_object())
-            .then(|| super::live_activity::elapsed(&activity.value, now() as i64))
+            .then(|| super::live_activity::play_time(&activity.value, now() as i64))
             .flatten();
         let art = super::live_activity::asset_url(&activity.value, "large_image").and_then(|url| {
             self.want_image(url.clone(), url.clone(), cx);

@@ -311,6 +311,15 @@ impl Root {
     }
 
     /// Opens the instant invite modal for a specific channel & target (module 520006 / 137811).
+    /// An event's invite open while the events dialog is: it draws over that dialog.
+    pub(super) fn invite_over_events(&self) -> bool {
+        self.guild_events.is_some()
+            && self
+                .invite
+                .as_ref()
+                .is_some_and(|invite| matches!(invite.target, InviteTarget::Event { .. }))
+    }
+
     pub(super) fn open_invite_for(
         &mut self,
         channel: Id,
@@ -1308,13 +1317,27 @@ impl Root {
             .map(|channel| channel.name.clone())
             .unwrap_or_default();
         let query = invite.query.trim().to_lowercase();
-        // Friends, then the people of open DMs, as the official list offers them.
-        let mut people: Vec<User> = self.stores.friends().into_iter().cloned().collect();
+        // Friends, then the people of open DMs, as the official list offers them. Without a query, `Us` of module
+        // 735547 leaves out whoever is already in the server (`P`: the member store), bots, and DMs without a message.
+        let guild = self.invite_guild().map(|guild| guild.id);
+        let member = |user: &User| {
+            query.is_empty() && guild.is_some_and(|guild| self.stores.members.get(guild, user.id).is_some())
+        };
+        let mut people: Vec<User> = self
+            .stores
+            .friends()
+            .into_iter()
+            .filter(|user| !member(user))
+            .cloned()
+            .collect();
         for channel in &self.stores.private_channels {
             // A system DM (the official Discord account) is not someone to invite (design/golden/windows/modals/invite:
             // the list skips it).
             if let Some(user) = self.stores.dm_recipient(channel)
                 && !user.system
+                && !user.bot
+                && channel.last_message_id != 0
+                && !member(user)
                 && !people.iter().any(|known| known.id == user.id)
             {
                 people.push(user.clone());

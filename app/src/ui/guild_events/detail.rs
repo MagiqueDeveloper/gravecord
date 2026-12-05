@@ -621,7 +621,7 @@ impl Root {
                 div()
                     .flex()
                     .gap(px(8.))
-                    .child(self.event_copy_link_button("event-detail-copy", event.id, Size::Md, cx))
+                    .child(self.event_share_or_copy_button("event-detail-copy", &event, Size::Md, cx))
                     .child(self.interested_button("event-detail-interested", &event, Size::Md, cx)),
             );
         let modal = div()

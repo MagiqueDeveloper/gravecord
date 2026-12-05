@@ -802,7 +802,8 @@ impl Root {
                                 div()
                                     .line_height(px(22.))
                                     .font_weight(FontWeight(500.))
-                                    .text_color(color("--text-strong"))
+                                    // The name keeps its role colour, as in the chat.
+                                    .text_color(self.guild_author_color(message.author.id, "--text-strong"))
                                     .child(message.author.display_name().to_owned()),
                             )
                             .child(

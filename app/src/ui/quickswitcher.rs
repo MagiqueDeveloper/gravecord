@@ -1462,7 +1462,6 @@ fn mention_badge(count: u64) -> gpui::Div {
         format!("{}K+", (count / 1000).min(9))
     };
     div()
-        .ml(px(6.))
         .flex_none()
         .px(px(6.))
         .py(px(3.))
@@ -2284,6 +2283,9 @@ impl Root {
                             .when(unread, |this| this.text_color(color("--text-strong")))
                             .child(name),
                     )
+                    // `renderName` of module 320264: the mention badge comes right after the name, before the
+                    // username, voice states or category.
+                    .children((mentions > 0).then(|| mention_badge(mentions)))
                     .children(username.map(|username| {
                         div()
                             .flex_none()
@@ -2316,7 +2318,6 @@ impl Root {
                     .opacity(0.6)
                     .child(misc)
             }))
-            .children((mentions > 0).then(|| mention_badge(mentions)))
             .into_any_element()
     }
 

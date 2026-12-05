@@ -4865,6 +4865,9 @@ impl Root {
     }
 
     fn select(&mut self, guild: Id, channel: Option<Id>) {
+        // Going to a server without naming a channel lands on the one last open there, else its default
+        // (778858 `transitionToGuildSync` never routes to a server without a channel).
+        let channel = channel.or_else(|| self.last_channel_of(guild));
         let same_channel = channel == self.channel;
         // Another channel closes a thread open beside the last one (`closeChannelSidebar` on navigation, 596339).
         self.better_backreading_save_current();
@@ -14305,7 +14308,8 @@ impl Root {
                             ))
                         },
                     )
-                    .when(hovered, |this| this.child(hover_bar::probe(id, false)));
+                    .when(hovered, |this| this.child(hover_bar::probe(id, false)))
+                    .child(hover_bar::pointer_probe(id, cx.weak_entity()));
                 // `.buttonContainer_2i8Bfm` is the last child of `.wrapper_2i8Bfm` (module 491182), after the avatar,
                 // header and content, so `.container_V_VY9Q` (`z-index: 1`) paints and hit-tests above them.
                 let cozy_group_header =
@@ -14957,6 +14961,7 @@ impl Root {
                     )
                     .child(line)
                     .when(hovered, |this| this.child(hover_bar::probe(id, false)))
+                    .child(hover_bar::pointer_probe(id, cx.weak_entity()))
                     .when(hovered, |this| {
                         // A system line is never `isHeader` (module 143413), so its bar is 25px up.
                         this.child(self.message_toolbar_at(
@@ -19347,8 +19352,16 @@ impl Render for Root {
             .children(self.incoming_call_layer(window, cx))
             .children(self.search_filters_modal(cx))
             .children(self.add_server_modal(cx))
-            .children(self.invite_modal(cx))
-            .children(self.invite_select_layer(cx))
+            .children(
+                (!self.invite_over_events())
+                    .then(|| self.invite_modal(cx))
+                    .flatten(),
+            )
+            .children(
+                (!self.invite_over_events())
+                    .then(|| self.invite_select_layer(cx))
+                    .flatten(),
+            )
             .children(self.guild_notifications_modal(cx))
             .children(self.create_channel_modal(cx))
             .children(self.channel_status_modal(window, cx))
@@ -19361,6 +19374,17 @@ impl Render for Root {
             .children(self.feedback_modal(cx))
             .children(self.publish_modal(cx))
             .children(self.guild_events_layer(window, cx))
+            // An event's Share opens the invite over the events dialog it came from.
+            .children(
+                self.invite_over_events()
+                    .then(|| self.invite_modal(cx))
+                    .flatten(),
+            )
+            .children(
+                self.invite_over_events()
+                    .then(|| self.invite_select_layer(cx))
+                    .flatten(),
+            )
             .children(self.guild_menu_layer(window, cx))
             .children(self.thread_browser_popout(window, cx))
             .children(self.active_threads_modal(window, cx))

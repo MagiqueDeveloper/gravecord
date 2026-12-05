@@ -78,6 +78,11 @@ pub enum EditorEvent {
     Edited,
 }
 
+thread_local! {
+    /// The focused field's origin and caret last reported to the input method.
+    static IME_SPOT: std::cell::Cell<Option<(Point<Pixels>, usize)>> = const { std::cell::Cell::new(None) };
+}
+
 pub struct EditorStyle {
     pub font: Font,
     pub size: f32,
@@ -1323,14 +1328,21 @@ impl EntityInputHandler for Editor {
         &mut self,
         range: Range<usize>,
         element_bounds: Bounds<Pixels>,
-        _: &mut Window,
+        window: &mut Window,
         _: &mut Context<Self>,
     ) -> Option<Bounds<Pixels>> {
         let bytes = self.buffer.range_from_utf16(&range);
         let position = self.laid.borrow().position(bytes.start)?;
-        Some(Bounds::new(
+        let bounds = Bounds::new(
             element_bounds.origin + position,
             size(px(2.), px(self.style.line_height)),
+        );
+        // The platform (the input method's cursor rectangle) works in the window's own pixels; the layout is divided
+        // by the UI zoom, so a zoomed window put the popup at the unzoomed spot.
+        let zoom = window.ui_zoom();
+        Some(Bounds::new(
+            point(bounds.origin.x * zoom, bounds.origin.y * zoom),
+            size(bounds.size.width * zoom, bounds.size.height * zoom),
         ))
     }
 
@@ -1826,6 +1838,17 @@ impl Element for EditorElement {
             ElementInputHandler::new(bounds, self.editor.clone()),
             cx,
         );
+        // The input method places its windows (a candidate list, KDE's press-and-hold accents) at the caret it was
+        // last told about; nothing told it, so it used a stale spot. Report the caret whenever it moves in the focused
+        // field (gpui asks `bounds_for_range` on the next frame).
+        if focus.is_focused(window) {
+            let caret = self.editor.read(cx).buffer.caret();
+            let spot = (bounds.origin, caret);
+            let moved = IME_SPOT.with(|last| last.replace(Some(spot)) != Some(spot));
+            if moved {
+                window.invalidate_character_coordinates();
+            }
+        }
 
         let lines = shape(self.editor.read(cx), Some(bounds.size.width), window);
         // `text-align: end`: everything below is drawn from an origin moved right by the free width.

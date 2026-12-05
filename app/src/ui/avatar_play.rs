@@ -146,6 +146,18 @@ impl super::Root {
     ) -> Option<AnyElement> {
         let (key, image) = self.live_image(user, size, hovered, cx)?;
         let side = (size * self.ui_scale.get()).round() as u32;
+        // The still avatar stays until the moving one's first frame is decoded: drawn in its place before that, the
+        // tile would show nothing for a moment on every hover (its frames are let go once the pointer leaves).
+        let pending = {
+            let mut tiles = self.gif_tiles.borrow_mut();
+            (!tiles.has_frame(&key)).then(|| tiles.warm(&key, &image, (side, side), true))
+        };
+        if let Some(waiting) = pending {
+            if waiting {
+                cx.notify();
+            }
+            return None;
+        }
         Some(
             div()
                 .relative()

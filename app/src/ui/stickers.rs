@@ -1543,6 +1543,21 @@ impl Root {
         let Some(picker) = self.sticker_ui.picker.as_ref() else {
             return div().into_any_element();
         };
+        // `t3` of module 1554: the tab is a spinner until the packs arrive (and the view once they have, or after a
+        // failed read, which draws its empty state).
+        if !self.stores.stickers.has_loaded_packs()
+            && !self.fetch_failures.contains_key(super::stickers::PACKS_KEY)
+        {
+            return div()
+                .parity("sticker-loading")
+                .flex()
+                .flex_1()
+                .min_h(px(0.))
+                .items_center()
+                .justify_center()
+                .child(super::login::wandering_cubes())
+                .into_any_element();
+        }
         let search = picker.search.clone();
         let focused = search.read(cx).focus_handle(cx).is_focused(window);
         let header = div().h(px(53.)).px(px(16.)).pb(px(12.)).flex().child(

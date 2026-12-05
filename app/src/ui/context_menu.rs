@@ -3471,8 +3471,9 @@ pub(super) struct UserFacts {
     pub in_timeout: bool,
     /// Verify Member is offered: `Some(true)` when the member already bypasses verification (module 291247).
     pub verify: Option<bool>,
-    /// The Roles submenu has something to show: the member's roles, or the ones we may give.
-    pub roles: bool,
+    /// How many rows the Roles submenu shows (the member's roles, or the ones we may give); none hides the row. The
+    /// official's row is "Role" for one and "Roles" for more (`PCs0oo`, module 180798).
+    pub roles: usize,
     pub voice_muted: bool,
     pub soundboard_muted: bool,
     pub video_disabled: bool,
@@ -4211,8 +4212,14 @@ pub(super) fn user_items(facts: &UserFacts) -> Vec<Entry> {
     if facts.dm.is_none() && facts.in_guild {
         // Module 107632: Roles (180798) and Move to (252726) share a group before the moderation one.
         let mut place = Vec::new();
-        if facts.roles {
-            place.push(Row::new(Act::Roles, dc_intl::tr("Roles")).caret());
+        if facts.roles > 0 {
+            place.push(
+                Row::new(
+                    Act::Roles,
+                    dc_intl::t!("PCs0oo", numRoles = facts.roles).to_string(),
+                )
+                .caret(),
+            );
         }
         if facts.server_voice.is_some_and(|voice| voice.can_move) {
             place.push(Row::new(Act::MoveMember, dc_intl::tr("Move to")).caret());
@@ -4527,6 +4534,63 @@ fn level_label(level: u64) -> &'static str {
 }
 
 impl Root {
+    /// Module 468389 (`useActivityMenuItems`) for `user`'s menu: Join / Ask to Join / Invite / Spotify rows, each
+    /// action queued in `activity_actions` (the caller clears it).
+    fn activity_menu_rows(&mut self, user: Id, guild: Option<Id>, from_voice_row: bool) -> Vec<Entry> {
+        let me_id = self.stores.current_user.as_ref().map_or(0, |u| u.id);
+        let own_activities: Vec<serde_json::Value> = self
+            .stores
+            .presence
+            .get(me_id, None)
+            .map(|p| p.visible_activities().into_iter().cloned().collect())
+            .unwrap_or_default();
+        let target_activities: Vec<serde_json::Value> = self
+            .stores
+            .presence
+            .get(user, None)
+            .map(|p| p.visible_activities().into_iter().cloned().collect())
+            .unwrap_or_default();
+        let spotify_controls = target_activities
+            .iter()
+            .find(|activity| activity["type"].as_u64() == Some(2))
+            .map(|activity| self.stores.spotify.controls(me_id, user, activity));
+        let can_send = guild.is_none()
+            || guild.is_some_and(|g| {
+                self.my_permission(g, self.current_channel(), permissions::SEND_MESSAGES)
+            });
+        let act_ctx = super::live_activity::ActivityMenuCtx {
+            me_id,
+            target_user_id: user,
+            can_send_messages: can_send,
+            is_voice_or_dm: guild.is_none() || from_voice_row,
+            own_activities,
+            target_activities,
+            target_embedded_apps: Vec::new(),
+            joining_keys: self.joining_activities.clone(),
+            spotify_available: self.linked_platforms().contains(&"spotify"),
+            spotify_disabled_reason: None,
+            spotify_controls,
+        };
+        let mut rows = Vec::new();
+        for item in super::live_activity::build_activity_menu_items(&act_ctx) {
+            if item.action == super::live_activity::ActivityMenuAction::Separator {
+                rows.push(Entry::Separator);
+            } else {
+                let idx = self.context.activity_actions.len();
+                self.context.activity_actions.push(item.action);
+                let mut row = Row::new(Act::ActivityAction(idx), item.label);
+                if item.disabled {
+                    row = row.disabled(true);
+                }
+                if let Some(sub) = item.subtext {
+                    row.sub = Some(sub);
+                }
+                rows.push(Entry::Row(row));
+            }
+        }
+        rows
+    }
+
     pub(super) fn developer_mode(&self) -> bool {
         self.pref_on("developer_mode", false)
     }
@@ -6203,7 +6267,20 @@ impl Root {
                         ring: self.ring_row_for_channel(channel),
                         ..UserFacts::default()
                     };
-                    user_items(&facts)
+                    let mut items = user_items(&facts);
+                    // The DM's person menu carries `useActivityMenuItems` too, as its own group after Close DM.
+                    self.context.activity_actions.clear();
+                    let activity_rows = self.activity_menu_rows(user.id, None, false);
+                    if !activity_rows.is_empty() {
+                        let at = items
+                            .iter()
+                            .position(|entry| matches!(entry, Entry::Row(row) if row.act == Act::CloseDm))
+                            .map_or(items.len(), |at| at + 1);
+                        let mut group = vec![Entry::Separator];
+                        group.extend(activity_rows);
+                        items.splice(at..at, group);
+                    }
+                    items
                 };
                 // Module 250737 inside DM / Group DM menus (`4027` / `914907`): show "Change Nickname" (`dilOF6`)
                 // when inside the Favorites server (`in_favorites()`).
@@ -6370,7 +6447,7 @@ impl Root {
                     server_voice: guild.and_then(|guild| self.server_voice_of(guild, user, me)),
                     in_timeout: can_moderate
                         && guild.is_some_and(|guild| self.is_in_timeout(guild, user)),
-                    roles: guild.is_some_and(|guild| !self.role_sub_rows(guild, user).is_empty()),
+                    roles: guild.map_or(0, |guild| self.role_sub_rows(guild, user).len()),
                     verify: guild.and_then(|guild| self.verify_state(guild, user, me)),
                     in_call: from_voice_row
                         || self
@@ -6408,54 +6485,10 @@ impl Root {
                 let mut rows = user_items(&facts);
                 // Module 468389 (`useActivityMenuItems`): append Join / Ask to Join / Invite / Spotify items.
                 self.context.activity_actions.clear();
-                let me_id = self.stores.current_user.as_ref().map_or(0, |u| u.id);
-                let own_activities: Vec<serde_json::Value> = self
-                    .stores
-                    .presence
-                    .get(me_id, None)
-                    .map(|p| p.visible_activities().into_iter().cloned().collect())
-                    .unwrap_or_default();
-                let target_activities: Vec<serde_json::Value> = self
-                    .stores
-                    .presence
-                    .get(user, None)
-                    .map(|p| p.visible_activities().into_iter().cloned().collect())
-                    .unwrap_or_default();
-                let can_send = guild.is_none()
-                    || guild.is_some_and(|g| {
-                        self.my_permission(g, self.current_channel(), permissions::SEND_MESSAGES)
-                    });
-                let act_ctx = super::live_activity::ActivityMenuCtx {
-                    me_id,
-                    target_user_id: user,
-                    can_send_messages: can_send,
-                    is_voice_or_dm: guild.is_none() || from_voice_row,
-                    own_activities,
-                    target_activities,
-                    target_embedded_apps: Vec::new(),
-                    joining_keys: self.joining_activities.clone(),
-                    spotify_available: self.linked_platforms().contains(&"spotify"),
-                    spotify_disabled_reason: None,
-                };
-                let act_items = super::live_activity::build_activity_menu_items(&act_ctx);
-                if !act_items.is_empty() {
+                let activity_rows = self.activity_menu_rows(user, guild, from_voice_row);
+                if !activity_rows.is_empty() {
                     rows.push(Entry::Separator);
-                    for item in act_items {
-                        if item.action == super::live_activity::ActivityMenuAction::Separator {
-                            rows.push(Entry::Separator);
-                        } else {
-                            let idx = self.context.activity_actions.len();
-                            self.context.activity_actions.push(item.action);
-                            let mut row = Row::new(Act::ActivityAction(idx), item.label);
-                            if item.disabled {
-                                row = row.disabled(true);
-                            }
-                            if let Some(sub) = item.subtext {
-                                row.sub = Some(sub);
-                            }
-                            rows.push(Entry::Row(row));
-                        }
-                    }
+                    rows.extend(activity_rows);
                 }
                 let show_color = super::plugin_hooks::custom_user_colors::is_enabled();
                 let show_silence = super::plugin_hooks::silence_users::is_enabled()
@@ -8584,7 +8617,7 @@ impl Root {
                     cx,
                 );
             }
-            (Act::ActivityAction(idx), Target::User { user, .. }) => {
+            (Act::ActivityAction(idx), Target::User { .. } | Target::Dm(_)) => {
                 if let Some(action) = self.context.activity_actions.get(idx).cloned() {
                     match action {
                         super::live_activity::ActivityMenuAction::InviteToJoin {
@@ -8638,7 +8671,7 @@ impl Root {
                                 })
                             {
                                 self.spotify_clicked(
-                                    user,
+                                    user_id,
                                     &act,
                                     sync,
                                     super::live_activity::Surface::Popout,

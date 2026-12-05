@@ -243,6 +243,9 @@ pub struct Selection {
     pub drag_pointer: Option<Point<Pixels>>,
     /// The original double-clicked word, kept intact when the drag changes direction.
     word_anchor: Option<(Position, Position)>,
+    /// The anchor is a whole block (a triple click): the drag extends by whole blocks, as it does by words after a
+    /// double click.
+    whole_blocks: bool,
     blocks: BTreeMap<(u64, u32), SelectableBlock>,
     epoch: u64,
     header_labels: BTreeMap<(u64, u32), Rc<String>>,
@@ -338,10 +341,21 @@ impl Selection {
         self.head = Some(at);
         self.dragging = true;
         self.word_anchor = None;
+        self.whole_blocks = false;
+    }
+
+    /// Triple-click selects the block and keeps the held mouse ready to extend by whole blocks.
+    pub fn begin_block(&mut self, at: Position) {
+        self.whole_blocks = true;
+        let (start, end) = self.word_range(at);
+        self.select_range(start, end);
+        self.word_anchor = Some((start, end));
+        self.dragging = true;
     }
 
     /// Double-click selects a word and keeps the held mouse ready to extend by whole words.
     pub fn begin_word(&mut self, at: Position) {
+        self.whole_blocks = false;
         let (start, end) = self.word_range(at);
         self.select_range(start, end);
         self.word_anchor = Some((start, end));
@@ -349,6 +363,13 @@ impl Selection {
     }
 
     fn word_range(&self, at: Position) -> (Position, Position) {
+        if self.whole_blocks {
+            let len = self.block_text(at.key).map_or(0, |text| text.len());
+            return (
+                Position { offset: 0, ..at },
+                Position { offset: len, ..at },
+            );
+        }
         let (start, end) = self
             .block_text(at.key)
             .map_or((at.offset, at.offset), |text| {
@@ -385,6 +406,7 @@ impl Selection {
     /// Shift+click extends an existing anchor (or starts from `to` if none yet).
     pub fn extend_click(&mut self, to: Position) {
         self.word_anchor = None;
+        self.whole_blocks = false;
         if self.anchor.is_none() {
             self.anchor = Some(to);
         }
@@ -404,6 +426,7 @@ impl Selection {
         self.dragging = false;
         self.drag_pointer = None;
         self.word_anchor = None;
+        self.whole_blocks = false;
     }
 
     /// Clears only the active selection range (preserving registered selectable blocks across same-frame mouse events).
@@ -413,6 +436,7 @@ impl Selection {
         self.dragging = false;
         self.drag_pointer = None;
         self.word_anchor = None;
+        self.whole_blocks = false;
     }
 
     /// Clears both the active selection and all registered block geometry (e.g. when switching channels).
@@ -1574,10 +1598,11 @@ impl Inline {
                         .boxed
                         .as_ref()
                         .and_then(|style| style.group);
-                    // The piece under the pointer, or another of its group (an empty piece shares its start with
-                    // the next one, so the piece index decides).
-                    let inside = over.flatten().is_some_and(|(at, piece)| {
-                        (at == fragment.start && piece == fragment.piece)
+                    // The piece under the pointer, whichever line of it, or another of its group (an empty piece
+                    // shares its start with the next one, so the piece index decides). A link that wraps is one
+                    // piece in several fragments, all underlined together (`a:hover` underlines every line box).
+                    let inside = over.flatten().is_some_and(|(_, piece)| {
+                        piece == fragment.piece
                             || group.is_some_and(|group| {
                                 pieces[piece].boxed.as_ref().and_then(|style| style.group)
                                     == Some(group)
@@ -1787,17 +1812,7 @@ impl Inline {
                 let at = position_at(event.position, &down_laid.borrow(), down.key);
                 let mut selection = down.selection.borrow_mut();
                 if event.click_count >= 3 {
-                    let len = selection.block_text(down.key).map_or(0, |text| text.len());
-                    selection.select_range(
-                        Position {
-                            key: down.key,
-                            offset: 0,
-                        },
-                        Position {
-                            key: down.key,
-                            offset: len,
-                        },
-                    );
+                    selection.begin_block(at);
                 } else if event.click_count == 2 {
                     selection.begin_word(at);
                 } else if event.modifiers.shift {
@@ -3270,6 +3285,32 @@ mod tests {
                 offset: 5,
             })
         );
+    }
+
+    #[test]
+    fn a_triple_click_drag_extends_by_whole_blocks() {
+        use gpui::{Bounds, point, size};
+        use std::rc::Rc;
+
+        let mut sel = Selection::default();
+        sel.begin_frame();
+        for (row, text) in [(0, "first line"), (1, "second line"), (2, "third line")] {
+            sel.register_block(
+                (10, row),
+                Bounds::new(point(px(0.), px(row as f32 * 20.)), size(px(80.), px(18.))),
+                px(18.),
+                None,
+                Rc::new(text.to_owned()),
+            );
+        }
+        let at = |row, offset| Position { key: (10, row), offset };
+        sel.begin_block(at(0, 3));
+        assert!(sel.is_dragging());
+        assert_eq!((sel.anchor, sel.head), (Some(at(0, 0)), Some(at(0, 10))));
+        sel.extend(at(2, 2));
+        assert_eq!((sel.anchor, sel.head), (Some(at(0, 0)), Some(at(2, 10))));
+        sel.end();
+        assert!(!sel.is_dragging());
     }
 
     #[test]

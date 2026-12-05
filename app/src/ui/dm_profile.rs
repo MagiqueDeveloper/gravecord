@@ -1080,7 +1080,7 @@ impl Root {
         self.prefetch_mutual_server_members(&server_guild_ids, user_id);
 
         let servers_section = (server_count > 0).then(|| {
-            let title = dc_intl::t!("fGlxFS", count = server_count as f64).to_string();
+            let title = dc_intl::t!("eE3oep", count = server_count as f64).to_string();
             let rows: Vec<AnyElement> = if servers_open {
                 server_ids
                     .iter()
@@ -1178,7 +1178,7 @@ impl Root {
         });
 
         let friends_section = (friend_count > 0).then(|| {
-            let title = dc_intl::t!("9Gofqp", count = friend_count as f64).to_string();
+            let title = dc_intl::t!("5s9jl+", count = friend_count as f64).to_string();
             let rows: Vec<AnyElement> = if friends_open {
                 friends
                     .into_iter()

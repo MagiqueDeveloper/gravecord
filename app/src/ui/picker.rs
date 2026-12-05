@@ -109,6 +109,17 @@ impl Item {
         }
     }
 
+    /// `allNamesString` of module 7584 (`N` of module 690521): every name of a Unicode emoji that has several
+    /// (":grinning: :grinning_face:"), else the one.
+    fn all_names(&self) -> String {
+        match self {
+            Item::Unicode(index) if EMOJIS[usize::from(*index)].names.len() > 1 => {
+                format!(":{}:", EMOJIS[usize::from(*index)].names.join(": :"))
+            }
+            _ => format!(":{}:", self.name()),
+        }
+    }
+
     /// Image key in `Root::images`, in the chosen skin tone (0 none, 1-5 the five tones).
     pub(super) fn image_key(&self, tone: u8) -> String {
         match self {
@@ -1886,7 +1897,9 @@ impl Root {
                         .line_height(px(20.))
                         .font_weight(FontWeight(600.))
                         .text_color(color("--text-default"))
-                        .child(format!(":{}:", item.name()))
+                        .min_w(px(0.))
+                        .truncate()
+                        .child(item.all_names())
                         .into_any_element()
                 })
             })

@@ -1088,6 +1088,22 @@ impl Cache {
     pub(super) fn has_frame(&self, key: &str) -> bool {
         self.frame(key).is_some()
     }
+
+    /// Starts decoding the tile `key` without drawing it: it counts as on screen for the next frame's decodes, so its
+    /// first frame is ready before it replaces what is drawn in its place. True the first time, when the decode only
+    /// starts on another render.
+    pub(super) fn warm(
+        &mut self,
+        key: &str,
+        image: &Arc<gpui::Image>,
+        size: (u32, u32),
+        cover: bool,
+    ) -> bool {
+        let new = !self.entries.contains_key(key);
+        self.register(key, image, size, cover, None, true);
+        self.seen.insert(key.to_owned(), true);
+        new
+    }
 }
 
 /// `wake` moved up to the next slot of `GRID` counted from `now`.
@@ -1948,6 +1964,33 @@ mod tests {
         cache.seen.insert("friends".to_owned(), true);
         let _ = step(&mut cache, true, Instant::now());
         assert_eq!(cache.playing_views(), Some(vec![friends_view]));
+    }
+
+    /// A moving avatar about to replace the still one is decoded while the still one is drawn: warmed, it counts as on
+    /// screen, its first frame is decoded on the next frame, and only then does it have a picture to draw.
+    #[test]
+    fn a_warmed_tile_decodes_before_it_is_drawn() {
+        let image = Arc::new(gpui::Image::from_bytes(
+            gpui::ImageFormat::Gif,
+            gif(3, 10, Some(0)),
+        ));
+        let mut cache = Cache::default();
+        assert!(cache.warm("avatar", &image, (40, 40), true));
+        assert!(!cache.has_frame("avatar"));
+        let work = step(&mut cache, true, Instant::now());
+        assert_eq!(
+            work.posters.len(),
+            1,
+            "the warmed tile's first frame is decoded"
+        );
+        // Warmed again on the next render while the decode runs: nothing new to start.
+        assert!(!cache.warm("avatar", &image, (40, 40), true));
+        cache.poster_decoded(
+            "avatar",
+            work.posters[0].5,
+            poster(image.bytes(), (40, 40), true, None),
+        );
+        assert!(cache.has_frame("avatar"));
     }
 
     #[test]

@@ -74,6 +74,26 @@ fn duration_text(seconds: i64, padded: bool) -> String {
         format!("{minutes}:{seconds:02}")
     }
 }
+/// The play time of module 492684 (`_E` of the Active Now rich presence row): the time since `timestamps.start` as
+/// "{duration} elapsed", or to `timestamps.end` as "{duration} left". Hours wrap at a day and are left out when there
+/// are none; each part is two digits ("09:08:03", "08:03").
+pub(super) fn play_time(activity: &Value, now: i64) -> Option<String> {
+    let timestamps = &activity["timestamps"];
+    let (seconds, key) = if let Some(end) = millis(&timestamps["end"]) {
+        ((end - now) / 1000, "I/J7vI")
+    } else {
+        ((now - millis(&timestamps["start"])?) / 1000, "M9Fexd")
+    };
+    let seconds = seconds.max(0);
+    let (hours, minutes, seconds) = (seconds / 3600 % 24, seconds / 60 % 60, seconds % 60);
+    let duration = if hours <= 0 {
+        format!("{minutes:02}:{seconds:02}")
+    } else {
+        format!("{hours:02}:{minutes:02}:{seconds:02}")
+    };
+    Some(dc_intl::format(key, &[("duration", duration.into())]))
+}
+
 pub(super) fn elapsed(activity: &Value, now: i64) -> Option<String> {
     let start =
         millis(&activity["timestamps"]["start"]).or_else(|| millis(&activity["created_at"]))?;
@@ -1922,6 +1942,8 @@ pub(crate) struct ActivityMenuCtx {
     pub joining_keys: std::collections::HashSet<String>,
     pub spotify_available: bool,
     pub spotify_disabled_reason: Option<String>,
+    /// The target's Spotify activity as `E.A` of module 286617 judges it (`dc_state::spotify::Controls`).
+    pub spotify_controls: Option<dc_state::spotify::Controls>,
 }
 
 const FLAG_JOIN: u64 = 1 << 1;
@@ -2032,6 +2054,48 @@ pub(crate) fn build_activity_menu_items(ctx: &ActivityMenuCtx) -> Vec<ActivityMe
                     },
                 });
             }
+        } else if kind == 2
+            && flags & FLAG_SYNC != 0
+            && let Some(controls) = ctx.spotify_controls
+        {
+            // `y.A` (module 160768) names Play by whether there is an account; `N.A` (module 341335) says why a
+            // disabled row is.
+            let play_disabled = controls.play_disabled();
+            let sync_disabled = controls.own || controls.same_user || controls.same_party;
+            let spotify = || ("name", dc_intl::Arg::from("Spotify"));
+            group2.push(ActivityMenuItem {
+                label: dc_intl::format(
+                    if controls.has_account { "LEgD7t" } else { "XWSHTb" },
+                    &[("platform", "Spotify".into())],
+                ),
+                subtext: play_disabled.then(|| {
+                    if controls.own {
+                        dc_intl::string("ZpDeUC").into_owned()
+                    } else if controls.same_track {
+                        dc_intl::string("TYSymS").into_owned()
+                    } else {
+                        dc_intl::format("SqJBnN", &[spotify()])
+                    }
+                }),
+                disabled: play_disabled,
+                action: ActivityMenuAction::SpotifyPlay {
+                    user_id: ctx.target_user_id,
+                },
+            });
+            group2.push(ActivityMenuItem {
+                label: dc_intl::t("gXYoq2").to_owned(),
+                subtext: sync_disabled.then(|| {
+                    if controls.own {
+                        dc_intl::string("AOU/CR").into_owned()
+                    } else {
+                        dc_intl::string("m8CScv").into_owned()
+                    }
+                }),
+                disabled: sync_disabled,
+                action: ActivityMenuAction::SpotifyListenAlong {
+                    user_id: ctx.target_user_id,
+                },
+            });
         } else if kind == 2 && flags & FLAG_SYNC != 0 {
             group2.push(ActivityMenuItem {
                 label: dc_intl::t("rRffNz").to_owned(),
@@ -2200,6 +2264,17 @@ pub(crate) fn cloud_play_launch_app_id(application: &Value, locale: &str) -> Opt
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn play_time_wraps_hours_at_a_day_and_says_elapsed_or_left() {
+        let started = serde_json::json!({"timestamps": {"start": 1_000_000}});
+        let day = 86_400_000;
+        assert_eq!(play_time(&started, 1_000_000 + 13 * day + 9 * 3_600_000 + 8 * 60_000 + 3_000).as_deref(), Some("09:08:03 elapsed"));
+        assert_eq!(play_time(&started, 1_000_000 + 8 * 60_000 + 3_000).as_deref(), Some("08:03 elapsed"));
+        let ending = serde_json::json!({"timestamps": {"start": 0, "end": 125_000}});
+        assert_eq!(play_time(&ending, 0).as_deref(), Some("02:05 left"));
+        assert_eq!(play_time(&serde_json::json!({"created_at": 5}), 10), None);
+    }
     use super::*;
     use serde_json::json;
 
@@ -2373,6 +2448,21 @@ mod tests {
         assert!(items.iter().any(|i| i.label == dc_intl::t("gXYoq2")));
         assert!(items.iter().any(|i| i.label == dc_intl::t("4i2vj+")));
         assert!(!dc_intl::t("0OiwfH").is_empty());
+
+        // With the Spotify state (module 286617): no account reads "Connect Spotify" and Listen Along stays enabled.
+        ctx.spotify_controls = Some(dc_state::spotify::Controls {
+            has_account: false,
+            not_playable: false,
+            own: false,
+            same_track: false,
+            same_party: false,
+            same_user: false,
+        });
+        let spotify_items = build_activity_menu_items(&ctx);
+        let connect = dc_intl::format("XWSHTb", &[("platform", "Spotify".into())]);
+        assert!(spotify_items.iter().any(|i| i.label == connect && !i.disabled));
+        assert!(spotify_items.iter().any(|i| i.label == dc_intl::t("gXYoq2") && !i.disabled));
+        ctx.spotify_controls = None;
 
         // Joining state disables Join with bf6Ci7 ("Joining").
         ctx.joining_keys.insert("2:20".into());
