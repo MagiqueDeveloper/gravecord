@@ -41,6 +41,16 @@ const PLI_INTERVAL: Duration = Duration::from_millis(200);
 const MAX_AUDIO_SOURCES: usize = 64;
 /// A decoder that failed to start is not tried again for this long.
 const DECODER_RETRY: Duration = Duration::from_secs(5);
+/// A source that has waited this long for a keyframe while its packets keep coming is frozen: a warning goes to the
+/// log with what explains it.
+const FREEZE_WARN: Duration = Duration::from_secs(2);
+/// After this long the receive window and the depacketizer of a frozen source start over (whatever state they hold
+/// can no longer produce a picture), and the keyframe requests go on; again each time this passes.
+const RESYNC_AFTER: Duration = Duration::from_secs(3);
+/// Packets that came within this long count as "packets keep coming".
+const RECENT_PACKETS: Duration = Duration::from_secs(1);
+/// A decoder thread fed for this long without giving a picture is replaced by a fresh decoder.
+const DECODER_STALL: Duration = Duration::from_secs(3);
 
 /// One complete access unit, still DAVE ciphertext.
 #[derive(Debug, PartialEq, Eq)]
@@ -66,6 +76,110 @@ struct Source {
     plis: u64,
     /// Times a window bound gave up on the reference chain.
     resets: u64,
+    /// Since when the source has waited for a keyframe, and whether that wait was reported as a freeze.
+    awaiting_since: Option<Instant>,
+    freeze_warned: bool,
+    last_resync: Option<Instant>,
+    resyncs: u64,
+    /// Freezes over [`FREEZE_WARN`] and their summed length.
+    freezes: u64,
+    frozen_ms: u64,
+    keyframes_accepted: u64,
+    last_keyframe: Option<Instant>,
+}
+
+impl Source {
+    fn new(ssrc: u32, rtx: u32, user: u64) -> Self {
+        Self {
+            ssrc,
+            rtx,
+            user,
+            assembler: Assembler::default(),
+            window: Window::default(),
+            // A decoder cannot start from a delta picture.
+            awaiting: true,
+            last_pli: None,
+            stats: Stats::new(VIDEO_CLOCK),
+            bytes_received: 0,
+            nacks: 0,
+            plis: 0,
+            resets: 0,
+            awaiting_since: None,
+            freeze_warned: false,
+            last_resync: None,
+            resyncs: 0,
+            freezes: 0,
+            frozen_ms: 0,
+            keyframes_accepted: 0,
+            last_keyframe: None,
+        }
+    }
+
+    /// A source that waits for a keyframe while its packets keep coming: a warning past [`FREEZE_WARN`], and past
+    /// [`RESYNC_AFTER`] the receive window and the depacketizer start over. Returns whether they did.
+    fn watch_freeze(&mut self, now: Instant) -> bool {
+        if !self.awaiting {
+            if let Some(since) = self.awaiting_since.take() {
+                let lasted = now.saturating_duration_since(since);
+                if self.freeze_warned {
+                    self.frozen_ms += lasted.as_millis() as u64;
+                    tracing::info!(
+                        frozen_ms = lasted.as_millis() as u64,
+                        resyncs = self.resyncs,
+                        "received video resumed with a keyframe"
+                    );
+                }
+            }
+            self.freeze_warned = false;
+            return false;
+        }
+        let since = *self.awaiting_since.get_or_insert(now);
+        let waited = now.saturating_duration_since(since);
+        let arriving = self
+            .stats
+            .last_arrival
+            .is_some_and(|at| now.saturating_duration_since(at) < RECENT_PACKETS);
+        // A source that has never sent a keyframe yet is starting, not frozen; one that sends nothing is paused.
+        if !arriving || (self.keyframes_accepted == 0 && waited < RESYNC_AFTER * 2) {
+            return false;
+        }
+        if waited >= FREEZE_WARN && !self.freeze_warned {
+            self.freeze_warned = true;
+            self.freezes += 1;
+            tracing::warn!(
+                waited_ms = waited.as_millis() as u64,
+                since_keyframe_ms = self
+                    .last_keyframe
+                    .map(|at| now.saturating_duration_since(at).as_millis() as u64),
+                plis = self.plis,
+                nacks = self.nacks,
+                repaired = self.window.repaired,
+                expired = self.window.expired_packets,
+                window_resets = self.resets,
+                packets_lost = self.stats.packets_lost(),
+                "received video frozen: packets arrive but no keyframe restarted the picture"
+            );
+        }
+        if waited >= RESYNC_AFTER
+            && self
+                .last_resync
+                .is_none_or(|at| now.saturating_duration_since(at) >= RESYNC_AFTER)
+        {
+            self.last_resync = Some(now);
+            self.resyncs += 1;
+            self.window = Window::default();
+            self.assembler = Assembler::default();
+            // Ask again at once rather than at the next interval.
+            self.last_pli = None;
+            tracing::warn!(
+                waited_ms = waited.as_millis() as u64,
+                resyncs = self.resyncs,
+                "received video still frozen; the receive window and depacketizer start over"
+            );
+            return true;
+        }
+        false
+    }
 }
 
 /// What the receiving side did so far, summed over its video sources, for the tally line of the log.
@@ -90,6 +204,14 @@ pub(crate) struct ReceiveTally {
     pub refused: u64,
     pub decoder_dropped: u64,
     pub decoder_lost: u64,
+    /// Pictures of a user DAVE does not know yet, keyframes accepted, freezes over two seconds and their summed
+    /// length, receive state restarted on a freeze, and decoders replaced after they stalled.
+    pub dave_unknown: u64,
+    pub keyframes: u64,
+    pub freezes: u64,
+    pub frozen_ms: u64,
+    pub resyncs: u64,
+    pub decoder_restarts: u64,
 }
 
 impl ReceiveTally {
@@ -116,6 +238,14 @@ impl ReceiveTally {
             refused: self.refused.saturating_sub(earlier.refused),
             decoder_dropped: self.decoder_dropped.saturating_sub(earlier.decoder_dropped),
             decoder_lost: self.decoder_lost.saturating_sub(earlier.decoder_lost),
+            dave_unknown: self.dave_unknown.saturating_sub(earlier.dave_unknown),
+            keyframes: self.keyframes.saturating_sub(earlier.keyframes),
+            freezes: self.freezes.saturating_sub(earlier.freezes),
+            frozen_ms: self.frozen_ms.saturating_sub(earlier.frozen_ms),
+            resyncs: self.resyncs.saturating_sub(earlier.resyncs),
+            decoder_restarts: self
+                .decoder_restarts
+                .saturating_sub(earlier.decoder_restarts),
         };
         let seconds = elapsed.as_secs_f64().max(0.001);
         let kbps = (delta.video_bytes as f64 * 8.0 / seconds / 1000.0).round() as u64;
@@ -318,21 +448,7 @@ impl Receivers {
         if self.sources.len() >= MAX_SOURCES {
             return Err("Too many video sources");
         }
-        self.sources.push(Source {
-            ssrc,
-            rtx,
-            user,
-            assembler: Assembler::default(),
-            window: Window::default(),
-            // A decoder cannot start from a delta picture.
-            awaiting: true,
-            last_pli: None,
-            stats: Stats::new(VIDEO_CLOCK),
-            bytes_received: 0,
-            nacks: 0,
-            plis: 0,
-            resets: 0,
-        });
+        self.sources.push(Source::new(ssrc, rtx, user));
         Ok(())
     }
 
@@ -479,6 +595,8 @@ impl Receivers {
         };
         if keyframe {
             source.awaiting = false;
+            source.keyframes_accepted += 1;
+            source.last_keyframe = Some(Instant::now());
             return true;
         }
         !source.awaiting
@@ -490,6 +608,7 @@ impl Receivers {
     pub fn feedback(&mut self, own_ssrc: u32, now: Instant) -> Vec<([u8; 8], Vec<u8>)> {
         let mut out = Vec::new();
         for source in &mut self.sources {
+            source.watch_freeze(now);
             if let Some(nack) = source.window.nack(own_ssrc, source.ssrc, now) {
                 source.nacks += 1;
                 out.push(nack);
@@ -539,6 +658,8 @@ impl Receivers {
             refused: self.handed.refused,
             decoder_dropped: self.handed.decoder_dropped,
             decoder_lost: self.handed.decoder_lost,
+            dave_unknown: self.handed.dave_unknown,
+            decoder_restarts: self.handed.decoder_restarts,
             ..ReceiveTally::default()
         };
         if let Some(transport) = &self.transport {
@@ -553,6 +674,10 @@ impl Receivers {
             tally.repaired += source.window.repaired;
             tally.expired += source.window.expired_packets;
             tally.window_resets += source.resets;
+            tally.keyframes += source.keyframes_accepted;
+            tally.freezes += source.freezes;
+            tally.frozen_ms += source.frozen_ms;
+            tally.resyncs += source.resyncs;
         }
         tally
     }
@@ -599,6 +724,9 @@ pub(crate) fn hand_over(
     let mut offered = 0;
     for unit in ready {
         if !dave.contains(unit.user) {
+            // The chain is broken for this user whatever comes next: only a keyframe may restart it.
+            receivers.handed.dave_unknown += 1;
+            receivers.require_keyframe(unit.user);
             continue;
         }
         let Ok(plain) = dave.decrypt(unit.user, davey::MediaType::VIDEO, &unit.data) else {
@@ -621,6 +749,10 @@ pub(crate) fn hand_over(
         receivers.handed.decoder_lost += 1;
         receivers.require_keyframe(user);
     }
+    for user in decoders.take_stalled(now) {
+        receivers.handed.decoder_restarts += 1;
+        receivers.require_keyframe(user);
+    }
     offered
 }
 
@@ -637,10 +769,16 @@ struct DecoderStats {
     frames_received: AtomicU64,
     frames_decoded: AtomicU64,
     keyframes_decoded: AtomicU64,
+    /// Decode calls that failed.
+    errors: AtomicU64,
     backend: Mutex<Option<String>>,
 }
 
 struct Slot {
+    /// Access units given to the decoder and pictures it gave back, when the stall check last looked, and since when
+    /// units went in with no picture coming out.
+    checked: (u64, u64),
+    starved_since: Option<Instant>,
     send: mpsc::SyncSender<Job>,
     /// The decoder refused something and wants a keyframe.
     lost: Arc<AtomicBool>,
@@ -736,6 +874,36 @@ impl Decoders {
     pub fn remove(&mut self, user: u64) {
         self.slots.remove(&user);
         self.failed.remove(&user);
+    }
+
+    /// Users whose decoder has been given access units for [`DECODER_STALL`] without giving back a picture. Their
+    /// decoder is dropped (its thread ends) and a fresh one starts with the next keyframe.
+    pub fn take_stalled(&mut self, now: Instant) -> Vec<u64> {
+        let mut stalled = Vec::new();
+        for (user, slot) in &mut self.slots {
+            let fed = slot.stats.frames_received.load(Ordering::Relaxed);
+            let decoded = slot.stats.frames_decoded.load(Ordering::Relaxed);
+            let (was_fed, was_decoded) = std::mem::replace(&mut slot.checked, (fed, decoded));
+            if decoded != was_decoded || fed == was_fed && slot.starved_since.is_none() {
+                slot.starved_since = None;
+                continue;
+            }
+            let since = *slot.starved_since.get_or_insert(now);
+            if now.saturating_duration_since(since) >= DECODER_STALL {
+                tracing::warn!(
+                    fed = fed - was_fed,
+                    decoded,
+                    errors = slot.stats.errors.load(Ordering::Relaxed),
+                    stalled_ms = now.saturating_duration_since(since).as_millis() as u64,
+                    "video decoder gives no pictures for its access units; starting a new one"
+                );
+                stalled.push(*user);
+            }
+        }
+        for user in &stalled {
+            self.slots.remove(user);
+        }
+        stalled
     }
 
     pub fn video_stats(&self, user: u64) -> Option<DecodedVideoSnapshot> {
@@ -845,6 +1013,7 @@ impl Decoders {
                         }
                         Ok(None) => {}
                         Err(DecodeError::NeedKeyframe | DecodeError::Failed) => {
+                            decoder_stats.errors.fetch_add(1, Ordering::Relaxed);
                             flag.store(true, Ordering::Release);
                         }
                         Err(DecodeError::Invalid) => {}
@@ -861,6 +1030,8 @@ impl Decoders {
             .ok()
             .filter(|ok| *ok)?;
         Some(Slot {
+            checked: (0, 0),
+            starved_since: None,
             send,
             lost,
             playout: Playout::default(),
@@ -1085,6 +1256,53 @@ mod tests {
         }
         .since(&tally, Duration::from_secs(1));
         assert_eq!(kbps, 5000);
+    }
+
+    #[test]
+    fn a_source_frozen_while_packets_arrive_restarts_its_receive_state_and_keeps_asking() {
+        let start = Instant::now();
+        let at = |ms: u64| start + Duration::from_millis(ms);
+        let mut receivers = Receivers::default();
+        receivers.announce(5, 100, 101).unwrap();
+        let mut out = Vec::new();
+        // One keyframe, then the chain breaks (a picture the decoder refused, say) and only delta pictures follow.
+        receivers.push(rtp(101, 100, 1, true, &[0x65, 1]), at(0));
+        receivers.drain(at(0), &mut out);
+        assert!(receivers.accept(5, true));
+        receivers.require_keyframe(5);
+        let mut plis = 0;
+        for step in 1..=70u16 {
+            let now = at(u64::from(step) * 100);
+            receivers.push(rtp(101, 100, 1 + step, true, &[0x41, 1]), now);
+            receivers.drain(now, &mut out);
+            plis += receivers
+                .feedback(7, now)
+                .iter()
+                .filter(|(header, _)| header[1] == 206)
+                .count();
+            if step == 25 {
+                let tally = receivers.tally();
+                assert_eq!(
+                    (tally.freezes, tally.resyncs),
+                    (1, 0),
+                    "warned at two seconds"
+                );
+            }
+        }
+        let tally = receivers.tally();
+        assert_eq!(tally.freezes, 1, "one freeze, warned once");
+        assert_eq!(tally.resyncs, 2, "restarted at three and at six seconds");
+        assert!(plis >= 30, "keyframe requests went on throughout: {plis}");
+        // A keyframe ends the freeze; its length is counted.
+        assert!(receivers.accept(5, true));
+        let _ = receivers.feedback(7, at(7_100));
+        let tally = receivers.tally();
+        assert_eq!((tally.keyframes, tally.frozen_ms), (2, 7_000));
+        // A source that sends nothing is paused, not frozen.
+        receivers.require_keyframe(5);
+        let _ = receivers.feedback(7, at(9_000));
+        let _ = receivers.feedback(7, at(20_000));
+        assert_eq!(receivers.tally().resyncs, 2);
     }
 
     #[test]

@@ -28,6 +28,25 @@ const DEFERRED_FACES: [&str; 10] = [
     "f83f3e7b5185847e", // ABC Ginto Discord Nord 700 upright (the Discover hero)
 ];
 
+/// Faces read so far and their bytes, all of which the text system keeps for as long as the app runs.
+static LOADED_FACES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static LOADED_BYTES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+fn note_loaded(faces: &[Vec<u8>]) {
+    use std::sync::atomic::Ordering::Relaxed;
+    LOADED_FACES.fetch_add(faces.len(), Relaxed);
+    LOADED_BYTES.fetch_add(faces.iter().map(Vec::len).sum(), Relaxed);
+}
+
+/// The faces read so far, for the memory report.
+pub(crate) fn loaded_size() -> crate::mem_size::Size {
+    use std::sync::atomic::Ordering::Relaxed;
+    crate::mem_size::Size {
+        items: LOADED_FACES.load(Relaxed),
+        bytes: LOADED_BYTES.load(Relaxed),
+    }
+}
+
 pub(crate) fn cache_dir() -> Result<PathBuf> {
     let dir = crate::storage::data_dir()
         .context("LOCALAPPDATA is not set")?
@@ -59,11 +78,15 @@ fn load_cached_set(hashes: &[&str]) -> Option<Vec<Vec<u8>>> {
         }
         faces.push(bytes);
     }
+    note_loaded(&faces);
     Some(faces)
 }
 
 async fn load_set(client: &dc_http::Client, hashes: &[&str]) -> Result<Vec<Vec<u8>>> {
-    futures_util::future::try_join_all(hashes.iter().map(|hash| face(client, hash))).await
+    let faces =
+        futures_util::future::try_join_all(hashes.iter().map(|hash| face(client, hash))).await?;
+    note_loaded(&faces);
+    Ok(faces)
 }
 
 #[cfg_attr(not(feature = "capture"), allow(dead_code))]
@@ -91,10 +114,12 @@ pub async fn load_core(client: &dc_http::Client) -> Result<Vec<Vec<u8>>> {
     load_set(client, &CORE_FACES).await
 }
 
+#[cfg_attr(feature = "capture", allow(dead_code))]
 pub fn load_cached_deferred() -> Option<Vec<Vec<u8>>> {
     load_cached_set(&DEFERRED_FACES)
 }
 
+#[cfg_attr(feature = "capture", allow(dead_code))]
 pub async fn load_deferred(client: &dc_http::Client) -> Result<Vec<Vec<u8>>> {
     load_set(client, &DEFERRED_FACES).await
 }

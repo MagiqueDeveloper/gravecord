@@ -2462,6 +2462,16 @@ pub(crate) async fn step(
             root.update(cx, |root, cx| root.show_app_toast("Copied!", cx));
             "motion toast: show".to_owned()
         }
+        // The size of the selected text, never the text: `selection: <chars> chars, <lines> lines`.
+        ["selection"] => {
+            let text = root.update(cx, |root, _| root.selected_text());
+            let lines = if text.is_empty() {
+                0
+            } else {
+                text.lines().count()
+            };
+            format!("selection: {} chars, {lines} lines", text.chars().count())
+        }
         ["toast", "hide"] => {
             root.update(cx, |root, cx| {
                 root.app_toast = None;
@@ -2581,10 +2591,11 @@ fn open_dialog(
                 waveform: None,
                 ..dc_state::Attachment::default()
             };
-            root.texts.insert(
-                super::files::text_key(&attachment),
-                "first line of the file\nsecond line of the file".to_owned(),
-            );
+            let text = (1..=60)
+                .map(|line| format!("line {line} of the file, long enough to select across words"))
+                .collect::<Vec<_>>()
+                .join("\n");
+            root.texts.insert(super::files::text_key(&attachment), text);
             root.file_expanded = Some(attachment);
             "dialog: file expanded".to_owned()
         }

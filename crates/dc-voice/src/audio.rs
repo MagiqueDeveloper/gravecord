@@ -447,6 +447,7 @@ fn run(
     // Every five seconds the debug log gets how many microphone frames came and how loud, and how many were played.
     let mut tally_at = Instant::now() + Duration::from_secs(5);
     let (mut captured, mut played, mut loudest) = (0u32, 0u32, 0f32);
+    let mut send = SendTally::default();
     // A live call keeps its place while a device is away: failures reopen, never end the call.
     while !gate.stopped.load(Ordering::Acquire) {
         let now = Instant::now();
@@ -622,8 +623,12 @@ fn run(
             }
             let active_capture = gate.capture();
             let active_loopback = gate.loopback();
+            let before = frame;
             let gate_open = (active_capture || active_loopback)
                 && process_frame(&mut frame, &mut processor, &mut voice, &prefs().processing);
+            if active_capture {
+                send.frame(&before, &frame, gate_open);
+            }
             if let Some(recorder) = &mut recorder {
                 recorder.record(crate::recorder::Track::Sent, &frame);
             }
@@ -652,6 +657,7 @@ fn run(
                 playing = gate.playback(),
                 "voice audio tally"
             );
+            send.log(processor.take_suppressed_energy());
             (captured, played, loudest) = (0, 0, 0.0);
             tally_at = now + Duration::from_secs(5);
         }
@@ -698,6 +704,106 @@ fn run_simulated(
         }
     }
 }
+
+/// What the microphone chain did over the call log's five seconds, for the debug log: levels before and after the
+/// processors, the gate, the denoiser's misses, boost, speech level and frames handed to the standard suppressor, and
+/// the microphone frames lost before the worker got them.
+#[derive(Default)]
+struct SendTally {
+    frames: u32,
+    /// Frames of exact digital silence from the device.
+    zero: u32,
+    open: u32,
+    /// Times the gate closed after being open.
+    closes: u32,
+    was_open: bool,
+    /// Energy before and after the processors: over every frame, and over the frames the gate let out.
+    input: f64,
+    output: f64,
+    open_input: f64,
+    open_output: f64,
+    /// The loudest frame after the processors, as a peak.
+    peak: f32,
+    fallbacks: u64,
+    dropped: u64,
+    /// Frames the standard suppressor carried in DeepFilterNet's place (loading, falling behind, a quiet microphone).
+    standard: u64,
+}
+
+fn energy(frame: &Frame) -> f64 {
+    frame.iter().map(|s| f64::from(*s) * f64::from(*s)).sum()
+}
+
+fn level_db(energy: f64, frames: u32) -> f32 {
+    if frames == 0 || energy <= 0.0 {
+        return -100.0;
+    }
+    (10.0 * (energy / (f64::from(frames) * 960.0)).log10()).max(-100.0) as f32
+}
+
+impl SendTally {
+    fn frame(&mut self, before: &Frame, after: &Frame, open: bool) {
+        self.frames += 1;
+        let input = energy(before);
+        self.zero += u32::from(input == 0.0);
+        self.input += input;
+        self.output += energy(after);
+        if open {
+            self.open += 1;
+            self.open_input += input;
+            self.open_output += energy(after);
+            self.peak = after.iter().fold(self.peak, |peak, s| peak.max(s.abs()));
+        } else if self.was_open {
+            self.closes += 1;
+        }
+        self.was_open = open;
+    }
+
+    fn log(&mut self, suppressed: f64) {
+        let fallbacks = crate::process::DEEP_FALLBACKS.load(Ordering::Relaxed);
+        let dropped = CAPTURE_DROPPED.load(Ordering::Relaxed);
+        let standard = crate::process::DEEP_STANDARD_FRAMES.load(Ordering::Relaxed);
+        if self.frames > 0 {
+            let open_in = level_db(self.open_input, self.open);
+            let open_out = level_db(self.open_output, self.open);
+            debug!(
+                frames = self.frames,
+                zero_frames = self.zero,
+                input_db = level_db(self.input, self.frames),
+                suppressed_db = level_db(suppressed, self.frames),
+                output_db = level_db(self.output, self.frames),
+                sent_input_db = open_in,
+                sent_db = open_out,
+                chain_gain_db = if self.open > 0 {
+                    open_out - open_in
+                } else {
+                    0.0
+                },
+                sent_peak = self.peak,
+                gate_open = self.open,
+                gate_closes = self.closes,
+                denoiser_late = fallbacks.saturating_sub(self.fallbacks),
+                denoiser_boost_db =
+                    f32::from_bits(crate::process::DEEP_BOOST.load(Ordering::Relaxed)),
+                denoiser_speech_db =
+                    f32::from_bits(crate::process::DEEP_SPEECH_LEVEL.load(Ordering::Relaxed)),
+                denoiser_standard_frames = standard.saturating_sub(self.standard),
+                capture_dropped = dropped.saturating_sub(self.dropped),
+                "voice microphone tally"
+            );
+        }
+        *self = SendTally {
+            was_open: self.was_open,
+            fallbacks,
+            dropped,
+            standard,
+            ..SendTally::default()
+        };
+    }
+}
+
+/// Microphone frames the device callback could not hand the worker (its ring was full), process-wide.
+static CAPTURE_DROPPED: AtomicU64 = AtomicU64::new(0);
 
 /// One microphone frame through the processors and the voice gate; the meter follows. True when it goes out.
 pub(crate) fn process_frame(
@@ -1016,7 +1122,9 @@ impl Capture {
                 self.index += 1;
                 if self.index == 960 {
                     // A full ring drops this frame; the worker drains it every 5 ms.
-                    let _ = self.output.push(self.frame);
+                    if self.output.push(self.frame).is_err() {
+                        CAPTURE_DROPPED.fetch_add(1, Ordering::Relaxed);
+                    }
                     self.index = 0;
                 }
                 self.phase += self.step;

@@ -81,25 +81,39 @@ impl Config {
         Ok(())
     }
 
-    /// Pictures from one keyframe to the next when nothing asks for one: two seconds, our own rule. Measured against
-    /// one keyframe a minute (`quality::quality_of_a_long_group_of_pictures`, hardware encoder, 9 Mb/s): without the
-    /// periodic ones the 4-second mean is 2 to 3 dB higher at 1440p 60 (each periodic keyframe comes out about 11 dB
-    /// below the pictures before it), but when the share opens at 2 Mb/s and then climbs, as a real one does, still
-    /// text in the last second is 0.7 to 1.2 dB lower: the encoder leaves unchanged blocks alone, so only a keyframe
-    /// redraws a page at the higher rate. The clip buffer also cuts its windows at keyframes. So they stay.
+    /// Pictures from one keyframe to the next when nothing asks for one. A camera keeps two seconds, our own rule.
+    ///
+    /// A screen share makes keyframes only when asked for, as the official engine does by default (`keyframeInterval=0`
+    /// in module 31595; only the server's `keyframe_interval` turns periodic ones on, and the sender then asks for
+    /// them). The encoder APIs have no portable "never", so the interval is [`SCREEN_GOP`] pictures. The two-second
+    /// group it replaces cost the stream its bandwidth: on the hardware encoder a periodic keyframe of a still screen
+    /// is 24 to 37 average pictures, four times a requested one (`bench::bench_screen_keyframe_sizes_by_rate`,
+    /// `bench_screen_requested_keyframe_payback`), and every one of them read as congestion to the delay-based
+    /// estimate (dc-voice's `video::lossy::a_screen_share_without_periodic_keyframes_keeps_its_estimate_near_the_link`:
+    /// on a 1.2 Mb/s link with 1% loss the target sat on its 500 kb/s floor). It also lowered the picture: the 4-second mean is 2 to 3 dB higher without
+    /// it at 1440p 60, as each periodic keyframe comes out about 11 dB below the pictures before it
+    /// (`quality::quality_of_a_long_group_of_pictures`). What it still did, the clip buffer's cut points, the stream
+    /// asks for while clipping is on.
     fn gop(&self) -> u32 {
         #[cfg(test)]
-        if LONG_GOP.with(std::cell::Cell::get) {
-            return self.fps * 60;
+        if TWO_SECOND_GOP.with(std::cell::Cell::get) {
+            return self.fps * 2;
         }
-        self.fps * 2
+        match self.content {
+            Content::Camera => self.fps * 2,
+            Content::Screen => SCREEN_GOP,
+        }
     }
 }
 
+/// The group of pictures of a screen share: 65 535 pictures, 18 minutes at 60 fps.
+const SCREEN_GOP: u32 = u16::MAX as u32;
+
 #[cfg(test)]
 thread_local! {
-    /// Encoders opened on this thread make a keyframe a minute instead of every two seconds (the quality comparison).
-    pub(crate) static LONG_GOP: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Encoders opened on this thread make a keyframe every two seconds, as screen shares did before (the quality
+    /// comparison).
+    pub(crate) static TWO_SECOND_GOP: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// The hardware encoder has stalled when it took this many pictures in a row and gave nothing back for
@@ -447,6 +461,48 @@ impl Encoder {
             return self.encode_software(yuv, chroma, true, at);
         }
         self.encode_software(yuv, chroma, force_keyframe, at)
+    }
+
+    /// Opens the running encoder again (a fresh session starts a new reference chain with a keyframe), or with
+    /// `software` hands the stream to openh264. For an encoder that stopped answering keyframe requests.
+    pub(crate) fn restart(&mut self, software: bool) -> Result<()> {
+        self.oversized_keyframe = true;
+        #[cfg(any(windows, target_os = "linux"))]
+        if self.hardware.is_some() {
+            if software {
+                self.fall_back()?;
+                self.oversized_keyframe = true;
+                return Ok(());
+            }
+            // Release the scarce session before opening its replacement.
+            self.hardware = None;
+            self.empty_run = 0;
+            self.reopened_at = Some(std::time::Instant::now());
+            match hw::Encoder::new_with_gop(self.current_config(), self.gop_override) {
+                Ok(hardware) => {
+                    self.hardware = Some(hardware);
+                    self.last_output = std::time::Instant::now();
+                    self.oversized_keyframe = true;
+                    return Ok(());
+                }
+                Err(error) => {
+                    tracing::warn!(
+                        "hardware H.264 encoder did not reopen ({error}); using openh264"
+                    );
+                    self.fall_back()?;
+                    self.oversized_keyframe = true;
+                    return Ok(());
+                }
+            }
+        }
+        let _ = software;
+        self.bitrate = self.target;
+        self.software = Some(software_encoder(
+            self.config,
+            self.bitrate,
+            self.gop_override,
+        )?);
+        Ok(())
     }
 
     /// The configuration a reopened encoder starts with: the caller's target, paced again once pictures arrive.
@@ -995,6 +1051,29 @@ pub(crate) mod tests {
         assert!(!encoder.set_bitrate(2_100_000).unwrap());
         assert!(encoder.set_bitrate(1_000_000).unwrap());
         assert!(!encoder.set_bitrate(1_000_000).unwrap());
+    }
+
+    #[test]
+    fn a_restarted_encoder_answers_with_a_keyframe() {
+        let mut encoder = Encoder::software(config(64, 64)).unwrap();
+        let yuv = vec![128u8; 64 * 64 * 3 / 2];
+        let first = encoder
+            .encode(&yuv, Chroma::Planar, false)
+            .unwrap()
+            .unwrap();
+        assert!(first.keyframe);
+        let delta = encoder.encode(&yuv, Chroma::Planar, false).unwrap();
+        assert!(delta.is_none_or(|output| !output.keyframe));
+        encoder.restart(true).unwrap();
+        assert_eq!(encoder.backend(), Backend::Software);
+        let after = encoder
+            .encode(&yuv, Chroma::Planar, false)
+            .unwrap()
+            .unwrap();
+        assert!(
+            after.keyframe,
+            "the first picture after a restart starts a new chain"
+        );
     }
 
     #[test]

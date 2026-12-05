@@ -135,12 +135,17 @@ fn expand_shots(script: &str, frames: &Path) -> (String, Vec<String>) {
         .split(';')
         .map(|step| {
             let step = step.trim();
-            match step.strip_prefix("shot @") {
+            // `overlay shot @<screen>/<variant>` names a frame of the overlay window the same way.
+            let (verb, rest) = match step.strip_prefix("overlay shot @") {
+                Some(key) => ("overlay shot", Some(key)),
+                None => ("shot", step.strip_prefix("shot @")),
+            };
+            match rest {
                 Some(key) => {
                     let key = key.trim();
                     named.push(key.to_owned());
                     format!(
-                        "shot {}",
+                        "{verb} {}",
                         frames.join(format!("{}.png", frame_stem(key))).display()
                     )
                 }
@@ -2248,6 +2253,17 @@ mod tests {
         assert_eq!(named, ["settings/a-darker-cozy", "settings/b"]);
         assert!(script.contains("shot out"));
         assert!(script.contains("settings__a-darker-cozy.png"));
+    }
+
+    #[test]
+    fn overlay_shots_point_into_the_frame_folder_too() {
+        let (script, named) = expand_shots(
+            "overlay demo; overlay shot @overlay/voice-icons",
+            Path::new("out"),
+        );
+        assert_eq!(named, ["overlay/voice-icons"]);
+        assert!(script.contains("overlay shot out"));
+        assert!(script.contains("overlay__voice-icons.png"));
     }
 
     #[test]

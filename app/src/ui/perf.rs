@@ -19,6 +19,7 @@ impl Root {
         let mut shop = crate::perf::Size::default();
         let mut large = crate::perf::Size::default();
         let mut widest = 0;
+        let mut largest: Vec<(usize, String)> = Vec::new();
         for (key, image) in &self.images {
             let dimensions = image::ImageReader::new(std::io::Cursor::new(&image.bytes))
                 .with_guessed_format()
@@ -33,9 +34,11 @@ impl Root {
                 if bytes >= 1024 * 1024 {
                     large.add(1, bytes);
                     widest = widest.max(width.max(height));
+                    largest.push((bytes, format!("{key}@{width}x{height}")));
                 }
             }
         }
+        largest.sort_by_key(|large| std::cmp::Reverse(large.0));
         fields.push(("images_decoded_est", decoded));
         fields.push(("decoded_shop", shop));
         fields.push(("decoded_1mb_plus", large));
@@ -102,6 +105,10 @@ impl Root {
             line.push_str(&format!("{name}={size} "));
         }
         line.push_str(&format!("cache_bytes_total={total}"));
+        // The largest decoded pictures by key, to tell which views hold them.
+        for (_, name) in largest.iter().take(6) {
+            line.push_str(&format!(" large={name}"));
+        }
         line
     }
 

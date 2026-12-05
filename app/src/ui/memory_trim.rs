@@ -70,6 +70,20 @@ impl Root {
 
     /// Releases what the surfaces hold that no view is using.
     fn trim_memory(&mut self, cx: &mut gpui::App) {
+        self.trim_memory_with(false, cx);
+        self.update_power_mode(cx);
+    }
+
+    /// The timer's pass with the encoded pictures held to their pressure budgets, then the stores that are fetched
+    /// again on their own: the messages of channels shown nowhere, and the fetched profiles of people not shown.
+    pub(super) fn trim_memory_under_pressure(&mut self, cx: &mut gpui::App) {
+        self.trim_memory_with(true, cx);
+        self.clear_unshown_channels();
+        let keep_users = self.shown_users();
+        prune_profiles(&mut self.fetched, &mut self.requested, &keep_users);
+    }
+
+    fn trim_memory_with(&mut self, pressure: bool, cx: &mut gpui::App) {
         let now = Instant::now();
         self.sticker_ui.player.borrow_mut().trim_idle(now);
         self.profile_effects.borrow_mut().trim_idle(now);
@@ -102,7 +116,7 @@ impl Root {
         } else {
             std::collections::HashMap::new()
         };
-        let under_pressure = self.combined_media_bytes() > COMBINED_PRESSURE_BYTES;
+        let under_pressure = pressure || self.combined_media_bytes() > COMBINED_PRESSURE_BYTES;
         let dropped = if under_pressure {
             self.images.evict_with_shop_idle(
                 super::image_retry::now_ms(),
@@ -132,21 +146,76 @@ impl Root {
             super::image_cache::release(&released, cx);
         }
         for key in dropped {
+            #[cfg(feature = "capture")]
+            if crate::net::is_picker_image(&key) {
+                super::gif_tiles::losses::bump(&super::gif_tiles::losses::EVICTED_PICKER);
+            }
             self.requested.remove(&key);
         }
         self.truncate_closed_channels();
         self.prune_ephemeral_fetched();
     }
 
-    fn prune_ephemeral_fetched(&mut self) {
-        let keep_users = [
+    /// The people whose fetched profile is on screen: this account, the open profiles, the open DM's recipient.
+    fn shown_users(&self) -> [Option<dc_state::Id>; 4] {
+        [
             self.stores.current_user.as_ref().map(|user| user.id),
             self.profile.as_ref().map(|profile| profile.user),
             self.full_profile.as_ref().map(|profile| profile.user),
             self.current_dm()
                 .and_then(|channel| self.stores.dm_recipient(channel))
                 .map(|user| user.id),
-        ];
+        ]
+    }
+
+    /// Forgets the messages of every channel that no surface shows, as the store does for a channel whose kept links
+    /// expired (`clear_messages`): opening the channel fetches its newest page again. A channel that holds anything the
+    /// server cannot give back is kept: a message being sent or that failed, an ephemeral message, a message the
+    /// message logger kept.
+    fn clear_unshown_channels(&mut self) {
+        let mut shown: std::collections::HashSet<dc_state::Id> = std::collections::HashSet::new();
+        shown.extend(self.channel);
+        shown.extend(self.thread_side.as_ref().map(|side| side.thread));
+        shown.extend(super::plugin_hooks::sidebar_chat::shown_channels());
+        // A shown channel's "started a thread" cards and the thread browser's cards show their threads' latest
+        // message, which is not fetched again while they stay open.
+        let referenced: Vec<dc_state::Id> = shown
+            .iter()
+            .filter_map(|channel| self.stores.messages.get(channel))
+            .flat_map(|messages| {
+                messages
+                    .iter()
+                    .filter_map(|message| message.reference_channel_id)
+            })
+            .collect();
+        shown.extend(referenced);
+        if (self.thread_browser.is_some() || self.thread_modal)
+            && let Some(guild) = self.current_guild()
+        {
+            shown.extend(guild.threads.iter().map(|thread| thread.id));
+        }
+        let logged = super::plugin_hooks::message_logger_logged();
+        let gone: Vec<dc_state::Id> = self
+            .stores
+            .messages
+            .iter()
+            .filter(|(channel, messages)| {
+                !shown.contains(*channel)
+                    && messages.iter().all(|message| {
+                        message.state == dc_state::MessageState::Sent
+                            && message.flags & FLAG_EPHEMERAL == 0
+                            && !logged.contains(&message.id)
+                    })
+            })
+            .map(|(channel, _)| *channel)
+            .collect();
+        for channel in gone {
+            self.stores.clear_messages(channel);
+        }
+    }
+
+    fn prune_ephemeral_fetched(&mut self) {
+        let keep_users = self.shown_users();
         prune_ephemeral_keys(
             &mut self.fetched,
             &mut self.requested,
@@ -185,6 +254,34 @@ fn shown_picker_ids(
         .filter(|key| crate::net::is_picker_image(key))
         .filter_map(|key| id_of(key))
         .collect()
+}
+
+/// `EPHEMERAL` of the message flags.
+const FLAG_EPHEMERAL: u64 = 1 << 6;
+
+/// Drops every fetched profile but those of `keep_users`; a profile opened later is fetched again.
+fn prune_profiles(
+    fetched: &mut std::collections::HashMap<String, serde_json::Value>,
+    requested: &mut std::collections::HashSet<String>,
+    keep_users: &[Option<dc_state::Id>],
+) {
+    let gone: Vec<String> = fetched
+        .keys()
+        .filter(|key| {
+            key.strip_prefix("profile:").is_some_and(|rest| {
+                let id = rest
+                    .split(':')
+                    .next()
+                    .and_then(|s| s.parse::<dc_state::Id>().ok());
+                !id.is_some_and(|id| keep_users.iter().flatten().any(|kept| *kept == id))
+            })
+        })
+        .cloned()
+        .collect();
+    for key in gone {
+        fetched.remove(&key);
+        requested.remove(&key);
+    }
 }
 
 fn prune_ephemeral_keys(
@@ -287,6 +384,21 @@ mod tests {
         let mut list: Vec<u32> = (0..MESSAGE_LIMIT as u32).collect();
         assert!(!keep_newest(&mut list));
         assert_eq!(list.len(), MESSAGE_LIMIT);
+    }
+
+    #[test]
+    fn under_pressure_only_the_shown_peoples_profiles_stay() {
+        let mut fetched = std::collections::HashMap::new();
+        let mut requested = std::collections::HashSet::new();
+        for key in ["profile:7", "profile:8:42", "profile:9", "pins:3"] {
+            fetched.insert(key.to_owned(), serde_json::json!({}));
+            requested.insert(key.to_owned());
+        }
+        prune_profiles(&mut fetched, &mut requested, &[Some(7), None]);
+        let mut left: Vec<_> = fetched.keys().cloned().collect();
+        left.sort();
+        assert_eq!(left, vec!["pins:3", "profile:7"]);
+        assert!(!requested.contains("profile:8:42"));
     }
 
     #[test]

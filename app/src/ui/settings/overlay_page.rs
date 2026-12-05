@@ -544,6 +544,10 @@ impl Root {
             deaf: false,
             server_deaf: false,
             video: false,
+            local_mute: false,
+            video_disabled: false,
+            watching: false,
+            streaming: false,
             current: id == 1,
         };
         let rows = vec![

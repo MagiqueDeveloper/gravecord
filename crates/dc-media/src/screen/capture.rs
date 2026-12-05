@@ -739,7 +739,7 @@ impl Capture {
         let session = pool
             .CreateCaptureSession(&item)
             .map_err(|e| failed("capture session", &e))?;
-        {
+        if let Some(cursor) = cursor_capture(source, cursor) {
             let _ = session.SetIsCursorCaptureEnabled(cursor);
         }
         // Pace WGC callbacks proportionally to the requested stream rate (with a 10% phase margin) instead of waking
@@ -951,6 +951,17 @@ impl Drop for Capture {
                 }
             }
         }
+    }
+}
+
+/// What the session is told about the pointer, `None` to leave its default (captured). A window's capture never turns
+/// cursor capture off: on some Windows builds and drivers that makes the system pointer vanish over the captured
+/// window, a fullscreen game most of all, for as long as the capture runs. Its pictures then show the pointer where
+/// the window shows it. A display follows `wanted`.
+pub(crate) fn cursor_capture(source: SourceId, wanted: bool) -> Option<bool> {
+    match source {
+        SourceId::Window(_) => None,
+        SourceId::Display(_) => Some(wanted),
     }
 }
 
@@ -1266,6 +1277,15 @@ fn min_update_interval_100ns(fps: u32) -> i64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_window_capture_never_turns_cursor_capture_off() {
+        // The clip buffer and the picker thumbnails ask for no cursor, Go Live for one: a window keeps the default.
+        assert_eq!(cursor_capture(SourceId::Window(0x1234), false), None);
+        assert_eq!(cursor_capture(SourceId::Window(0x1234), true), None);
+        assert_eq!(cursor_capture(SourceId::Display(1), false), Some(false));
+        assert_eq!(cursor_capture(SourceId::Display(1), true), Some(true));
+    }
 
     #[test]
     fn min_update_interval_scales_with_target_fps() {

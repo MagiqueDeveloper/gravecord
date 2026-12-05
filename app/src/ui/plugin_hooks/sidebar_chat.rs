@@ -62,6 +62,14 @@ pub(in crate::ui) fn editors() -> Vec<Entity<Editor>> {
     COMPOSER_EDITOR.with(|cell| cell.borrow().iter().cloned().collect())
 }
 
+/// The channels the sidebar and its popped-out windows show (`memory_trim.rs` keeps their messages).
+pub(in crate::ui) fn shown_channels() -> Vec<Id> {
+    let mut channels: Vec<Id> =
+        POPOUT_WINDOWS.with(|windows| windows.borrow().keys().copied().collect());
+    channels.extend(active_sidebar_channel().map(|(_, channel)| channel));
+    channels
+}
+
 pub(in crate::ui) fn active_sidebar_channel() -> Option<(Option<Id>, Id)> {
     if !on() {
         return None;

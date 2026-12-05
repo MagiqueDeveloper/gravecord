@@ -283,8 +283,10 @@ fn symbol(process: *mut c_void, address: u64) -> String {
     let length =
         (u32::from_le_bytes(buffer[76..80].try_into().unwrap_or_default()) as usize).min(MAX_NAME);
     let units: Vec<u16> = buffer[84..84 + 2 * length]
-        .chunks_exact(2)
-        .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|pair| u16::from_le_bytes(*pair))
         .collect();
     String::from_utf16_lossy(&units)
 }

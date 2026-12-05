@@ -229,12 +229,15 @@ impl Gif {
     }
 }
 
+/// The address a tile's picture is fetched from: the image proxy's GIFs as animated WebP (module 884037 `b`), and with
+/// the start cache on, Tenor and Giphy files as their compact previews.
 fn runtime_gif_url(src: &str) -> String {
-    if super::start_cache::enabled() {
+    let src = if super::start_cache::enabled() {
         preview_gif_url(src)
     } else {
         src.to_owned()
-    }
+    };
+    super::cdn::picker_picture_url(&src)
 }
 
 /// Two 230px columns: each GIF goes under the shorter one, scaled to the column width, 12px apart.
@@ -813,7 +816,7 @@ impl Root {
                             || self
                                 .gif_tiles
                                 .borrow()
-                                .has_frame(&format!("gif-result:{}", gif.id))
+                                .drawn_on_screen(&format!("gif-result:{}", gif.id))
                     })
             })
             .count();

@@ -2050,7 +2050,7 @@ index 3741851..0f6d669 100644
                      },
                  )
 diff --git a/crates/gpui/src/window.rs b/crates/gpui/src/window.rs
-index 4e2e1a7..0e3ab48 100644
+index 4e2e1a7..0a7f4d9 100644
 --- a/crates/gpui/src/window.rs
 +++ b/crates/gpui/src/window.rs
 @@ -8,8 +8,8 @@ use crate::subscription::SingleSubscriberSet;
@@ -2658,7 +2658,21 @@ index 4e2e1a7..0e3ab48 100644
  
          self.refresh();
  
-@@ -3222,6 +3624,9 @@ impl Window {
+@@ -3205,6 +3607,13 @@ impl Window {
+         self.active.get()
+     }
+ 
++    /// Whether the window has changes it has not drawn, or a drawn frame it has not presented yet. Outside a draw
++    /// this stays true only until the platform's next frame request, so a window that keeps it for seconds while
++    /// shown has stopped drawing.
++    pub fn has_pending_frame(&self) -> bool {
++        self.invalidator.is_dirty() || self.needs_present.get()
++    }
++
+     /// Returns whether this window is considered to be the window
+     /// that currently owns the mouse cursor.
+     /// On mac, this is equivalent to `is_window_active`.
+@@ -3222,6 +3631,9 @@ impl Window {
  
      /// Toggle zoom on the window.
      pub fn zoom_window(&self) {
@@ -2668,7 +2682,7 @@ index 4e2e1a7..0e3ab48 100644
          self.platform_window.zoom();
      }
  
-@@ -3321,6 +3726,70 @@ impl Window {
+@@ -3321,6 +3733,70 @@ impl Window {
          self.platform_window.show_character_palette();
      }
  
@@ -2739,7 +2753,7 @@ index 4e2e1a7..0e3ab48 100644
      /// The scale factor of the display associated with the window. For example, it could
      /// return 2.0 for a "retina" display, indicating that each logical pixel should actually
      /// be rendered as two pixels on screen.
-@@ -3507,6 +3976,12 @@ impl Window {
+@@ -3507,6 +3983,12 @@ impl Window {
      }
  
      fn underline(&self, origin: Point<Pixels>, width: Pixels, style: &UnderlineStyle) -> Underline {
@@ -2752,7 +2766,7 @@ index 4e2e1a7..0e3ab48 100644
          Underline {
              order: 0,
              pad: 0,
-@@ -3683,18 +4158,28 @@ impl Window {
+@@ -3683,18 +4165,28 @@ impl Window {
          // cached paint_range indices in reuse_paint find the handler at the
          // expected position.
          if let Some(input_handler) = self.platform_window.take_input_handler() {
@@ -2788,7 +2802,7 @@ index 4e2e1a7..0e3ab48 100644
          if !cx.mode.skip_drawing() {
              self.draw_roots(cx);
              #[cfg(feature = "profiler")]
-@@ -3716,19 +4201,21 @@ impl Window {
+@@ -3716,19 +4208,21 @@ impl Window {
          // paint_range indices remain valid for reuse_paint on the next frame.
          // Search backwards to find the last Some entry, since reuse_paint may
          // have copied None slots from the previous frame. (Fixes #50456)
@@ -2818,7 +2832,7 @@ index 4e2e1a7..0e3ab48 100644
          self.apply_text_input_configuration(cx);
          let previous = mem::replace(&mut self.focused_text_input, focused_text_input);
          if previous.is_some() != focused_text_input.is_some() {
-@@ -3795,7 +4282,7 @@ impl Window {
+@@ -3795,7 +4289,7 @@ impl Window {
          // panel). `Window::focus` suppresses `refresh` while a draw is in progress, so
          // schedule another frame here to render the new focus state and dispatch the
          // resulting focus events.
@@ -2827,7 +2841,7 @@ index 4e2e1a7..0e3ab48 100644
              self.refresh();
          }
          self.needs_present.set(true);
-@@ -3910,6 +4397,16 @@ impl Window {
+@@ -3910,6 +4404,16 @@ impl Window {
              self.a11y.begin_frame();
          }
  
@@ -2844,7 +2858,7 @@ index 4e2e1a7..0e3ab48 100644
          let _inspector_width: Pixels = rems(30.0).to_pixels(self.rem_size());
          let root_size = {
              #[cfg(any(feature = "inspector", debug_assertions))]
-@@ -3928,14 +4425,8 @@ impl Window {
+@@ -3928,14 +4432,8 @@ impl Window {
              }
          };
  
@@ -2860,7 +2874,7 @@ index 4e2e1a7..0e3ab48 100644
          #[cfg(feature = "profiler")]
          let prepaint_start = Instant::now();
          self.layout_engine
-@@ -3974,6 +4465,7 @@ impl Window {
+@@ -3974,6 +4472,7 @@ impl Window {
  
          self.mouse_hit_test = self.next_frame.hit_test(self.mouse_position);
  
@@ -2868,7 +2882,7 @@ index 4e2e1a7..0e3ab48 100644
          // Now actually paint the elements.
          #[cfg(feature = "profiler")]
          let paint_start = Instant::now();
-@@ -3996,6 +4488,13 @@ impl Window {
+@@ -3996,6 +4495,13 @@ impl Window {
          #[cfg(any(feature = "inspector", debug_assertions))]
          self.paint_inspector_hitbox(cx);
  
@@ -2882,7 +2896,7 @@ index 4e2e1a7..0e3ab48 100644
          #[cfg(feature = "profiler")]
          self.window_profiler
              .record_draw_phases(profiler::DrawPhases {
-@@ -4202,6 +4701,10 @@ impl Window {
+@@ -4202,6 +4708,10 @@ impl Window {
  
              let paint_start = self.paint_index();
              let content_mask = deferred_draw.content_mask;
@@ -2893,7 +2907,7 @@ index 4e2e1a7..0e3ab48 100644
              if let Some(element) = deferred_draw.element.as_mut() {
                  let ((), accessed_entities) = cx.detect_accessed_entities(|cx| {
                      self.with_rendered_view(deferred_draw.current_view, |window| {
-@@ -4217,6 +4720,19 @@ impl Window {
+@@ -4217,6 +4727,19 @@ impl Window {
                  self.reuse_paint(deferred_draw.paint_range.clone());
              }
              let paint_end = self.paint_index();
@@ -2913,7 +2927,7 @@ index 4e2e1a7..0e3ab48 100644
              deferred_draw.paint_range = paint_start..paint_end;
          }
          self.next_frame.deferred_draws = deferred_draws;
-@@ -4289,6 +4805,7 @@ impl Window {
+@@ -4289,6 +4812,7 @@ impl Window {
                      prepaint_range: deferred_draw.prepaint_range.clone(),
                      paint_range: deferred_draw.paint_range.clone(),
                      accessed_entities: deferred_draw.accessed_entities.clone(),
@@ -2921,7 +2935,7 @@ index 4e2e1a7..0e3ab48 100644
                  }),
          );
      }
-@@ -4301,6 +4818,7 @@ impl Window {
+@@ -4301,6 +4825,7 @@ impl Window {
              mouse_listeners_index: self.next_frame.mouse_listeners.len(),
              input_handlers_index: self.next_frame.input_handlers.len(),
              cursor_styles_index: self.next_frame.cursor_styles.len(),
@@ -2929,7 +2943,7 @@ index 4e2e1a7..0e3ab48 100644
              accessed_element_states_index: self.next_frame.accessed_element_states.len(),
              tab_handle_index: self.next_frame.tab_stops.paint_index(),
              line_layout_index: self.text_system.layout_index(),
-@@ -4328,6 +4846,14 @@ impl Window {
+@@ -4328,6 +4853,14 @@ impl Window {
                  .iter_mut()
                  .map(|handler| handler.take()),
          );
@@ -2944,7 +2958,7 @@ index 4e2e1a7..0e3ab48 100644
          self.next_frame.mouse_listeners.extend(
              self.rendered_frame.mouse_listeners
                  [range.start.mouse_listeners_index..range.end.mouse_listeners_index]
-@@ -4416,6 +4942,9 @@ impl Window {
+@@ -4416,6 +4949,9 @@ impl Window {
      ) -> R {
          self.invalidator.debug_assert_paint_or_prepaint();
          if let Some(mask) = mask {
@@ -2954,7 +2968,7 @@ index 4e2e1a7..0e3ab48 100644
              let mask = mask.intersect(&self.content_mask());
              self.content_mask_stack.push(mask);
              let result = f(self);
-@@ -4458,7 +4987,9 @@ impl Window {
+@@ -4458,7 +4994,9 @@ impl Window {
          result
      }
  
@@ -2965,7 +2979,7 @@ index 4e2e1a7..0e3ab48 100644
          &mut self,
          opacity: Option<f32>,
          f: impl FnOnce(&mut Self) -> R,
-@@ -4772,6 +5303,7 @@ impl Window {
+@@ -4772,6 +5310,7 @@ impl Window {
              prepaint_range: PrepaintStateIndex::default()..PrepaintStateIndex::default(),
              paint_range: PaintIndex::default()..PaintIndex::default(),
              accessed_entities: FxHashSet::default(),
@@ -2973,7 +2987,7 @@ index 4e2e1a7..0e3ab48 100644
          });
      }
  
-@@ -4780,10 +5312,201 @@ impl Window {
+@@ -4780,10 +5319,201 @@ impl Window {
      /// for performance reasons.
      ///
      /// This method should only be called as part of the paint phase of element drawing.
@@ -3175,7 +3189,7 @@ index 4e2e1a7..0e3ab48 100644
          let clipped_bounds = bounds.intersect(&content_mask.bounds);
          if !clipped_bounds.is_empty() {
              self.next_frame
-@@ -4816,9 +5539,12 @@ impl Window {
+@@ -4816,9 +5546,12 @@ impl Window {
          let scale_factor = self.scale_factor();
          let content_mask = self.snapped_content_mask();
          let opacity = self.element_opacity();
@@ -3188,7 +3202,7 @@ index 4e2e1a7..0e3ab48 100644
              if shadow.inset {
                  continue;
              }
-@@ -4838,6 +5564,55 @@ impl Window {
+@@ -4838,6 +5571,55 @@ impl Window {
          }
      }
  
@@ -3244,7 +3258,7 @@ index 4e2e1a7..0e3ab48 100644
      /// Paint the inset shadows from `shadows` into the scene at the current z-index. Should
      /// be called after the element's background so the shadow layers on top of the fill.
      /// Drop shadows are skipped; paint those with [`Self::paint_drop_shadows`] before the background.
-@@ -4852,9 +5627,12 @@ impl Window {
+@@ -4852,9 +5634,12 @@ impl Window {
          let scale_factor = self.scale_factor();
          let content_mask = self.snapped_content_mask();
          let opacity = self.element_opacity();
@@ -3257,7 +3271,7 @@ index 4e2e1a7..0e3ab48 100644
              if !shadow.inset {
                  continue;
              }
-@@ -4935,6 +5713,12 @@ impl Window {
+@@ -4935,6 +5720,12 @@ impl Window {
          self.invalidator.debug_assert_paint();
  
          let opacity = self.element_opacity();
@@ -3270,7 +3284,7 @@ index 4e2e1a7..0e3ab48 100644
          let snapped_bounds = self.snap_bounds(quad.bounds);
          let snapped_border_widths = self.snap_border_widths(quad.border_widths);
          let quad = Quad {
-@@ -5009,6 +5793,11 @@ impl Window {
+@@ -5009,6 +5800,11 @@ impl Window {
          let content_mask = self.content_mask();
          let opacity = self.element_opacity();
          path.content_mask = content_mask;
@@ -3282,7 +3296,7 @@ index 4e2e1a7..0e3ab48 100644
          let color: Background = color.into();
          path.color = color.opacity(opacity);
          self.next_frame
-@@ -5042,7 +5831,10 @@ impl Window {
+@@ -5042,7 +5838,10 @@ impl Window {
          self.invalidator.debug_assert_paint();
  
          let scale_factor = self.scale_factor();
@@ -3294,7 +3308,7 @@ index 4e2e1a7..0e3ab48 100644
          let bounds = Bounds {
              origin: origin.map(|c| ScaledPixels(round_to_device_pixel(c.0, scale_factor))),
              size: size(self.snap_stroke(width), self.snap_stroke(height)),
-@@ -5054,7 +5846,7 @@ impl Window {
+@@ -5054,7 +5853,7 @@ impl Window {
              pad: 0,
              bounds,
              content_mask: self.snapped_content_mask(),
@@ -3303,7 +3317,7 @@ index 4e2e1a7..0e3ab48 100644
              color: style.color.unwrap_or_default().opacity(opacity),
              wavy: false.into(),
          });
-@@ -5080,6 +5872,9 @@ impl Window {
+@@ -5080,6 +5879,9 @@ impl Window {
  
          let element_opacity = self.element_opacity();
          let scale_factor = self.scale_factor();
@@ -3313,7 +3327,7 @@ index 4e2e1a7..0e3ab48 100644
          let glyph_origin = origin.scale(scale_factor);
  
          let quantized_origin = Point::new(
-@@ -5100,7 +5895,7 @@ impl Window {
+@@ -5100,7 +5902,7 @@ impl Window {
              glyph_id,
              font_size,
              subpixel_variant,
@@ -3322,7 +3336,7 @@ index 4e2e1a7..0e3ab48 100644
              is_emoji: false,
              subpixel_rendering,
              dilation,
-@@ -5183,6 +5978,8 @@ impl Window {
+@@ -5183,6 +5985,8 @@ impl Window {
          self.invalidator.debug_assert_paint();
  
          let scale_factor = self.scale_factor();
@@ -3331,7 +3345,7 @@ index 4e2e1a7..0e3ab48 100644
          let glyph_origin = origin.scale(scale_factor);
          let integer_origin = glyph_origin.map(|c| ScaledPixels(round_half_toward_zero(c.0)));
          let params = RenderGlyphParams {
-@@ -5190,7 +5987,7 @@ impl Window {
+@@ -5190,7 +5994,7 @@ impl Window {
              glyph_id,
              font_size,
              subpixel_variant: Default::default(),
@@ -3340,7 +3354,7 @@ index 4e2e1a7..0e3ab48 100644
              is_emoji: true,
              subpixel_rendering: false,
              dilation: 0,
-@@ -5242,7 +6039,7 @@ impl Window {
+@@ -5242,7 +6046,7 @@ impl Window {
          self.invalidator.debug_assert_paint();
  
          let element_opacity = self.element_opacity();
@@ -3349,7 +3363,7 @@ index 4e2e1a7..0e3ab48 100644
  
          let params = RenderSvgParams {
              path,
-@@ -5311,6 +6108,9 @@ impl Window {
+@@ -5311,6 +6115,9 @@ impl Window {
      ) -> Result<()> {
          self.invalidator.debug_assert_paint();
  
@@ -3359,7 +3373,7 @@ index 4e2e1a7..0e3ab48 100644
          let visible_bounds = bounds.intersect(&image_bounds);
          if visible_bounds.size.width <= Pixels::ZERO || visible_bounds.size.height <= Pixels::ZERO {
              return Ok(());
-@@ -5319,23 +6119,60 @@ impl Window {
+@@ -5319,23 +6126,60 @@ impl Window {
              return Ok(());
          }
  
@@ -3427,7 +3441,7 @@ index 4e2e1a7..0e3ab48 100644
  
          let visible_bounds_snapped = self.snap_bounds(visible_bounds);
  
-@@ -5411,7 +6248,7 @@ impl Window {
+@@ -5411,7 +6255,7 @@ impl Window {
  
          self.invalidator.debug_assert_paint();
  
@@ -3436,7 +3450,7 @@ index 4e2e1a7..0e3ab48 100644
          let content_mask = self.snapped_content_mask();
          self.next_frame.scene.insert_primitive(PaintSurface {
              order: 0,
-@@ -5421,15 +6258,75 @@ impl Window {
+@@ -5421,15 +6265,75 @@ impl Window {
          });
      }
  
@@ -3512,7 +3526,7 @@ index 4e2e1a7..0e3ab48 100644
          }
  
          Ok(())
-@@ -5444,6 +6341,7 @@ impl Window {
+@@ -5444,6 +6348,7 @@ impl Window {
                      &RenderImageParams {
                          image_id: data.id,
                          frame_index,
@@ -3520,7 +3534,7 @@ index 4e2e1a7..0e3ab48 100644
                      }
                      .into(),
                  )
-@@ -5525,6 +6423,7 @@ impl Window {
+@@ -5525,6 +6430,7 @@ impl Window {
      pub fn layout_bounds(&mut self, layout_id: LayoutId) -> Bounds<Pixels> {
          self.invalidator.debug_assert_prepaint();
  
@@ -3528,7 +3542,7 @@ index 4e2e1a7..0e3ab48 100644
          let scale_factor = self.scale_factor();
          let mut bounds = self
              .layout_engine
-@@ -5665,6 +6564,11 @@ impl Window {
+@@ -5665,6 +6571,11 @@ impl Window {
          }
      }
  
@@ -3540,7 +3554,7 @@ index 4e2e1a7..0e3ab48 100644
      /// Notifies native text services that the focused component's selection changed.
      ///
      /// Text components should call this after application-driven selection changes,
-@@ -5864,6 +6768,7 @@ impl Window {
+@@ -5864,6 +6775,7 @@ impl Window {
      /// Dispatch a mouse, keyboard, or touch event on the window.
      #[profiling::function]
      pub fn dispatch_event(&mut self, event: PlatformInput, cx: &mut App) -> DispatchEventResult {
@@ -3548,7 +3562,7 @@ index 4e2e1a7..0e3ab48 100644
          #[cfg(feature = "profiler")]
          self.window_profiler.begin_input(event.kind_name());
          let update_count_before = self.invalidator.update_count();
-@@ -6918,6 +7823,13 @@ impl Window {
+@@ -6918,6 +7830,13 @@ impl Window {
          self.platform_window.activate();
      }
  
@@ -3562,7 +3576,7 @@ index 4e2e1a7..0e3ab48 100644
      /// Requests that the operating system draw attention to this window.
      pub fn request_attention(&self) {
          self.platform_window.request_attention();
-@@ -6925,14 +7837,31 @@ impl Window {
+@@ -6925,14 +7844,31 @@ impl Window {
  
      /// Minimize the current window at the platform level.
      pub fn minimize_window(&self) {
@@ -3594,7 +3608,7 @@ index 4e2e1a7..0e3ab48 100644
      /// Toggle simple (borderless) fullscreen, where the window covers the entire
      /// screen including the menu bar and, on notched displays, the area around the
      /// notch. Unlike [`Window::toggle_fullscreen`], this does not move the window
-@@ -7157,6 +8086,21 @@ impl Window {
+@@ -7157,6 +8093,21 @@ impl Window {
          }
      }
  
@@ -3616,7 +3630,7 @@ index 4e2e1a7..0e3ab48 100644
      /// Register a callback that can interrupt the closing of the current window based the returned boolean.
      /// If the callback returns false, the window won't be closed.
      pub fn on_window_should_close(
-@@ -8163,6 +9107,37 @@ fn with_element_arena_erased(callback: &mut dyn FnMut(&mut Arena)) -> Result<(),
+@@ -8163,6 +9114,37 @@ fn with_element_arena_erased(callback: &mut dyn FnMut(&mut Arena)) -> Result<(),
      }
  }
  
@@ -3654,7 +3668,7 @@ index 4e2e1a7..0e3ab48 100644
  #[cfg(test)]
  mod tests {
      use std::{
-@@ -8184,6 +9159,20 @@ mod tests {
+@@ -8184,6 +9166,20 @@ mod tests {
          size,
      };
  
@@ -3675,7 +3689,7 @@ index 4e2e1a7..0e3ab48 100644
      #[gpui::test]
      async fn test_focus_handle_release(cx: &mut TestAppContext) {
          let (handle, survivor) = cx.update(|cx| (cx.focus_handle(), cx.focus_handle()));
-@@ -10517,6 +11506,69 @@ mod tests {
+@@ -10517,6 +11513,69 @@ mod tests {
      }
  }
  
@@ -3745,7 +3759,7 @@ index 4e2e1a7..0e3ab48 100644
  #[cfg(all(test, any(feature = "inspector", debug_assertions)))]
  mod inspector_tests {
      use super::*;
-@@ -10677,4 +11729,121 @@ mod inspector_tests {
+@@ -10677,4 +11736,121 @@ mod inspector_tests {
          })
          .expect("closed inspector has no bookkeeping and no style overrides");
      }
@@ -4028,6 +4042,26 @@ index 8ede1a5..44b256d 100644
          }),
          AtlasTextureKind::Subpixel => unreachable!(),
      };
+diff --git a/crates/gpui_platform/src/gpui_platform.rs b/crates/gpui_platform/src/gpui_platform.rs
+index 0b2dde5..94dbe5e 100644
+--- a/crates/gpui_platform/src/gpui_platform.rs
++++ b/crates/gpui_platform/src/gpui_platform.rs
+@@ -58,6 +58,15 @@ pub fn web_init() {
+     gpui_web::init_logging();
+ }
+ 
++/// Whether windows are still being drawn: frame and draw counters, draw failures and device recoveries
++/// (`gpui_windows::health`).
++#[cfg(target_os = "windows")]
++pub use gpui_windows::health::{RenderHealth, render_health};
++
++/// Test hooks that make draws fail or devices be recreated.
++#[cfg(all(target_os = "windows", feature = "test-support"))]
++pub use gpui_windows::health::testing as render_testing;
++
+ /// Returns the default [`Platform`] for the current OS.
+ pub fn current_platform(headless: bool) -> Rc<dyn Platform> {
+     cfg_select! {
 diff --git a/crates/gpui_web/src/platform.rs b/crates/gpui_web/src/platform.rs
 index b496aa4..30f7757 100644
 --- a/crates/gpui_web/src/platform.rs
@@ -4138,6 +4172,18 @@ index 46f9ffd..ce3a553 100644
                      PrimitiveBatch::Paths(range) => {
                          let paths = &scene.paths[range];
                          if paths.is_empty() {
+diff --git a/crates/gpui_windows/Cargo.toml b/crates/gpui_windows/Cargo.toml
+index 37e4a2f..3549115 100644
+--- a/crates/gpui_windows/Cargo.toml
++++ b/crates/gpui_windows/Cargo.toml
+@@ -58,6 +58,7 @@ windows = { workspace = true, features = [
+     "Win32_System_Diagnostics_Debug",
+     "Win32_System_Memory",
+     "Win32_System_Performance",
++    "Win32_System_RemoteDesktop",
+     "Win32_System_StationsAndDesktops",
+     "Win32_System_SystemInformation",
+     "Win32_System_SystemServices",
 diff --git a/crates/gpui_windows/build.rs b/crates/gpui_windows/build.rs
 index a544f6c..6d85a45 100644
 --- a/crates/gpui_windows/build.rs
@@ -5118,7 +5164,7 @@ index 622c1cb..8ae6180 100644
      }
  
 diff --git a/crates/gpui_windows/src/directx_renderer.rs b/crates/gpui_windows/src/directx_renderer.rs
-index 4cce3e0..77fb805 100644
+index 4cce3e0..b88dad5 100644
 --- a/crates/gpui_windows/src/directx_renderer.rs
 +++ b/crates/gpui_windows/src/directx_renderer.rs
 @@ -29,6 +29,14 @@ const RENDER_TARGET_FORMAT: DXGI_FORMAT = DXGI_FORMAT_B8G8R8A8_UNORM;
@@ -5136,7 +5182,18 @@ index 4cce3e0..77fb805 100644
  pub(crate) struct FontInfo {
      pub gamma_ratios: [f32; 4],
      pub grayscale_enhanced_contrast: f32,
-@@ -67,6 +75,14 @@ pub(crate) struct DirectXRendererDevices {
+@@ -49,6 +57,10 @@ pub(crate) struct DirectXRenderer {
+     width: u32,
+     height: u32,
+ 
++    /// Whether this window draws through DirectComposition. Fixed at creation: a device recovery that failed half way
++    /// leaves `direct_composition` empty, and the next attempt must still make the same kind of swap chain.
++    disable_direct_composition: bool,
++
+     /// Whether we want to skip drwaing due to device lost events.
+     ///
+     /// In that case we want to discard the first frame that we draw as we got reset in the middle of a frame
+@@ -67,17 +79,31 @@ pub(crate) struct DirectXRendererDevices {
      annotation: Option<ID3DUserDefinedAnnotation>,
  }
  
@@ -5151,16 +5208,29 @@ index 4cce3e0..77fb805 100644
  struct DirectXResources {
      // Direct3D rendering objects
      swap_chain: IDXGISwapChain1,
-@@ -79,12 +95,16 @@ struct DirectXResources {
-     path_intermediate_msaa_texture: ID3D11Texture2D,
-     path_intermediate_msaa_view: Option<ID3D11RenderTargetView>,
+     render_target: Option<ID3D11Texture2D>,
+     render_target_view: Option<ID3D11RenderTargetView>,
  
+-    // Path intermediate textures (with MSAA)
+-    path_intermediate_texture: ID3D11Texture2D,
+-    path_intermediate_srv: Option<ID3D11ShaderResourceView>,
+-    path_intermediate_msaa_texture: ID3D11Texture2D,
+-    path_intermediate_msaa_view: Option<ID3D11RenderTargetView>,
++    // Path intermediate textures (with MSAA), each made at the viewport's size the first time a frame needs it:
++    // the resolved one by paths and backdrop blur, the multisampled one by paths only. Windows that draw neither keep
++    // no copy of the viewport besides the swap chain's.
++    path_intermediate: Option<(ID3D11Texture2D, Option<ID3D11ShaderResourceView>)>,
++    path_intermediate_msaa: Option<(ID3D11Texture2D, Option<ID3D11RenderTargetView>)>,
++
 +    // Lazy scratch texture for 2-pass separable backdrop blur
 +    blur: Option<BlurResources>,
 +
++    // Lazy scratch texture for 2-pass separable backdrop blur
++    blur: Option<BlurResources>,
+ 
      // Cached viewport
      viewport: D3D11_VIEWPORT,
- }
+@@ -85,6 +111,7 @@ struct DirectXResources {
  
  struct DirectXRenderPipelines {
      shadow_pipeline: PipelineState<Shadow>,
@@ -5168,7 +5238,7 @@ index 4cce3e0..77fb805 100644
      quad_pipeline: PipelineState<Quad>,
      path_rasterization_pipeline: PipelineState<PathRasterizationSprite>,
      path_sprite_pipeline: PipelineState<PathSprite>,
-@@ -98,6 +118,7 @@ struct DirectXGlobalElements {
+@@ -98,6 +125,7 @@ struct DirectXGlobalElements {
      global_params_buffer: Option<ID3D11Buffer>,
      batch_params_buffer: Option<ID3D11Buffer>,
      sampler: Option<ID3D11SamplerState>,
@@ -5176,7 +5246,95 @@ index 4cce3e0..77fb805 100644
  }
  
  struct Annotation<'a>(&'a ID3DUserDefinedAnnotation);
-@@ -368,6 +389,9 @@ impl DirectXRenderer {
+@@ -193,6 +221,7 @@ impl DirectXRenderer {
+             font_info: Self::get_font_info(),
+             width: 1,
+             height: 1,
++            disable_direct_composition,
+             skip_draws: false,
+         })
+     }
+@@ -202,11 +231,11 @@ impl DirectXRenderer {
+     }
+ 
+     fn pre_draw(&self, clear_color: &[f32; 4]) -> Result<()> {
+-        let resources = self.resources.as_ref().expect("resources missing");
++        let resources = self.resources.as_ref().context("resources missing")?;
+         let device_context = &self
+             .devices
+             .as_ref()
+-            .expect("devices missing")
++            .context("devices missing")?
+             .device_context;
+         update_buffer(
+             device_context,
+@@ -246,13 +275,27 @@ impl DirectXRenderer {
+         let result = unsafe {
+             self.resources
+                 .as_ref()
+-                .expect("resources missing")
++                .context("resources missing")?
+                 .swap_chain
+                 .Present(0, DXGI_PRESENT(0))
+         };
+         result.ok().context("Presenting swap chain failed")
+     }
+ 
++    /// Why the device stopped working, when it has: `GetDeviceRemovedReason`'s HRESULT
++    /// (`DXGI_ERROR_DEVICE_REMOVED`, `_RESET`, `_HUNG`, `_DRIVER_INTERNAL_ERROR`, ...). `None` while it works.
++    pub(crate) fn device_removed_reason(&self) -> Option<windows::core::HRESULT> {
++        let devices = self.devices.as_ref()?;
++        unsafe { devices.device.GetDeviceRemovedReason() }
++            .err()
++            .map(|error| error.code())
++    }
++
++    /// Whether draws are skipped until a forced render after a lost device.
++    pub(crate) fn waiting_for_device(&self) -> bool {
++        self.skip_draws
++    }
++
+     pub(crate) fn handle_device_lost(&mut self, directx_devices: &DirectXDevices) -> Result<()> {
+         try_to_recover_from_device_lost(|| {
+             self.handle_device_lost_impl(directx_devices)
+@@ -261,7 +304,10 @@ impl DirectXRenderer {
+     }
+ 
+     fn handle_device_lost_impl(&mut self, directx_devices: &DirectXDevices) -> Result<()> {
+-        let disable_direct_composition = self.direct_composition.is_none();
++        let disable_direct_composition = self.disable_direct_composition;
++        // Draws stay skipped until the recovery below has succeeded and a forced render clears this: should any step
++        // fail, the renderer is left without devices, and a draw must not reach for them.
++        self.skip_draws = true;
+ 
+         unsafe {
+             #[cfg(debug_assertions)]
+@@ -286,6 +332,10 @@ impl DirectXRenderer {
+             self.devices.take();
+         }
+ 
++        #[cfg(feature = "test-support")]
++        if crate::health::testing::take(&crate::health::testing::FAIL_RENDERER_RECREATIONS) {
++            anyhow::bail!("renderer recreation failed on purpose (test hook)");
++        }
+         let devices = DirectXRendererDevices::new(directx_devices, disable_direct_composition)
+             .context("Recreating DirectX devices")?;
+         let resources = DirectXResources::new(
+@@ -335,8 +385,13 @@ impl DirectXRenderer {
+         if self.skip_draws {
+             // skip drawing this frame, we just recovered from a device lost event
+             // and so likely do not have the textures anymore that are required for drawing
++            crate::health::draw_skipped_device_lost();
+             return Ok(());
+         }
++        #[cfg(feature = "test-support")]
++        if crate::health::testing::take(&crate::health::testing::FAIL_DRAWS) {
++            anyhow::bail!("draw failed on purpose (test hook)");
++        }
+         self.render(scene, background_appearance)?;
+         self.present()
+     }
+@@ -368,6 +423,9 @@ impl DirectXRenderer {
                  .map(|annotation| Annotation::new(annotation, HSTRING::from(batch.label())));
              match batch {
                  PrimitiveBatch::Shadows(range) => self.draw_shadows(range.start, range.len()),
@@ -5186,7 +5344,7 @@ index 4cce3e0..77fb805 100644
                  PrimitiveBatch::Quads(range) => self.draw_quads(range.start, range.len()),
                  PrimitiveBatch::Paths(range) => {
                      let paths = &scene.paths[range];
-@@ -389,9 +413,10 @@ impl DirectXRenderer {
+@@ -389,9 +447,10 @@ impl DirectXRenderer {
              .with_context(|| {
                  format!(
                      "scene too large:\
@@ -5198,7 +5356,7 @@ index 4cce3e0..77fb805 100644
                      scene.quads.len(),
                      scene.underlines.len(),
                      scene.monochrome_sprites.len(),
-@@ -596,6 +621,216 @@ impl DirectXRenderer {
+@@ -596,6 +655,224 @@ impl DirectXRenderer {
          )
      }
  
@@ -5318,8 +5476,18 @@ index 4cce3e0..77fb805 100644
 +            .as_ref()
 +            .is_none_or(|b| b.width != vp_w_u32 || b.height != vp_h_u32);
 +        if needs_alloc {
-+            resources.blur = Some(create_blur_resources(&devices.device, vp_w_u32, vp_h_u32)?);
++            fail_path_texture_for_test()?;
++            resources.blur = Some(
++                create_blur_resources(&devices.device, vp_w_u32, vp_h_u32).with_context(|| {
++                    format!("creating the {vp_w_u32}x{vp_h_u32} backdrop blur texture")
++                })?,
++            );
 +        }
++        resources.ensure_path_intermediate(&devices.device)?;
++        let (path_intermediate_texture, path_intermediate_srv) = resources
++            .path_intermediate
++            .as_ref()
++            .context("missing path intermediate")?;
 +
 +        self.pipelines.backdrop_blur_pipeline.update_buffer(
 +            &devices.device,
@@ -5351,7 +5519,7 @@ index 4cce3e0..77fb805 100644
 +                    .device_context
 +                    .OMSetRenderTargets(Some(slice::from_ref(&blur_res.rtv)), None);
 +                devices.device_context.CopySubresourceRegion(
-+                    &resources.path_intermediate_texture,
++                    path_intermediate_texture,
 +                    0,
 +                    src_box.left,
 +                    src_box.top,
@@ -5360,10 +5528,9 @@ index 4cce3e0..77fb805 100644
 +                    0,
 +                    Some(src_box),
 +                );
-+                devices.device_context.PSSetShaderResources(
-+                    0,
-+                    Some(slice::from_ref(&resources.path_intermediate_srv)),
-+                );
++                devices
++                    .device_context
++                    .PSSetShaderResources(0, Some(slice::from_ref(path_intermediate_srv)));
 +            }
 +            self.pipelines.backdrop_blur_pipeline.draw_range(
 +                &devices.device_context,
@@ -5382,10 +5549,9 @@ index 4cce3e0..77fb805 100644
 +                devices
 +                    .device_context
 +                    .PSSetShaderResources(0, Some(slice::from_ref(&blur_res.srv)));
-+                devices.device_context.PSSetShaderResources(
-+                    2,
-+                    Some(slice::from_ref(&resources.path_intermediate_srv)),
-+                );
++                devices
++                    .device_context
++                    .PSSetShaderResources(2, Some(slice::from_ref(path_intermediate_srv)));
 +            }
 +            self.pipelines.backdrop_blur_pipeline.draw_range(
 +                &devices.device_context,
@@ -5415,7 +5581,75 @@ index 4cce3e0..77fb805 100644
      fn draw_quads(&mut self, start: usize, len: usize) -> Result<()> {
          if len == 0 {
              return Ok(());
-@@ -857,8 +1092,14 @@ impl DirectXRenderer {
+@@ -618,18 +895,26 @@ impl DirectXRenderer {
+         }
+ 
+         let devices = self.devices.as_ref().context("devices missing")?;
+-        let resources = self.resources.as_ref().context("resources missing")?;
++        let resources = self.resources.as_mut().context("resources missing")?;
++        resources.ensure_path_intermediate(&devices.device)?;
++        resources.ensure_path_intermediate_msaa(&devices.device)?;
++        let (path_intermediate_texture, _) = resources
++            .path_intermediate
++            .as_ref()
++            .context("missing path intermediate")?;
++        let (path_intermediate_msaa_texture, path_intermediate_msaa_view) = resources
++            .path_intermediate_msaa
++            .as_ref()
++            .context("missing path intermediate msaa")?;
+         // Clear intermediate MSAA texture
+         unsafe {
+-            devices.device_context.ClearRenderTargetView(
+-                resources.path_intermediate_msaa_view.as_ref().unwrap(),
+-                &[0.0; 4],
+-            );
++            devices
++                .device_context
++                .ClearRenderTargetView(path_intermediate_msaa_view.as_ref().unwrap(), &[0.0; 4]);
+             // Set intermediate MSAA texture as render target
+-            devices.device_context.OMSetRenderTargets(
+-                Some(slice::from_ref(&resources.path_intermediate_msaa_view)),
+-                None,
+-            );
++            devices
++                .device_context
++                .OMSetRenderTargets(Some(slice::from_ref(path_intermediate_msaa_view)), None);
+         }
+ 
+         // Collect all vertices and sprites for a single draw call
+@@ -660,9 +945,9 @@ impl DirectXRenderer {
+         // Resolve MSAA to non-MSAA intermediate texture
+         unsafe {
+             devices.device_context.ResolveSubresource(
+-                &resources.path_intermediate_texture,
++                path_intermediate_texture,
+                 0,
+-                &resources.path_intermediate_msaa_texture,
++                path_intermediate_msaa_texture,
+                 0,
+                 RENDER_TARGET_FORMAT,
+             );
+@@ -704,6 +989,10 @@ impl DirectXRenderer {
+ 
+         let devices = self.devices.as_ref().context("devices missing")?;
+         let resources = self.resources.as_ref().context("resources missing")?;
++        let (_, path_intermediate_srv) = resources
++            .path_intermediate
++            .as_ref()
++            .context("missing path intermediate")?;
+         self.pipelines.path_sprite_pipeline.update_buffer(
+             &devices.device,
+             &devices.device_context,
+@@ -713,7 +1002,7 @@ impl DirectXRenderer {
+         // Draw the sprites with the path texture
+         self.pipelines.path_sprite_pipeline.draw_with_texture(
+             &devices.device_context,
+-            slice::from_ref(&resources.path_intermediate_srv),
++            slice::from_ref(path_intermediate_srv),
+             slice::from_ref(&self.globals.sampler),
+             sprites.len() as u32,
+         )
+@@ -857,8 +1146,14 @@ impl DirectXRenderer {
              let render_params: IDWriteRenderingParams1 =
                  factory.CreateRenderingParams().unwrap().cast().unwrap();
              FontInfo {
@@ -5432,23 +5666,113 @@ index 4cce3e0..77fb805 100644
                  subpixel_enhanced_contrast: render_params.GetEnhancedContrast(),
                  is_bgr: render_params.GetPixelGeometry() == DWRITE_PIXEL_GEOMETRY_BGR,
              }
-@@ -908,6 +1149,7 @@ impl DirectXResources {
-             path_intermediate_msaa_texture,
-             path_intermediate_msaa_view,
-             path_intermediate_srv,
+@@ -866,7 +1161,10 @@ impl DirectXRenderer {
+     }
+ 
+     pub(crate) fn mark_drawable(&mut self) {
+-        self.skip_draws = false;
++        // A recovery that failed leaves no devices: keep skipping until one succeeds.
++        if self.devices.is_some() && self.resources.is_some() {
++            self.skip_draws = false;
++        }
+     }
+ }
+ 
+@@ -889,29 +1187,53 @@ impl DirectXResources {
+             )?
+         };
+ 
+-        let (
+-            render_target,
+-            render_target_view,
+-            path_intermediate_texture,
+-            path_intermediate_srv,
+-            path_intermediate_msaa_texture,
+-            path_intermediate_msaa_view,
+-            viewport,
+-        ) = create_resources(devices, &swap_chain, width, height)?;
++        let (render_target, render_target_view, viewport) =
++            create_resources(devices, &swap_chain, width, height)?;
+         set_rasterizer_state(&devices.device, &devices.device_context)?;
+ 
+         Ok(Self {
+             swap_chain,
+             render_target: Some(render_target),
+             render_target_view,
+-            path_intermediate_texture,
+-            path_intermediate_msaa_texture,
+-            path_intermediate_msaa_view,
+-            path_intermediate_srv,
++            path_intermediate: None,
++            path_intermediate_msaa: None,
 +            blur: None,
              viewport,
          })
      }
-@@ -934,6 +1176,7 @@ impl DirectXResources {
-         self.path_intermediate_msaa_texture = path_intermediate_msaa_texture;
-         self.path_intermediate_msaa_view = path_intermediate_msaa_view;
-         self.path_intermediate_srv = path_intermediate_srv;
+ 
++    fn viewport_size(&self) -> (u32, u32) {
++        (self.viewport.Width as u32, self.viewport.Height as u32)
++    }
++
++    /// Makes the resolved path intermediate texture if this viewport has none yet.
++    fn ensure_path_intermediate(&mut self, device: &ID3D11Device) -> Result<()> {
++        if self.path_intermediate.is_none() {
++            let (width, height) = self.viewport_size();
++            fail_path_texture_for_test()?;
++            self.path_intermediate = Some(
++                create_path_intermediate_texture(device, width, height)
++                    .with_context(|| format!("creating the {width}x{height} path texture"))?,
++            );
++        }
++        Ok(())
++    }
++
++    /// Makes the multisampled path intermediate texture if this viewport has none yet.
++    fn ensure_path_intermediate_msaa(&mut self, device: &ID3D11Device) -> Result<()> {
++        if self.path_intermediate_msaa.is_none() {
++            let (width, height) = self.viewport_size();
++            fail_path_texture_for_test()?;
++            self.path_intermediate_msaa = Some(
++                create_path_intermediate_msaa_texture_and_view(device, width, height)
++                    .with_context(|| {
++                        format!("creating the {width}x{height} multisampled path texture")
++                    })?,
++            );
++        }
++        Ok(())
++    }
++
+     #[inline]
+     fn recreate_resources(
+         &mut self,
+@@ -919,21 +1241,13 @@ impl DirectXResources {
+         width: u32,
+         height: u32,
+     ) -> Result<()> {
+-        let (
+-            render_target,
+-            render_target_view,
+-            path_intermediate_texture,
+-            path_intermediate_srv,
+-            path_intermediate_msaa_texture,
+-            path_intermediate_msaa_view,
+-            viewport,
+-        ) = create_resources(devices, &self.swap_chain, width, height)?;
++        let (render_target, render_target_view, viewport) =
++            create_resources(devices, &self.swap_chain, width, height)?;
+         self.render_target = Some(render_target);
+         self.render_target_view = render_target_view;
+-        self.path_intermediate_texture = path_intermediate_texture;
+-        self.path_intermediate_msaa_texture = path_intermediate_msaa_texture;
+-        self.path_intermediate_msaa_view = path_intermediate_msaa_view;
+-        self.path_intermediate_srv = path_intermediate_srv;
++        self.path_intermediate = None;
++        self.path_intermediate_msaa = None;
 +        self.blur = None;
          self.viewport = viewport;
          Ok(())
      }
-@@ -948,6 +1191,13 @@ impl DirectXRenderPipelines {
+@@ -948,6 +1262,13 @@ impl DirectXRenderPipelines {
              4,
              create_blend_state(device)?,
          )?;
@@ -5462,7 +5786,7 @@ index 4cce3e0..77fb805 100644
          let quad_pipeline = PipelineState::new(
              device,
              "quad_pipeline",
-@@ -1000,6 +1250,7 @@ impl DirectXRenderPipelines {
+@@ -1000,6 +1321,7 @@ impl DirectXRenderPipelines {
  
          Ok(Self {
              shadow_pipeline,
@@ -5470,7 +5794,7 @@ index 4cce3e0..77fb805 100644
              quad_pipeline,
              path_rasterization_pipeline,
              path_sprite_pipeline,
-@@ -1057,10 +1308,29 @@ impl DirectXGlobalElements {
+@@ -1057,10 +1379,29 @@ impl DirectXGlobalElements {
              output
          };
  
@@ -5500,7 +5824,7 @@ index 4cce3e0..77fb805 100644
          })
      }
  }
-@@ -1281,6 +1551,23 @@ struct PathSprite {
+@@ -1281,6 +1622,23 @@ struct PathSprite {
      bounds: Bounds<ScaledPixels>,
  }
  
@@ -5524,7 +5848,62 @@ index 4cce3e0..77fb805 100644
  impl Drop for DirectXRenderer {
      fn drop(&mut self) {
          #[cfg(debug_assertions)]
-@@ -1436,6 +1723,20 @@ fn create_path_intermediate_texture(
+@@ -1359,20 +1717,12 @@ fn create_resources(
+     width: u32,
+     height: u32,
+ ) -> Result<(
+-    ID3D11Texture2D,
+-    Option<ID3D11RenderTargetView>,
+-    ID3D11Texture2D,
+-    Option<ID3D11ShaderResourceView>,
+     ID3D11Texture2D,
+     Option<ID3D11RenderTargetView>,
+     D3D11_VIEWPORT,
+ )> {
+     let (render_target, render_target_view) =
+         create_render_target_and_its_view(swap_chain, &devices.device)?;
+-    let (path_intermediate_texture, path_intermediate_srv) =
+-        create_path_intermediate_texture(&devices.device, width, height)?;
+-    let (path_intermediate_msaa_texture, path_intermediate_msaa_view) =
+-        create_path_intermediate_msaa_texture_and_view(&devices.device, width, height)?;
+     let viewport = D3D11_VIEWPORT {
+         TopLeftX: 0.0,
+         TopLeftY: 0.0,
+@@ -1381,15 +1731,7 @@ fn create_resources(
+         MinDepth: 0.0,
+         MaxDepth: 1.0,
+     };
+-    Ok((
+-        render_target,
+-        render_target_view,
+-        path_intermediate_texture,
+-        path_intermediate_srv,
+-        path_intermediate_msaa_texture,
+-        path_intermediate_msaa_view,
+-        viewport,
+-    ))
++    Ok((render_target, render_target_view, viewport))
+ }
+ 
+ #[inline]
+@@ -1403,6 +1745,16 @@ fn create_render_target_and_its_view(
+     Ok((render_target, render_target_view))
+ }
+ 
++/// Fails a lazily made texture when a test asked for it (`health::testing::fail_next_path_textures`).
++#[inline]
++fn fail_path_texture_for_test() -> Result<()> {
++    #[cfg(feature = "test-support")]
++    if crate::health::testing::take(&crate::health::testing::FAIL_PATH_TEXTURES) {
++        anyhow::bail!("texture creation failed on purpose (test hook)");
++    }
++    Ok(())
++}
++
+ #[inline]
+ fn create_path_intermediate_texture(
+     device: &ID3D11Device,
+@@ -1436,6 +1788,20 @@ fn create_path_intermediate_texture(
      Ok((texture, Some(shader_resource_view.unwrap())))
  }
  
@@ -5545,7 +5924,7 @@ index 4cce3e0..77fb805 100644
  #[inline]
  fn create_path_intermediate_msaa_texture_and_view(
      device: &ID3D11Device,
-@@ -1490,6 +1791,18 @@ fn set_rasterizer_state(device: &ID3D11Device, device_context: &ID3D11DeviceCont
+@@ -1490,6 +1856,18 @@ fn set_rasterizer_state(device: &ID3D11Device, device_context: &ID3D11DeviceCont
      Ok(())
  }
  
@@ -5564,7 +5943,7 @@ index 4cce3e0..77fb805 100644
  // https://learn.microsoft.com/en-us/windows/win32/api/d3d11/ns-d3d11-d3d11_blend_desc
  #[inline]
  fn create_blend_state(device: &ID3D11Device) -> Result<ID3D11BlendState> {
-@@ -1710,6 +2023,7 @@ pub(crate) mod shader_resources {
+@@ -1710,6 +2088,7 @@ pub(crate) mod shader_resources {
      pub(crate) enum ShaderModule {
          Quad,
          Shadow,
@@ -5572,7 +5951,7 @@ index 4cce3e0..77fb805 100644
          Underline,
          PathRasterization,
          PathSprite,
-@@ -1765,6 +2079,10 @@ pub(crate) mod shader_resources {
+@@ -1765,6 +2144,10 @@ pub(crate) mod shader_resources {
                      ShaderTarget::Vertex => SHADOW_VERTEX_BYTES,
                      ShaderTarget::Fragment => SHADOW_FRAGMENT_BYTES,
                  },
@@ -5583,7 +5962,7 @@ index 4cce3e0..77fb805 100644
                  ShaderModule::Underline => match target {
                      ShaderTarget::Vertex => UNDERLINE_VERTEX_BYTES,
                      ShaderTarget::Fragment => UNDERLINE_FRAGMENT_BYTES,
-@@ -1863,6 +2181,7 @@ pub(crate) mod shader_resources {
+@@ -1863,6 +2246,7 @@ pub(crate) mod shader_resources {
              match self {
                  ShaderModule::Quad => "quad",
                  ShaderModule::Shadow => "shadow",
@@ -5591,7 +5970,7 @@ index 4cce3e0..77fb805 100644
                  ShaderModule::Underline => "underline",
                  ShaderModule::PathRasterization => "path_rasterization",
                  ShaderModule::PathSprite => "path_sprite",
-@@ -2056,3 +2375,251 @@ mod dxgi {
+@@ -2056,3 +2440,251 @@ mod dxgi {
          ))
      }
  }
@@ -5856,10 +6235,62 @@ index 55f18b5..9fe3928 100644
          gpui::profiler::save_task_timing();
      }
 diff --git a/crates/gpui_windows/src/events.rs b/crates/gpui_windows/src/events.rs
-index 4dd0c38..b3e57bc 100644
+index 4dd0c38..8139e6a 100644
 --- a/crates/gpui_windows/src/events.rs
 +++ b/crates/gpui_windows/src/events.rs
-@@ -956,6 +956,10 @@ impl WindowsWindowInner {
+@@ -226,9 +226,12 @@ impl WindowsWindowInner {
+         // Don't resize the renderer when the window is minimized, but record that it was minimized so
+         // that on restore the swap chain can be recreated via `update_drawable_size_even_if_unchanged`.
+         if wparam.0 == SIZE_MINIMIZED as usize {
+-            self.state
+-                .restore_from_minimized
+-                .set(self.state.callbacks.request_frame.take());
++            // Only a callback that is there is put aside: a second `SIZE_MINIMIZED` before the restore, or one sent
++            // while a draw holds the callback, would otherwise drop the one put aside, and the window would never
++            // draw again.
++            if let Some(request_frame) = self.state.callbacks.request_frame.take() {
++                self.state.restore_from_minimized.set(Some(request_frame));
++            }
+             return Some(0);
+         }
+ 
+@@ -237,18 +240,21 @@ impl WindowsWindowInner {
+         let new_size = size(DevicePixels(width), DevicePixels(height));
+ 
+         let scale_factor = self.state.scale_factor.get();
+-        let mut should_resize_renderer = false;
++        self.restore_frame_callback();
++        // The renderer resizes only when the size changed, so this is free on a plain restore and right when the
++        // window came back at another size (a monitor or DPI change while it was minimized).
++        self.handle_size_change(new_size, scale_factor, true);
++        Some(0)
++    }
++
++    /// Puts back the frame callback set aside while the window was minimized.
++    fn restore_frame_callback(&self) {
+         if let Some(restore_from_minimized) = self.state.restore_from_minimized.take() {
+             self.state
+                 .callbacks
+                 .request_frame
+                 .set(Some(restore_from_minimized));
+-        } else {
+-            should_resize_renderer = true;
+         }
+-
+-        self.handle_size_change(new_size, scale_factor, should_resize_renderer);
+-        Some(0)
+     }
+ 
+     fn handle_size_change(
+@@ -877,6 +883,7 @@ impl WindowsWindowInner {
+         lparam: LPARAM,
+     ) -> Option<isize> {
+         let new_dpi = wparam.loword() as f32;
++        log::info!("window DPI changed to {new_dpi}");
+ 
+         let is_maximized = self.state.is_maximized();
+         let new_scale_factor = new_dpi / USER_DEFAULT_SCREEN_DPI as f32;
+@@ -956,6 +963,10 @@ impl WindowsWindowInner {
      }
  
      fn set_display(&self, display: WindowsDisplay) {
@@ -5870,7 +6301,7 @@ index 4dd0c38..b3e57bc 100644
          self.state.display.set(display);
          if let Some(mut callback) = self.state.callbacks.display_changed.take() {
              callback();
-@@ -1167,7 +1171,7 @@ impl WindowsWindowInner {
+@@ -1167,7 +1178,7 @@ impl WindowsWindowInner {
          None
      }
  
@@ -5879,7 +6310,7 @@ index 4dd0c38..b3e57bc 100644
          let had_cursor = self.state.current_cursor.get().is_some();
  
          self.state.current_cursor.set(if lparam.0 == 0 {
-@@ -1176,7 +1180,13 @@ impl WindowsWindowInner {
+@@ -1176,7 +1187,13 @@ impl WindowsWindowInner {
              Some(HCURSOR(lparam.0 as _))
          });
  
@@ -5894,7 +6325,7 @@ index 4dd0c38..b3e57bc 100644
              unsafe { SetCursor(self.state.current_cursor.get()) };
          }
  
-@@ -1315,7 +1325,7 @@ impl WindowsWindowInner {
+@@ -1315,7 +1332,7 @@ impl WindowsWindowInner {
              return None;
          }
          match message {
@@ -5903,7 +6334,34 @@ index 4dd0c38..b3e57bc 100644
              WM_GPUI_FORCE_UPDATE_WINDOW => self.draw_window(handle, true),
              WM_GPUI_GPU_DEVICE_LOST => self.handle_device_lost(lparam),
              _ => unreachable!(),
-@@ -1346,6 +1356,8 @@ impl WindowsWindowInner {
+@@ -1328,14 +1345,19 @@ impl WindowsWindowInner {
+         }
+         let devices = lparam.0 as *const DirectXDevices;
+         let devices = unsafe { &*devices };
+-        if let Err(err) = self
+-            .state
+-            .renderer
+-            .borrow_mut()
+-            .handle_device_lost(&devices)
+-        {
+-            panic!("Device lost: {err}");
++        let Ok(mut renderer) = self.state.renderer.try_borrow_mut() else {
++            // Delivered inside a draw of this window (a nested message loop): try again at the next tick.
++            log::warn!("device lost while the window was drawing; recovering again shortly");
++            return Some(1);
++        };
++        if let Err(err) = renderer.handle_device_lost(&devices) {
++            // The renderer now skips every draw. Answering 1 makes the vsync thread recreate the devices again after
++            // a pause and send this message once more, so a window outlives a driver that takes long to come back.
++            log::error!("recreating the window's renderer after a lost device failed: {err:#}");
++            crate::health::device_recovery_failed(&format!("{err:#}"));
++            return Some(1);
+         }
++        drop(renderer);
+         // Make sure the first `draw_window` after recovery (whether it comes
+         // from the forced WM_GPUI_FORCE_UPDATE_WINDOW or a stray WM_PAINT in
+         // between) is treated as a forced render so it both clears
+@@ -1346,6 +1368,8 @@ impl WindowsWindowInner {
  
      fn handle_dm_pointer_hit_test(&self, wparam: WPARAM) -> Option<isize> {
          self.state.direct_manipulation.on_pointer_hit_test(wparam);
@@ -5912,7 +6370,7 @@ index 4dd0c38..b3e57bc 100644
          None
      }
  
-@@ -1358,16 +1370,21 @@ impl WindowsWindowInner {
+@@ -1358,16 +1382,48 @@ impl WindowsWindowInner {
              }
              // Validate the region so a nested message pump doesn't keep
              // re-dispatching WM_PAINT for the still-invalid region in a busy
@@ -5924,10 +6382,38 @@ index 4dd0c38..b3e57bc 100644
 +            // vsync thread for another frame (see `begin_vsync_thread`), so the
 +            // deferred frame still gets drawn, at most one vsync late.
 +            self.state.frame_demand.wake();
++            crate::health::reentrant_draw_deferred();
              unsafe { ValidateRect(Some(handle), None).ok().log_err() };
              return Some(0);
          };
-         let mut request_frame = self.state.callbacks.request_frame.take()?;
+-        let mut request_frame = self.state.callbacks.request_frame.take()?;
++        let iconic = unsafe { IsIconic(handle) }.as_bool();
++        let request_frame = match self.state.callbacks.request_frame.take() {
++            Some(request_frame) => Some(request_frame),
++            // Shown, yet the callback is still set aside as if minimized (a restore that came without its
++            // `WM_SIZE`): put it back rather than never drawing again.
++            None if !iconic => {
++                self.restore_frame_callback();
++                self.state.callbacks.request_frame.take()
++            }
++            None => None,
++        };
++        let Some(mut request_frame) = request_frame else {
++            // Paints before the first frame request are those of a window still being opened.
++            if iconic || !crate::health::any_frame_requested() {
++                return None;
++            }
++            static LOG: crate::health::RateLimit =
++                crate::health::RateLimit::new(std::time::Duration::from_secs(60));
++            let missing = crate::health::missing_frame_callback();
++            if LOG.allow().is_some() {
++                log::warn!(
++                    "a shown window has no frame callback to draw with ({missing} paints so far)"
++                );
++            }
++            return None;
++        };
++        crate::health::frame_requested();
 +        self.state.frame_demand.begin_frame();
  
          self.state.direct_manipulation.update();
@@ -5938,7 +6424,28 @@ index 4dd0c38..b3e57bc 100644
  
          let events = self.state.direct_manipulation.drain_events();
          if !events.is_empty() {
-@@ -1397,6 +1414,7 @@ impl WindowsWindowInner {
+@@ -1379,7 +1435,19 @@ impl WindowsWindowInner {
+             }
+         }
+ 
+-        let force_render = force_render || self.state.force_render_pending.take();
++        let redraw_after_failure = self
++            .state
++            .redraw_after_failure
++            .get()
++            .is_some_and(|at| std::time::Instant::now() >= at);
++        if redraw_after_failure {
++            self.state.redraw_after_failure.set(None);
++        } else if self.state.redraw_after_failure.get().is_some() {
++            // Not due yet: keep asking for frames so the attempt is made on time (only empty frame requests until then).
++            self.state.frame_demand.wake();
++        }
++        let force_render =
++            force_render || self.state.force_render_pending.take() || redraw_after_failure;
+         if force_render {
+             // Re-enable drawing after a device loss recovery. The forced render
+             // will rebuild the scene with fresh atlas textures.
+@@ -1397,6 +1465,7 @@ impl WindowsWindowInner {
          });
  
          self.state.callbacks.request_frame.set(Some(request_frame));
@@ -5948,10 +6455,10 @@ index 4dd0c38..b3e57bc 100644
  
 diff --git a/crates/gpui_windows/src/frame_demand.rs b/crates/gpui_windows/src/frame_demand.rs
 new file mode 100644
-index 0000000..3495ea5
+index 0000000..add65b3
 --- /dev/null
 +++ b/crates/gpui_windows/src/frame_demand.rs
-@@ -0,0 +1,362 @@
+@@ -0,0 +1,363 @@
 +//! Which windows the vsync thread invalidates.
 +//!
 +//! The vsync thread used to invalidate every window on every vsync, so an idle window still took a `WM_PAINT` and a
@@ -6048,6 +6555,7 @@ index 0000000..3495ea5
 +
 +    /// Something changed or asked for a frame: the window wants frames again.
 +    pub(crate) fn wake(&self) {
++        crate::health::woken();
 +        self.woken.store(true, Ordering::Release);
 +        if !self.wanted.swap(true, Ordering::AcqRel) {
 +            self.gate.notify();
@@ -6315,18 +6823,19 @@ index 0000000..3495ea5
 +    }
 +}
 diff --git a/crates/gpui_windows/src/gpui_windows.rs b/crates/gpui_windows/src/gpui_windows.rs
-index e7a45a0..9106f52 100644
+index e7a45a0..0bea8ab 100644
 --- a/crates/gpui_windows/src/gpui_windows.rs
 +++ b/crates/gpui_windows/src/gpui_windows.rs
-@@ -11,6 +11,7 @@ mod directx_renderer;
+@@ -11,6 +11,8 @@ mod directx_renderer;
  mod dispatcher;
  mod display;
  mod events;
 +mod frame_demand;
++pub mod health;
  mod keyboard;
  mod platform;
  mod system_notifications;
-@@ -29,6 +30,7 @@ pub(crate) use directx_renderer::*;
+@@ -29,6 +31,7 @@ pub(crate) use directx_renderer::*;
  pub(crate) use dispatcher::*;
  pub(crate) use display::*;
  pub(crate) use events::*;
@@ -6334,11 +6843,295 @@ index e7a45a0..9106f52 100644
  pub(crate) use keyboard::*;
  pub(crate) use platform::*;
  pub(crate) use system_notifications::*;
+diff --git a/crates/gpui_windows/src/health.rs b/crates/gpui_windows/src/health.rs
+new file mode 100644
+index 0000000..9f5b447
+--- /dev/null
++++ b/crates/gpui_windows/src/health.rs
+@@ -0,0 +1,267 @@
++//! Counters that say whether windows are still being drawn, for the app's periodic health line and its stall
++//! watchdog: how many frames were asked for and presented, how many draws failed and why, whether the vsync thread
++//! still ticks, and how device recoveries went. Every update is a relaxed atomic (or a short lock on a failure path),
++//! so keeping them costs nothing a frame would notice.
++
++use std::{
++    sync::{
++        Mutex, OnceLock,
++        atomic::{AtomicU64, Ordering},
++    },
++    time::{Duration, Instant},
++};
++
++fn epoch() -> Instant {
++    static EPOCH: OnceLock<Instant> = OnceLock::new();
++    *EPOCH.get_or_init(Instant::now)
++}
++
++/// Milliseconds since the counters were first touched; 0 is kept to mean "never".
++fn now_ms() -> u64 {
++    epoch().elapsed().as_millis() as u64 + 1
++}
++
++static FRAMES_REQUESTED: AtomicU64 = AtomicU64::new(0);
++static DRAWS: AtomicU64 = AtomicU64::new(0);
++static FRAMES_PRESENTED: AtomicU64 = AtomicU64::new(0);
++static DRAW_FAILURES: AtomicU64 = AtomicU64::new(0);
++static DRAWS_SKIPPED_DEVICE_LOST: AtomicU64 = AtomicU64::new(0);
++static MISSING_FRAME_CALLBACK: AtomicU64 = AtomicU64::new(0);
++static REENTRANT_DRAWS_DEFERRED: AtomicU64 = AtomicU64::new(0);
++static DEVICE_LOSSES: AtomicU64 = AtomicU64::new(0);
++static DEVICE_RECOVERIES: AtomicU64 = AtomicU64::new(0);
++static DEVICE_RECOVERY_FAILURES: AtomicU64 = AtomicU64::new(0);
++static VSYNC_RESTARTS: AtomicU64 = AtomicU64::new(0);
++static LAST_PRESENT_MS: AtomicU64 = AtomicU64::new(0);
++static LAST_REQUEST_MS: AtomicU64 = AtomicU64::new(0);
++static LAST_VSYNC_TICK_MS: AtomicU64 = AtomicU64::new(0);
++static LAST_WAKE_MS: AtomicU64 = AtomicU64::new(0);
++static LAST_ERROR: Mutex<Option<String>> = Mutex::new(None);
++
++/// A window's frame request ran.
++pub(crate) fn frame_requested() {
++    FRAMES_REQUESTED.fetch_add(1, Ordering::Relaxed);
++    LAST_REQUEST_MS.store(now_ms(), Ordering::Relaxed);
++}
++
++/// GPUI handed a scene to the renderer to draw and present.
++pub(crate) fn draw_started() {
++    DRAWS.fetch_add(1, Ordering::Relaxed);
++}
++
++/// A scene reached the screen.
++pub(crate) fn presented() {
++    FRAMES_PRESENTED.fetch_add(1, Ordering::Relaxed);
++    LAST_PRESENT_MS.store(now_ms(), Ordering::Relaxed);
++}
++
++/// A draw was skipped because the renderer waits for its device to be recreated.
++pub(crate) fn draw_skipped_device_lost() {
++    DRAWS_SKIPPED_DEVICE_LOST.fetch_add(1, Ordering::Relaxed);
++}
++
++/// Whether any window has run a frame request yet.
++pub(crate) fn any_frame_requested() -> bool {
++    FRAMES_REQUESTED.load(Ordering::Relaxed) > 0
++}
++
++/// A paint arrived while the window had no frame callback to run.
++pub(crate) fn missing_frame_callback() -> u64 {
++    MISSING_FRAME_CALLBACK.fetch_add(1, Ordering::Relaxed) + 1
++}
++
++/// A paint arrived while another window was drawing.
++pub(crate) fn reentrant_draw_deferred() {
++    REENTRANT_DRAWS_DEFERRED.fetch_add(1, Ordering::Relaxed);
++}
++
++/// A window wants frames again.
++pub(crate) fn woken() {
++    LAST_WAKE_MS.store(now_ms(), Ordering::Relaxed);
++}
++
++/// The vsync thread went round its loop once.
++pub(crate) fn vsync_tick() {
++    LAST_VSYNC_TICK_MS.store(now_ms(), Ordering::Relaxed);
++}
++
++pub(crate) fn vsync_restarted() {
++    VSYNC_RESTARTS.fetch_add(1, Ordering::Relaxed);
++}
++
++pub(crate) fn device_lost() {
++    DEVICE_LOSSES.fetch_add(1, Ordering::Relaxed);
++}
++
++pub(crate) fn device_recovered() {
++    DEVICE_RECOVERIES.fetch_add(1, Ordering::Relaxed);
++}
++
++pub(crate) fn device_recovery_failed(error: &str) {
++    DEVICE_RECOVERY_FAILURES.fetch_add(1, Ordering::Relaxed);
++    set_last_error(format!("device recovery: {error}"));
++}
++
++/// A draw or present failed. Returns how many have failed in all.
++pub(crate) fn draw_failed(error: &str) -> u64 {
++    set_last_error(format!("draw: {error}"));
++    DRAW_FAILURES.fetch_add(1, Ordering::Relaxed) + 1
++}
++
++fn set_last_error(error: String) {
++    if let Ok(mut last) = LAST_ERROR.lock() {
++        *last = Some(error);
++    }
++}
++
++/// Lets a repeated message through at most once per `interval`, counting the ones held back.
++pub(crate) struct RateLimit {
++    last_ms: AtomicU64,
++    held: AtomicU64,
++    interval_ms: u64,
++}
++
++impl RateLimit {
++    pub(crate) const fn new(interval: Duration) -> Self {
++        Self {
++            last_ms: AtomicU64::new(0),
++            held: AtomicU64::new(0),
++            interval_ms: interval.as_millis() as u64,
++        }
++    }
++
++    /// `Some(held back since the last one)` when the message may be written now.
++    pub(crate) fn allow(&self) -> Option<u64> {
++        let now = now_ms();
++        let last = self.last_ms.load(Ordering::Relaxed);
++        if last != 0 && now.saturating_sub(last) < self.interval_ms {
++            self.held.fetch_add(1, Ordering::Relaxed);
++            return None;
++        }
++        if self
++            .last_ms
++            .compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed)
++            .is_err()
++        {
++            self.held.fetch_add(1, Ordering::Relaxed);
++            return None;
++        }
++        Some(self.held.swap(0, Ordering::Relaxed))
++    }
++}
++
++/// What the Windows platform knows about drawing, at one moment. Counts are totals since start: compare two
++/// snapshots for rates.
++#[derive(Clone, Debug, Default, PartialEq, Eq)]
++pub struct RenderHealth {
++    /// Frame requests run by the windows (one per paint).
++    pub frames_requested: u64,
++    /// Scenes handed to the renderer.
++    pub draws: u64,
++    /// Scenes that reached the screen.
++    pub frames_presented: u64,
++    /// Draws or presents that failed.
++    pub draw_failures: u64,
++    /// Draws skipped while a lost device was being recreated.
++    pub draws_skipped_device_lost: u64,
++    /// Paints that found no frame callback to run.
++    pub missing_frame_callback: u64,
++    /// Paints deferred because another draw was running.
++    pub reentrant_draws_deferred: u64,
++    pub device_losses: u64,
++    pub device_recoveries: u64,
++    pub device_recovery_failures: u64,
++    /// Times the vsync thread was started again after it stopped.
++    pub vsync_restarts: u64,
++    /// How long ago the last frame was presented, the last frame request ran, the vsync thread ticked and a window
++    /// was woken. `None`: never.
++    pub since_present: Option<Duration>,
++    pub since_request: Option<Duration>,
++    pub since_vsync_tick: Option<Duration>,
++    pub since_wake: Option<Duration>,
++    /// The last draw or recovery error, as the platform described it (an HRESULT and what failed; no content).
++    pub last_error: Option<String>,
++}
++
++fn since(ms: u64, now: u64) -> Option<Duration> {
++    (ms != 0).then(|| Duration::from_millis(now.saturating_sub(ms)))
++}
++
++/// The counters now.
++pub fn render_health() -> RenderHealth {
++    let now = now_ms();
++    RenderHealth {
++        frames_requested: FRAMES_REQUESTED.load(Ordering::Relaxed),
++        draws: DRAWS.load(Ordering::Relaxed),
++        frames_presented: FRAMES_PRESENTED.load(Ordering::Relaxed),
++        draw_failures: DRAW_FAILURES.load(Ordering::Relaxed),
++        draws_skipped_device_lost: DRAWS_SKIPPED_DEVICE_LOST.load(Ordering::Relaxed),
++        missing_frame_callback: MISSING_FRAME_CALLBACK.load(Ordering::Relaxed),
++        reentrant_draws_deferred: REENTRANT_DRAWS_DEFERRED.load(Ordering::Relaxed),
++        device_losses: DEVICE_LOSSES.load(Ordering::Relaxed),
++        device_recoveries: DEVICE_RECOVERIES.load(Ordering::Relaxed),
++        device_recovery_failures: DEVICE_RECOVERY_FAILURES.load(Ordering::Relaxed),
++        vsync_restarts: VSYNC_RESTARTS.load(Ordering::Relaxed),
++        since_present: since(LAST_PRESENT_MS.load(Ordering::Relaxed), now),
++        since_request: since(LAST_REQUEST_MS.load(Ordering::Relaxed), now),
++        since_vsync_tick: since(LAST_VSYNC_TICK_MS.load(Ordering::Relaxed), now),
++        since_wake: since(LAST_WAKE_MS.load(Ordering::Relaxed), now),
++        last_error: LAST_ERROR.lock().ok().and_then(|last| last.clone()),
++    }
++}
++
++/// Test hooks: make the next draws fail, or ask for the devices to be recreated, as a lost device would.
++#[cfg(feature = "test-support")]
++pub mod testing {
++    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
++
++    pub(crate) static FAIL_DRAWS: AtomicU64 = AtomicU64::new(0);
++    pub(crate) static FAIL_PATH_TEXTURES: AtomicU64 = AtomicU64::new(0);
++    pub(crate) static RECREATE_DEVICES: AtomicBool = AtomicBool::new(false);
++    pub(crate) static FAIL_RENDERER_RECREATIONS: AtomicU64 = AtomicU64::new(0);
++
++    /// The next `count` attempts of a window's renderer to recreate itself on new devices fail after it has let go of
++    /// the old ones, as with a driver that refuses new devices for a while. A recovery makes five attempts.
++    pub fn fail_next_renderer_recreations(count: u64) {
++        FAIL_RENDERER_RECREATIONS.store(count, Ordering::Relaxed);
++    }
++
++    /// The next `count` draws fail before presenting.
++    pub fn fail_next_draws(count: u64) {
++        FAIL_DRAWS.store(count, Ordering::Relaxed);
++    }
++
++    /// The next `count` path or blur texture creations fail, as an allocation would when video memory runs out.
++    pub fn fail_next_path_textures(count: u64) {
++        FAIL_PATH_TEXTURES.store(count, Ordering::Relaxed);
++    }
++
++    /// The vsync thread recreates the devices at its next tick, as after a lost device.
++    pub fn recreate_devices() {
++        RECREATE_DEVICES.store(true, Ordering::Relaxed);
++    }
++
++    pub(crate) fn take(counter: &AtomicU64) -> bool {
++        counter
++            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |left| {
++                left.checked_sub(1)
++            })
++            .is_ok()
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn a_rate_limit_lets_one_through_and_counts_the_rest() {
++        let limit = RateLimit::new(Duration::from_millis(200));
++        assert_eq!(limit.allow(), Some(0));
++        assert_eq!(limit.allow(), None);
++        assert_eq!(limit.allow(), None);
++        // Past the interval the next one reports the two held back.
++        std::thread::sleep(Duration::from_millis(250));
++        assert_eq!(limit.allow(), Some(2));
++    }
++}
 diff --git a/crates/gpui_windows/src/platform.rs b/crates/gpui_windows/src/platform.rs
-index 4cf4b6b..8aab656 100644
+index 4cf4b6b..76bb1f3 100644
 --- a/crates/gpui_windows/src/platform.rs
 +++ b/crates/gpui_windows/src/platform.rs
-@@ -42,9 +42,15 @@ use gpui::*;
+@@ -28,7 +28,9 @@ use windows::{
+             Ole::*,
+             Power::*,
+             SystemInformation::*,
+-            SystemServices::{GUID_POWER_SAVING_STATUS, POWER_REQUEST_CONTEXT_VERSION},
++            SystemServices::{
++                GUID_CONSOLE_DISPLAY_STATE, GUID_POWER_SAVING_STATUS, POWER_REQUEST_CONTEXT_VERSION,
++            },
+             Threading::{POWER_REQUEST_CONTEXT_SIMPLE_STRING, REASON_CONTEXT, REASON_CONTEXT_0},
+         },
+         UI::{Input::KeyboardAndMouse::*, Shell::*, WindowsAndMessaging::*},
+@@ -42,9 +44,15 @@ use gpui::*;
  struct TrackedWindow {
      handle: SafeHwnd,
      frame_signal: Arc<PlatformFrameSignal>,
@@ -6354,13 +7147,76 @@ index 4cf4b6b..8aab656 100644
      fn as_raw(&self) -> HWND {
          self.handle.as_raw()
      }
-@@ -442,8 +448,40 @@ impl WindowsPlatform {
+@@ -71,6 +79,8 @@ pub struct WindowsPlatform {
+     handle: HWND,
+     suspend_resume_notification: RefCell<Option<HPOWERNOTIFY>>,
+     power_saving_notification: RefCell<Option<HPOWERNOTIFY>>,
++    /// Display on, off and dimmed, for the log (`GUID_CONSOLE_DISPLAY_STATE`).
++    display_state_notification: Option<HPOWERNOTIFY>,
+     disable_direct_composition: bool,
+     has_package_identity: bool,
+     app_identity: RefCell<Option<(String, String)>>,
+@@ -248,6 +258,9 @@ impl WindowsPlatform {
+             .context("CreateWindowExW did not run correctly")?;
+         let handle = result?;
+ 
++        let (suspend_resume_notification, display_state_notification) =
++            register_system_event_notifications(handle);
++
+         let disable_direct_composition = std::env::var(DISABLE_DIRECT_COMPOSITION)
+             .is_ok_and(|value| value == "true" || value == "1");
+         let background_executor = BackgroundExecutor::new(dispatcher.clone());
+@@ -278,8 +291,9 @@ impl WindowsPlatform {
+             background_executor,
+             foreground_executor,
+             text_system,
+-            suspend_resume_notification: RefCell::new(None),
++            suspend_resume_notification: RefCell::new(suspend_resume_notification),
+             power_saving_notification: RefCell::new(None),
++            display_state_notification,
+             disable_direct_composition,
+             has_package_identity: has_package_identity(),
+             drop_target_helper,
+@@ -432,60 +446,174 @@ impl WindowsPlatform {
+         };
+         let stop = Arc::new(AtomicBool::new(false));
+         *self.vsync_stop.borrow_mut() = Some(stop.clone());
+-        let mut directx_device = directx_devices;
+-        let platform_window: SafeHwnd = self.handle.into();
+-        let validation_number = self.inner.validation_number;
+-        let all_windows = Arc::downgrade(&self.raw_window_handles);
+-        let invalidate_devices = self.invalidate_devices.clone();
++        Self::spawn_vsync_thread(VsyncThread {
++            stop,
++            directx_device: directx_devices,
++            platform_window: self.handle.into(),
++            validation_number: self.inner.validation_number,
++            all_windows: Arc::downgrade(&self.raw_window_handles),
++            invalidate_devices: self.invalidate_devices.clone(),
++        });
++    }
+ 
++    fn spawn_vsync_thread(thread: VsyncThread) {
+         std::thread::Builder::new()
              .name("VSyncProvider".to_owned())
              .spawn(move || {
++                // A panic must not end this thread while the process goes on: no window would be invalidated or
++                // recover a lost device again. The guard starts a new one should this one unwind.
++                let mut restart = RestartOnPanic(Some(thread.clone()));
++                let VsyncThread {
++                    stop,
++                    mut directx_device,
++                    platform_window,
++                    validation_number,
++                    all_windows,
++                    invalidate_devices,
++                } = thread;
++                let mut recovery = DeviceRecovery::default();
                  let vsync_provider = VSyncProvider::new();
 +                let mut clock = ClockPeriod::new(vsync_provider.interval());
 +                let epoch = std::time::Instant::now();
 +                let mut last_tick: Option<u64> = None;
++                let mut last_sweep = std::time::Instant::now();
                  loop {
 -                    let signal_source = vsync_provider.wait_for_vsync();
 +                    // While no shown window wants frames, sleep instead of waiting for vblanks. Every
@@ -6386,6 +7242,12 @@ index 4cf4b6b..8aab656 100644
 +                            break true;
 +                        }
 +                    };
++                    // Every shown window is also swept while another one keeps the thread busy, so a window whose wake
++                    // was lost is drawn within `IDLE_SWEEP` even then.
++                    let sweep = sweep || last_sweep.elapsed() >= IDLE_SWEEP;
++                    if sweep {
++                        last_sweep = std::time::Instant::now();
++                    }
 +                    let signal_source = vsync_provider.wait_for_vsync(after_idle);
 +                    let now_ns = epoch.elapsed().as_nanos() as u64;
 +                    if let Some(last) = last_tick.replace(now_ns)
@@ -6396,7 +7258,46 @@ index 4cf4b6b..8aab656 100644
                      let signal_at = PlatformFrameSignal::capture(scheduler::Instant::now);
                      if stop.load(Ordering::Acquire) {
                          break;
-@@ -464,17 +502,24 @@ impl WindowsPlatform {
+                     }
+-                    if check_device_lost(&directx_device.device)
+-                        || invalidate_devices.fetch_and(false, Ordering::Acquire)
++                    crate::health::vsync_tick();
++                    #[cfg(feature = "test-support")]
++                    if crate::health::testing::RECREATE_DEVICES.swap(false, Ordering::Relaxed) {
++                        invalidate_devices.store(true, Ordering::Release);
++                    }
++                    if recovery.due()
++                        && (check_device_lost(&directx_device.device)
++                            || invalidate_devices.fetch_and(false, Ordering::Acquire))
+                     {
+-                        if let Err(err) = handle_gpu_device_lost(
++                        crate::health::device_lost();
++                        match handle_gpu_device_lost(
+                             &mut directx_device,
+                             platform_window.as_raw(),
+                             validation_number,
+                             &all_windows,
+                         ) {
+-                            panic!("Device lost: {err}");
++                            Ok(()) => {
++                                crate::health::device_recovered();
++                                recovery.succeeded();
++                            }
++                            // A driver that is being reset or updated can refuse new devices for seconds. Ending
++                            // this thread here would leave every window frozen on its last frame, since nothing
++                            // else invalidates windows or recovers the devices.
++                            Err(err) => {
++                                crate::health::device_recovery_failed(&format!("{err:#}"));
++                                let wait = recovery.failed();
++                                log::error!(
++                                    "recreating the DirectX devices failed, trying again in {} ms: {err:#}",
++                                    wait.as_millis()
++                                );
++                                invalidate_devices.store(true, Ordering::Release);
++                            }
+                         }
+                     }
+                     let Some(all_windows) = all_windows.upgrade() else {
                          break;
                      };
                      for hwnd in all_windows.read().iter() {
@@ -6431,7 +7332,47 @@ index 4cf4b6b..8aab656 100644
                              RedrawWindow(Some(hwnd.as_raw()), None, None, RDW_INVALIDATE)
                                  .ok()
                                  .log_err();
-@@ -752,6 +797,7 @@ impl Platform for WindowsPlatform {
+                         }
+                     }
+                 }
++                restart.0 = None;
+             })
+             .unwrap();
+     }
+ }
+ 
++/// What the vsync thread runs with, kept to start it again.
++#[derive(Clone)]
++struct VsyncThread {
++    stop: Arc<AtomicBool>,
++    directx_device: DirectXDevices,
++    platform_window: SafeHwnd,
++    validation_number: usize,
++    all_windows: std::sync::Weak<RwLock<SmallVec<[TrackedWindow; 4]>>>,
++    invalidate_devices: Arc<AtomicBool>,
++}
++
++/// Starts the vsync thread again when the one holding it unwinds.
++struct RestartOnPanic(Option<VsyncThread>);
++
++impl Drop for RestartOnPanic {
++    fn drop(&mut self) {
++        if let Some(thread) = self.0.take()
++            && std::thread::panicking()
++        {
++            crate::health::vsync_restarted();
++            log::error!("the vsync thread panicked; starting it again");
++            // A panic that repeats at once must not spin up threads in a tight loop.
++            std::thread::sleep(std::time::Duration::from_secs(1));
++            WindowsPlatform::spawn_vsync_thread(thread);
++        }
++    }
++}
++
+ fn encode_restart_arguments(arguments: &[OsString]) -> OsString {
+     // `Start-Process` accepts a single native command line, so quote each argument according to
+     // the Windows argv parsing rules before passing the complete string through the environment.
+@@ -752,6 +880,7 @@ impl Platform for WindowsPlatform {
          self.raw_window_handles.write().push(TrackedWindow {
              handle: handle.into(),
              frame_signal: window.state.frame_signal.clone(),
@@ -6439,6 +7380,224 @@ index 4cf4b6b..8aab656 100644
          });
  
          Ok(Box::new(window))
+@@ -1217,7 +1346,19 @@ impl WindowsPlatformInner {
+             | WM_GPUI_DISPLAYS_CHANGED
+             | WM_GPUI_GPU_DEVICE_LOST => self.handle_gpui_events(msg, wparam, lparam),
+             WM_POWERBROADCAST => self.handle_power_broadcast(wparam, lparam),
+-            WM_DISPLAYCHANGE => self.handle_display_change(handle),
++            WM_DISPLAYCHANGE => {
++                log::info!(
++                    "display settings changed: {}x{} at {} bits per pixel",
++                    lparam.0 & 0xffff,
++                    (lparam.0 >> 16) & 0xffff,
++                    wparam.0
++                );
++                self.handle_display_change(handle)
++            }
++            WM_WTSSESSION_CHANGE => {
++                log_session_change(wparam.0 as u32);
++                None
++            }
+             WM_QUERYENDSESSION => Some(1),
+             WM_ENDSESSION if wparam.0 != 0 => self.handle_end_session(),
+             _ => None,
+@@ -1401,12 +1542,20 @@ impl WindowsPlatformInner {
+     fn handle_power_broadcast(&self, wparam: WPARAM, lparam: LPARAM) -> Option<isize> {
+         match wparam.0 as u32 {
+             PBT_APMSUSPEND => {
++                log::info!("system going to sleep");
+                 self.with_callback(|callbacks| &callbacks.system_sleep, |callback| callback());
+             }
+             PBT_APMRESUMEAUTOMATIC => {
++                log::info!("system resumed from sleep");
+                 self.with_callback(|callbacks| &callbacks.system_wake, |callback| callback());
+             }
++            PBT_APMRESUMESUSPEND => {
++                log::info!("system resumed from sleep by the user");
++            }
+             PBT_POWERSETTINGCHANGE => {
++                if let Some(state) = unsafe { console_display_state(lparam) } {
++                    log::info!("display {state}");
++                }
+                 if let Some(enabled) = unsafe { power_saving_status(lparam) } {
+                     if self.state.low_power_mode_enabled.replace(enabled) != enabled {
+                         self.with_callback(
+@@ -1434,6 +1583,65 @@ impl WindowsPlatformInner {
+     }
+ }
+ 
++/// Registers the platform window for the system events that only go to the log: sleep and resume (when nothing else
++/// asked for them yet), display on and off, and session lock and unlock. These help explain a window that stopped
++/// drawing after one of them.
++fn register_system_event_notifications(
++    handle: HWND,
++) -> (Option<HPOWERNOTIFY>, Option<HPOWERNOTIFY>) {
++    unsafe {
++        let suspend_resume =
++            RegisterSuspendResumeNotification(HANDLE(handle.0), DEVICE_NOTIFY_WINDOW_HANDLE)
++                .log_err();
++        let display_state = RegisterPowerSettingNotification(
++            HANDLE(handle.0),
++            &GUID_CONSOLE_DISPLAY_STATE,
++            DEVICE_NOTIFY_WINDOW_HANDLE,
++        )
++        .log_err();
++        windows::Win32::System::RemoteDesktop::WTSRegisterSessionNotification(
++            handle,
++            windows::Win32::System::RemoteDesktop::NOTIFY_FOR_THIS_SESSION,
++        )
++        .log_err();
++        (suspend_resume, display_state)
++    }
++}
++
++fn log_session_change(event: u32) {
++    let what = match event {
++        WTS_CONSOLE_CONNECT => "connected to the console",
++        WTS_CONSOLE_DISCONNECT => "disconnected from the console",
++        WTS_REMOTE_CONNECT => "connected remotely",
++        WTS_REMOTE_DISCONNECT => "disconnected remotely",
++        WTS_SESSION_LOGON => "logged on",
++        WTS_SESSION_LOGOFF => "logged off",
++        WTS_SESSION_LOCK => "locked",
++        WTS_SESSION_UNLOCK => "unlocked",
++        _ => return,
++    };
++    log::info!("session {what}");
++}
++
++/// `GUID_CONSOLE_DISPLAY_STATE`'s value, as words.
++unsafe fn console_display_state(lparam: LPARAM) -> Option<&'static str> {
++    let setting = unsafe { (lparam.0 as *const POWERBROADCAST_SETTING).as_ref()? };
++    if setting.PowerSetting != GUID_CONSOLE_DISPLAY_STATE || setting.DataLength != 4 {
++        return None;
++    }
++    let data = unsafe {
++        std::ptr::addr_of!(setting.Data)
++            .cast::<u32>()
++            .read_unaligned()
++    };
++    Some(match data {
++        0 => "off",
++        1 => "on",
++        2 => "dimmed",
++        _ => "in an unknown state",
++    })
++}
++
+ unsafe fn power_saving_status(lparam: LPARAM) -> Option<bool> {
+     let setting = unsafe { (lparam.0 as *const POWERBROADCAST_SETTING).as_ref()? };
+     if setting.PowerSetting != GUID_POWER_SAVING_STATUS || setting.DataLength != 4 {
+@@ -1464,6 +1672,11 @@ impl Drop for WindowsPlatform {
+             if let Some(notification) = self.power_saving_notification.borrow_mut().take() {
+                 UnregisterPowerSettingNotification(notification).log_err();
+             }
++            if let Some(notification) = self.display_state_notification.take() {
++                UnregisterPowerSettingNotification(notification).log_err();
++            }
++            windows::Win32::System::RemoteDesktop::WTSUnRegisterSessionNotification(self.handle)
++                .log_err();
+             DestroyWindow(self.handle)
+                 .context("Destroying platform window")
+                 .log_err();
+@@ -1705,6 +1918,45 @@ fn should_auto_hide_scrollbars() -> Result<bool> {
+     Ok(ui_settings.AutoHideScrollBars()?)
+ }
+ 
++/// Paces the vsync thread's attempts to recreate lost devices: at once the first time, then after a pause that
++/// doubles with each failure, to at most `MAX_WAIT`, so a driver that comes back late is still picked up without
++/// trying at every vsync in between.
++#[derive(Default)]
++pub(crate) struct DeviceRecovery {
++    failures: u32,
++    next_attempt: Option<std::time::Instant>,
++}
++
++impl DeviceRecovery {
++    const FIRST_WAIT: std::time::Duration = std::time::Duration::from_millis(500);
++    const MAX_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
++
++    pub(crate) fn due(&self) -> bool {
++        self.next_attempt
++            .is_none_or(|at| std::time::Instant::now() >= at)
++    }
++
++    pub(crate) fn succeeded(&mut self) {
++        if self.failures > 0 {
++            log::info!(
++                "DirectX devices recreated after {} failed attempts",
++                self.failures
++            );
++        }
++        *self = Self::default();
++    }
++
++    /// Records a failure and returns how long the thread waits before the next attempt.
++    pub(crate) fn failed(&mut self) -> std::time::Duration {
++        self.failures = self.failures.saturating_add(1);
++        let wait = Self::FIRST_WAIT
++            .saturating_mul(1 << self.failures.min(6).saturating_sub(1))
++            .min(Self::MAX_WAIT);
++        self.next_attempt = Some(std::time::Instant::now() + wait);
++        wait
++    }
++}
++
+ fn check_device_lost(device: &ID3D11Device) -> bool {
+     let device_state = unsafe { device.GetDeviceRemovedReason() };
+     match device_state {
+@@ -1784,15 +2036,20 @@ fn handle_gpu_device_lost(
+         );
+     }
+ 
++    let mut windows_failed = 0;
+     if let Some(all_windows) = all_windows.upgrade() {
+         for window in all_windows.read().iter() {
+-            unsafe {
++            let result = unsafe {
+                 SendMessageW(
+                     window.as_raw(),
+                     WM_GPUI_GPU_DEVICE_LOST,
+                     Some(WPARAM(validation_number)),
+                     Some(lparam),
+-                );
++                )
++            };
++            // A window answers 1 when it could not recreate its renderer.
++            if result.0 == 1 {
++                windows_failed += 1;
+             }
+         }
+         std::thread::sleep(std::time::Duration::from_millis(200));
+@@ -1807,6 +2064,10 @@ fn handle_gpu_device_lost(
+             }
+         }
+     }
++    anyhow::ensure!(
++        windows_failed == 0,
++        "{windows_failed} window(s) could not recreate their renderer"
++    );
+     Ok(())
+ }
+ 
+@@ -1921,6 +2182,17 @@ mod tests {
+ 
+     use crate::{read_from_clipboard, write_to_clipboard};
+     use gpui::ClipboardItem;
++
++    #[test]
++    fn device_recovery_backs_off_and_resets() {
++        let mut recovery = super::DeviceRecovery::default();
++        assert!(recovery.due());
++        let waits: Vec<_> = (0..8).map(|_| recovery.failed().as_millis()).collect();
++        assert_eq!(waits, [500, 1000, 2000, 4000, 8000, 10000, 10000, 10000]);
++        assert!(!recovery.due());
++        recovery.succeeded();
++        assert!(recovery.due());
++    }
+     use windows::Win32::Security::Credentials::{
+         CRED_PERSIST_SESSION, CRED_TYPE_GENERIC, CREDENTIALW, CredDeleteW, CredFree, CredReadW,
+         CredWriteW,
 diff --git a/crates/gpui_windows/src/shaders.hlsl b/crates/gpui_windows/src/shaders.hlsl
 index 2f9a00c..64a3438 100644
 --- a/crates/gpui_windows/src/shaders.hlsl
@@ -7264,7 +8423,7 @@ index 5121c41..8eb2964 100644
      }
  }
 diff --git a/crates/gpui_windows/src/window.rs b/crates/gpui_windows/src/window.rs
-index 5d8415a..32ed292 100644
+index 5d8415a..c37fab7 100644
 --- a/crates/gpui_windows/src/window.rs
 +++ b/crates/gpui_windows/src/window.rs
 @@ -55,6 +55,8 @@ pub struct WindowsWindowState {
@@ -7276,7 +8435,18 @@ index 5d8415a..32ed292 100644
      pub input_handler: Cell<Option<PlatformInputHandler>>,
      pub ime_enabled: Cell<bool>,
      pub pending_surrogate: Cell<Option<u16>>,
-@@ -171,6 +173,11 @@ impl WindowsWindowState {
+@@ -73,6 +75,10 @@ pub struct WindowsWindowState {
+     /// and when a forced render was requested while another draw was in
+     /// progress and had to be deferred.
+     pub force_render_pending: Cell<bool>,
++    /// Draws that failed in a row, and when the window is drawn again in full after the last one failed (the frame
++    /// it lost is not asked for again by GPUI, which counts it as presented).
++    pub draw_failures: Cell<u32>,
++    pub redraw_after_failure: Cell<Option<std::time::Instant>>,
+ 
+     pub click_state: ClickState,
+     pub current_cursor: Cell<Option<HCURSOR>>,
+@@ -171,6 +177,11 @@ impl WindowsWindowState {
              min_size,
              callbacks,
              frame_signal: Arc::new(PlatformFrameSignal::new()),
@@ -7288,7 +8458,74 @@ index 5d8415a..32ed292 100644
              input_handler: Cell::new(input_handler),
              ime_enabled: Cell::new(true),
              pending_surrogate: Cell::new(pending_surrogate),
-@@ -974,6 +981,16 @@ impl PlatformWindow for WindowsWindow {
+@@ -180,6 +191,8 @@ impl WindowsWindowState {
+             last_visibility: Cell::new(None),
+             renderer: RefCell::new(renderer),
+             force_render_pending: Cell::new(false),
++            draw_failures: Cell::new(0),
++            redraw_after_failure: Cell::new(None),
+             click_state,
+             current_cursor: Cell::new(current_cursor),
+             cursor_visible,
+@@ -201,6 +214,57 @@ impl WindowsWindowState {
+         self.fullscreen.get().is_some()
+     }
+ 
++    /// A draw or present failed. GPUI counts the frame as presented and asks for no other until something changes,
++    /// so a failure left alone freezes the window on its last frame: the window is drawn again in full after a short
++    /// wait, and when the device is gone, or draws keep failing (a texture that cannot be made), the devices are
++    /// recreated as after a lost device.
++    pub(crate) fn draw_failed(
++        &self,
++        error: &anyhow::Error,
++        reason: Option<windows::core::HRESULT>,
++    ) {
++        static LOG: crate::health::RateLimit =
++            crate::health::RateLimit::new(std::time::Duration::from_secs(30));
++        /// Failed draws in a row after which the devices are recreated even though the device reports no fault.
++        const RECREATE_AFTER: u32 = 3;
++
++        let total = crate::health::draw_failed(&format!(
++            "{error:#}{}",
++            reason.map_or(String::new(), |reason| format!(
++                " (device removed: {:#010x})",
++                reason.0 as u32
++            ))
++        ));
++        let in_a_row = self.draw_failures.get().saturating_add(1);
++        self.draw_failures.set(in_a_row);
++        let recreate = reason.is_some() || in_a_row >= RECREATE_AFTER;
++        if let Some(held) = LOG.allow() {
++            log::warn!(
++                "window draw failed: {error:#}; device removed reason: {}; {in_a_row} in a row, {total} in all, \
++                 {held} not logged since the last; {}",
++                reason.map_or("none".to_owned(), |reason| format!(
++                    "{:#010x}",
++                    reason.0 as u32
++                )),
++                if recreate {
++                    "recreating the devices"
++                } else {
++                    "drawing again"
++                }
++            );
++        }
++        if recreate {
++            self.invalidate_devices
++                .store(true, std::sync::atomic::Ordering::Release);
++        }
++        // 100 ms, doubling to at most 2 s between attempts; the vsync thread's idle sweep invalidates the window
++        // at least once a second, so the attempt is made without waking the window every frame.
++        let wait = std::time::Duration::from_millis(100 << in_a_row.min(5).saturating_sub(1));
++        self.redraw_after_failure.set(Some(
++            std::time::Instant::now() + wait.min(std::time::Duration::from_secs(2)),
++        ));
++    }
++
+     pub(crate) fn is_maximized(&self) -> bool {
+         !self.is_fullscreen() && unsafe { IsZoomed(self.hwnd) }.as_bool()
+     }
+@@ -974,6 +1038,16 @@ impl PlatformWindow for WindowsWindow {
          self.state.callbacks.request_frame.set(Some(callback));
      }
  
@@ -7305,11 +8542,35 @@ index 5d8415a..32ed292 100644
      fn on_input(&self, callback: Box<dyn FnMut(PlatformInput) -> DispatchEventResult>) {
          self.state.callbacks.input.set(Some(callback));
      }
-@@ -1036,6 +1053,7 @@ impl PlatformWindow for WindowsWindow {
+@@ -1036,11 +1110,26 @@ impl PlatformWindow for WindowsWindow {
      }
  
      fn draw(&self, scene: &Scene) {
+-        self.state
+-            .renderer
+-            .borrow_mut()
+-            .draw(scene, self.state.background_appearance.get())
+-            .log_err();
 +        self.state.frame_demand.drew();
-         self.state
-             .renderer
-             .borrow_mut()
++        crate::health::draw_started();
++        let mut renderer = self.state.renderer.borrow_mut();
++        let skipped = renderer.waiting_for_device();
++        match renderer.draw(scene, self.state.background_appearance.get()) {
++            Ok(()) if skipped => {}
++            Ok(()) => {
++                crate::health::presented();
++                let failed = self.state.draw_failures.replace(0);
++                if failed > 0 {
++                    self.state.redraw_after_failure.set(None);
++                    log::info!("window frames reach the screen again after {failed} failed draws");
++                }
++            }
++            Err(error) => {
++                let reason = renderer.device_removed_reason();
++                drop(renderer);
++                self.state.draw_failed(&error, reason);
++            }
++        }
+     }
+ 
+     #[cfg(feature = "test-support")]

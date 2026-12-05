@@ -14,6 +14,7 @@ mod deals;
 mod deals_view;
 mod editor_wishlist;
 mod featured;
+pub(super) mod marketing;
 pub(crate) mod game_server_success;
 mod game_servers;
 pub(in crate::ui) mod game_shop;
@@ -81,6 +82,11 @@ struct PlaceholderSlot {
 #[derive(Default)]
 pub(super) struct State {
     pub open: bool,
+    /// The desktop Shop button's marketing, as the last `POST_CONNECTION_OPEN` read it (module 457421).
+    pub entry_marketing: Option<marketing::EntryMarketing>,
+    /// The first active promotions read of the session has settled (module 412260): the button's marketing waits
+    /// for it.
+    pub promotions_settled: bool,
     pub tab: Tab,
     /// Which header entry the pointer is on, and which menu it is on; a menu stays open while either holds.
     /// The menu that is open, and the menu the pointer is in (the header entry or its popout). A menu opens and
@@ -392,6 +398,7 @@ impl Root {
     }
 
     pub(super) fn shop_enter(&mut self, cx: &mut Context<Self>) {
+        self.shop_entry_marketing_dismiss();
         self.shop_search_editor(cx);
         self.shop.scroll.set_offset(point(px(0.), px(0.)));
         self.shop.opened_at = Some(std::time::Instant::now());
@@ -638,6 +645,16 @@ impl Root {
         let Some(body) = self.fetched.get(key).cloned() else {
             return;
         };
+        if key == marketing::MARKETING_KEY {
+            // A failed read keeps what the last one gave (`COLLECTIBLES_MARKETING_FETCH_FAILURE` changes nothing).
+            if body["fetch_failed"] != true {
+                self.shop.entry_marketing = marketing::EntryMarketing::from_answer(&body);
+            }
+            // The badge is drawn in the DM list, a cached region of its own.
+            super::regions::wake_kinds(cx, &[super::regions::Kind::Sidebar]);
+            cx.notify();
+            return;
+        }
         let since_open = self.shop_since_open();
         tracing::debug!(request = shop_request_kind(key), since_open, "shop answer");
         self.shop

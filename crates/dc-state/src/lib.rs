@@ -3903,6 +3903,25 @@ impl Stores {
         patch
     }
 
+    /// A versioned dismissible content still to show for `version` (the `versioned` kind of module 409145): with no
+    /// state for it, only once the settings have arrived; else while the dismissed version is below `version`.
+    pub fn versioned_content_visible(&self, content: u64, version: u32) -> bool {
+        self.settings_loaded
+            && settings::versioned_dismissed_version(&self.settings_raw, content)
+                .is_none_or(|dismissed| dismissed < version)
+    }
+
+    /// Dismisses a versioned content at `version` now (`$l` of module 543862); empty until the settings have arrived.
+    pub fn dismiss_versioned(&mut self, content: u64, version: u32, now_ms: u64) -> String {
+        if !self.settings_loaded {
+            return String::new();
+        }
+        let (patch, updated) =
+            settings::dismiss_versioned(&self.settings_raw, content, version, now_ms);
+        self.settings_raw = updated;
+        patch
+    }
+
     /// The in-app feedback state of one survey type (`inAppFeedbackSettings`, read by module 220162).
     pub fn in_app_feedback(&self, kind: u64) -> settings::InAppFeedbackState {
         settings::in_app_feedback_state(&self.settings_raw, kind)

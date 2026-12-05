@@ -1234,11 +1234,10 @@ impl Root {
     }
 }
 
-/// The decoded clips and downloads this cache holds, for the perf harness.
-#[cfg(feature = "capture")]
+/// The decoded clips and downloads this cache holds, for the memory report and the perf harness.
 impl Cache {
-    pub(super) fn perf_size(&self) -> crate::perf::Size {
-        let mut size = crate::perf::Size::default();
+    pub(super) fn perf_size(&self) -> crate::mem_size::Size {
+        let mut size = crate::mem_size::Size::default();
         size.add(
             self.clips.len(),
             self.decoded_bytes() + self.encoded_bytes(),

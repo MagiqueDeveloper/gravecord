@@ -116,6 +116,14 @@ impl Root {
         });
     }
 
+    /// Whether the last read of the saved messages found none to give (`404`). The official store takes that as
+    /// an empty list and is no longer stale, so opening the inbox does not ask again.
+    pub(super) fn saved_unavailable(&self) -> bool {
+        self.fetched
+            .get(SAVED_KEY)
+            .is_some_and(|body| body["fetch_failed"] == true && body["status"] == 404)
+    }
+
     /// The saved state of a message: `None` unsaved, `Some(None)` bookmarked, `Some(Some(due))` a reminder.
     pub(super) fn saved_state(&self, channel: Id, message: Id) -> Option<Option<String>> {
         self.stores.saved.get(&(channel, message)).cloned()

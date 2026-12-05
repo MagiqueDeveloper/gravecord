@@ -780,6 +780,16 @@ impl Store {
         });
     }
 
+    fn release_unused(&mut self) {
+        let playing: Vec<Anim> = self
+            .players
+            .values()
+            .filter(|player| matches!(player.run, Run::Playing { .. }))
+            .map(|player| player.anim)
+            .collect();
+        self.arts.retain(|anim, _| playing.contains(anim));
+    }
+
     /// The player of `id`, mounted on first use.
     fn player(&mut self, id: u64, anim: Anim, state: Option<&'static str>) -> Option<&mut Player> {
         let player = self
@@ -861,6 +871,12 @@ impl Store {
 /// Releases prepared Lottie ASTs for animations that have finished playing and gone idle (`memory_trim.rs`).
 pub(crate) fn trim_idle(now: std::time::Instant) {
     with(|store| store.trim_idle(now));
+}
+
+/// Releases the prepared Lottie ASTs of every animation not playing now (`memory_release.rs`). The resting frames
+/// stay cached as masks; a later play prepares its file again.
+pub(crate) fn release_unused() {
+    with(|store| store.release_unused());
 }
 
 fn tint_bytes(tint: Rgba) -> [u8; 4] {

@@ -580,8 +580,9 @@ fn quality_of_every_preset_through_encoder_and_decoder() {
     }
 }
 
-/// The 2-second group of pictures against one keyframe for the whole run, at 1440p 60 and Source 15 (9 Mb/s): what
-/// the periodic keyframes cost the pictures around them, and what a still page gains from them.
+/// The 2-second group of pictures against the screen share's default, keyframes only on request, at 1440p 60 and
+/// Source 15 (9 Mb/s): what the periodic keyframes cost the pictures around them, and what a still page gains from
+/// them.
 #[test]
 #[ignore = "opens the hardware encoder and decoder; run with --ignored --nocapture"]
 fn quality_of_a_long_group_of_pictures() {
@@ -600,7 +601,7 @@ fn quality_of_a_long_group_of_pictures() {
     ];
     for (case, hardware) in cases.iter().flat_map(|case| [(case, true), (case, false)]) {
         for (periodic, ramp) in [(true, false), (false, false), (true, true), (false, true)] {
-            crate::encode::LONG_GOP.with(|cell| cell.set(!periodic));
+            crate::encode::TWO_SECOND_GOP.with(|cell| cell.set(periodic));
             RAMP.with(|cell| cell.set(ramp));
             let Some((tally, backend, ..)) = run(&desktop, case, hardware) else {
                 continue;
@@ -629,7 +630,7 @@ fn quality_of_a_long_group_of_pictures() {
             );
         }
     }
-    crate::encode::LONG_GOP.with(|cell| cell.set(false));
+    crate::encode::TWO_SECOND_GOP.with(|cell| cell.set(false));
     RAMP.with(|cell| cell.set(false));
 }
 

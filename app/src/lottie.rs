@@ -37,13 +37,19 @@ struct Task {
     reply: std::sync::mpsc::Sender<Reply>,
 }
 
-fn workers() -> &'static [std::sync::mpsc::Sender<Task>] {
-    static POOL: std::sync::OnceLock<Vec<std::sync::mpsc::Sender<Task>>> =
-        std::sync::OnceLock::new();
+/// What a worker is asked: frames of a file, or to let go of every prepared animation it keeps.
+enum Job {
+    Render(Task),
+    Release,
+}
+
+static POOL: std::sync::OnceLock<Vec<std::sync::mpsc::Sender<Job>>> = std::sync::OnceLock::new();
+
+fn workers() -> &'static [std::sync::mpsc::Sender<Job>] {
     POOL.get_or_init(|| {
         (0..WORKERS)
             .map(|index| {
-                let (send, receive) = std::sync::mpsc::channel::<Task>();
+                let (send, receive) = std::sync::mpsc::channel::<Job>();
                 std::thread::Builder::new()
                     .name(format!("lottie-{index}"))
                     .spawn(move || worker(receive))
@@ -61,14 +67,27 @@ struct Kept {
     prepared: Prepared,
 }
 
-fn worker(receive: std::sync::mpsc::Receiver<Task>) {
+/// Drops the prepared animations every worker keeps (`ui::memory_release`): a file asked for again is prepared again.
+/// Starts no worker.
+pub fn release_prepared() {
+    #[cfg(feature = "capture")]
+    if crate::perf::legacy("lottie") {
+        return;
+    }
+    for worker in POOL.get().into_iter().flatten() {
+        let _ = worker.send(Job::Release);
+    }
+}
+
+fn worker(receive: std::sync::mpsc::Receiver<Job>) {
     let mut kept: Vec<Kept> = Vec::new();
     loop {
         match receive.recv_timeout(PREPARED_IDLE) {
-            Ok(task) => {
+            Ok(Job::Render(task)) => {
                 let reply = task.reply.clone();
                 let _ = reply.send(render_task(&mut kept, &task));
             }
+            Ok(Job::Release) => kept = Vec::new(),
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => kept.clear(),
             Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
         }
@@ -287,14 +306,14 @@ impl Source {
     ) -> Vec<(usize, Option<image::RgbaImage>)> {
         let (reply, answer) = std::sync::mpsc::channel();
         let pool = workers();
-        let sent = pool[self.id as usize % pool.len()].send(Task {
+        let sent = pool[self.id as usize % pool.len()].send(Job::Render(Task {
             id: self.id,
             json: self.json.clone(),
             frames: self.frames,
             indices: indices.to_vec(),
             size,
             reply,
-        });
+        }));
         match sent.ok().and_then(|()| answer.recv().ok()) {
             Some(frames) => frames,
             None => indices.iter().map(|index| (*index, None)).collect(),
@@ -363,6 +382,15 @@ mod tests {
         let source = Source::parse(broken).expect("the header reads");
         assert!(source.render(0, 50).is_none());
     }
+    /// A file whose prepared animation was released renders again (its worker prepares it anew).
+    #[test]
+    fn a_released_file_renders_again() {
+        let source = Source::parse(SQUARE.as_bytes()).expect("parses");
+        assert!(source.render(0, 50).is_some());
+        release_prepared();
+        assert!(source.render(0, 50).is_some());
+    }
+
     #[test]
     fn bad_input_is_refused() {
         assert!(first_frame_png(b"not json", 50).is_none());

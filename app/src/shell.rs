@@ -84,6 +84,11 @@ impl Shell {
             credential_load: None,
             _bounds: crate::window_state::watch(window, cx),
         };
+        let shell = cx.entity().downgrade();
+        crate::ui::memory_release::watch_pressure(
+            move |cx| shell.upgrade().and_then(|shell| shell.read(cx).root()),
+            cx,
+        );
         // Closing the window hides it to the tray while a tray shows the icon and "Minimize Discord to System Tray" is
         // on: from the desktop's close button and from gravecord's own. Wayland lets no app unmap its window, so it is
         // minimized; the icon brings it back.
@@ -273,6 +278,7 @@ impl Shell {
         }
         crate::ui::bind_focus(&root, window, cx);
         crate::ui::memory_trim::start(&root, cx);
+        crate::ui::mem_report::start(&root, cx);
         self._subscriptions = vec![
             cx.subscribe_in(&root, window, |this, _, event, window, cx| match event {
                 RootEvent::AccountSeen(id) => this.keep_account_token(*id),

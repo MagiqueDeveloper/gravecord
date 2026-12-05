@@ -18,6 +18,7 @@ mod fonts;
 mod games;
 #[cfg(feature = "capture")]
 mod harness;
+mod heap_trim;
 mod idle;
 mod inert;
 mod inline;
@@ -31,6 +32,9 @@ mod macos_bundle_check;
 mod login_art;
 mod lottie;
 mod markup_preview;
+mod mem_report;
+mod mem_size;
+mod memory_pressure;
 mod mp4_info;
 mod net;
 mod notifications;
@@ -39,6 +43,7 @@ mod parity;
 #[cfg(feature = "capture")]
 mod perf;
 mod plugins;
+mod power;
 mod provenance;
 mod relaunch;
 mod release_key;
@@ -319,6 +324,12 @@ fn record_log() {
 fn record_panics() {
     let previous = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
+        // Into the log file as well, for every thread: a panic on a thread other than the UI thread leaves the
+        // process running without it, and the log is what a report comes with.
+        logging::record_panic(
+            std::thread::current().name().unwrap_or("unnamed"),
+            &info.to_string(),
+        );
         if let Some(dir) = storage::data_dir() {
             let backtrace = std::backtrace::Backtrace::force_capture();
             append_log(
@@ -516,6 +527,7 @@ fn run() -> Result<()> {
         unsafe { std::env::set_var("GRAVECORD_TEXT_GAMMA", TEXT_GAMMA) };
     }
     start_trace::init();
+    heap_trim::start();
     dc_proto::replay::set_stage_hook(start_trace::mark_ago);
     #[cfg(feature = "capture")]
     replay_switches();
@@ -648,6 +660,10 @@ fn run() -> Result<()> {
         && !storage::is_capture_run()
         && matches!(start, shell::Start::Token(_));
 
+    // The memory before any window or graphics device exists, so the report can tell what they add.
+    if let Some(path) = mem_report::requested_path() {
+        mem_report::write(&path, &[], false, "before the window");
+    }
     let app = application();
     #[cfg(target_os = "macos")]
     let mut mac_urls = deep_link::setup_macos(&app);
@@ -872,6 +888,9 @@ fn run() -> Result<()> {
                 .detach();
             }
             let shell = window.entity(cx).expect("the shell exists");
+            // A health line every minute and a stall watchdog, into the log (`ui/render_health.rs`).
+            #[cfg(windows)]
+            ui::render_health::start(window.into(), cx);
             if hidden && cfg!(target_os = "linux") {
                 let _ = window.update(cx, |_, window, _| window.minimize_window());
             } else if hidden {
@@ -960,6 +979,8 @@ fn run() -> Result<()> {
                         let log = capture.path.with_extension("log");
                         if let Some(root) = root.clone() {
                             harness::run(script, window.into(), root, log, cx).await;
+                        } else {
+                            harness::run_window_steps(script, window.into(), log, cx).await;
                         }
                     }
                     #[cfg(feature = "capture")]

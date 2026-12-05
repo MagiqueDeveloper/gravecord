@@ -82,13 +82,17 @@ mod rtp;
 mod session;
 mod signal;
 pub use signal::set_h264_encode_disabled;
+#[cfg(test)]
+mod capture_lab;
+#[cfg(test)]
+mod level_lab;
+#[cfg(test)]
+mod quiet_lab;
 #[cfg(feature = "sim")]
 pub mod sim;
 pub mod sound;
 #[cfg(test)]
 mod speech_lab;
-#[cfg(test)]
-mod level_lab;
 mod stream_conn;
 pub mod streams;
 mod transport_cc;

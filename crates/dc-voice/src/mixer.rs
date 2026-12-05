@@ -38,7 +38,7 @@ pub(crate) struct SpeakerStatsSnapshot {
 }
 
 /// What the receive streams did since the last report, for the call's debug log every five seconds.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub(crate) struct Report {
     pub speakers: usize,
     /// The largest target delay and buffer level among the speakers now.
@@ -46,6 +46,34 @@ pub(crate) struct Report {
     pub buffer_level_ms: usize,
     /// Counters over the interval, all speakers together.
     pub since: Stats,
+    /// The mix over the interval while anyone was heard: its energy and samples (at the users' volumes, before the
+    /// clamp), and the samples the clamp cut.
+    pub mix: MixLevel,
+}
+
+/// The mix's loudness over an interval.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) struct MixLevel {
+    pub energy: f64,
+    pub samples: u64,
+    pub clipped: u64,
+}
+
+impl MixLevel {
+    pub(crate) fn add(self, other: MixLevel) -> MixLevel {
+        MixLevel {
+            energy: self.energy + other.energy,
+            samples: self.samples + other.samples,
+            clipped: self.clipped + other.clipped,
+        }
+    }
+    /// RMS level in dBFS, or -100 when nothing was heard.
+    pub(crate) fn db(self) -> f32 {
+        if self.samples == 0 || self.energy <= 0.0 {
+            return -100.0;
+        }
+        (10.0 * (self.energy / self.samples as f64).log10()).max(-100.0) as f32
+    }
 }
 
 #[derive(Default)]
@@ -63,9 +91,11 @@ pub(crate) struct Mixer {
     /// Slot occupancy bitmask (`0..64`) for the lock-free speaking bitmask.
     slots_in_use: u64,
     next_slot_cursor: u8,
+    /// The mix's loudness since the last report.
+    mix_level: MixLevel,
 }
 
-fn add(a: Stats, b: Stats) -> Stats {
+pub(crate) fn add(a: Stats, b: Stats) -> Stats {
     Stats {
         packets_received: a.packets_received + b.packets_received,
         packets_lost: a.packets_lost + b.packets_lost,
@@ -400,8 +430,10 @@ impl Mixer {
                 .max()
                 .unwrap_or(0),
             since: since(total, self.reported),
+            mix: self.mix_level,
         };
         self.reported = total;
+        self.mix_level = MixLevel::default();
         report
     }
     /// Mix one 20 ms mono frame.
@@ -475,6 +507,17 @@ impl Mixer {
                 speaker.half_energy = energy;
                 speaker.half_ready = true;
             }
+        }
+        if active {
+            let mut energy = 0.0f64;
+            let mut clipped = 0u64;
+            for sample in output.iter() {
+                energy += f64::from(*sample) * f64::from(*sample);
+                clipped += u64::from(sample.abs() > 1.0);
+            }
+            self.mix_level.energy += energy;
+            self.mix_level.samples += output.len() as u64;
+            self.mix_level.clipped += clipped;
         }
         // Serein: hard limiting bounds simultaneous speakers.
         for sample in output.iter_mut() {

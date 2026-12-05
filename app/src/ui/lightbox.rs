@@ -5,7 +5,6 @@
 //! `theme-midnight` whatever the app's theme is.
 
 use super::{Root, avatar_source, icon};
-use crate::net::Request;
 use dc_state::{Attachment, Message};
 use dc_tokens::Theme;
 use gpui::{
@@ -15,7 +14,6 @@ use gpui::{
 
 /// `ZOOM`: `setZoomed(true)` scales to this.
 const ZOOM: f32 = 2.5;
-pub(super) const SAVED_KEY: &str = "lightbox-saved";
 
 fn midnight(name: &str) -> gpui::Rgba {
     rgba(Theme::Midnight.color(name))
@@ -763,30 +761,20 @@ impl Root {
         cx.notify();
     }
 
+    /// Save Image (`saveImage` of module 253400) or Save Video: Save As named after the file.
     fn lightbox_save(&mut self, cx: &mut Context<Self>) {
         let Some(open) = self.lightbox.as_mut() else {
             return;
         };
         let item = open.items[open.index].clone();
         open.saving = true;
-        let _ = self.requests.send(Request::Download {
-            url: item.url,
-            filename: item.filename,
-            done: Some(SAVED_KEY.to_owned()),
-        });
-        cx.notify();
-    }
-
-    /// The answer to Save Image: the "Image Saved" toast, or the critical one.
-    pub(super) fn lightbox_saved(&mut self, body: &serde_json::Value, cx: &mut Context<Self>) {
-        if let Some(open) = self.lightbox.as_mut() {
-            open.saving = false;
-        }
-        if body["ok"].as_bool() == Some(true) {
-            self.show_success_toast("Image Saved".to_owned(), cx);
+        let kind = if item.is_video {
+            super::save_as::SaveKind::File
         } else {
-            self.put_app_toast("Unable to save image".to_owned(), false, cx);
-        }
+            super::save_as::SaveKind::Image
+        };
+        self.save_as(item.url, &item.filename, kind, cx);
+        cx.notify();
     }
 
     /// Escape closes, the arrows page. True when the key was the viewer's.

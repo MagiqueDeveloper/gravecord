@@ -226,7 +226,9 @@ impl Root {
             self.inbox = Some(InboxTab::default());
             self.request_unreads();
             self.request_image("inbox:join".to_owned(), JOIN_ARROW.to_owned());
-            self.request_saved();
+            if !self.saved_unavailable() {
+                self.request_saved();
+            }
             self.request_image("inbox:bookmarks".to_owned(), BOOKMARKS_PICTURE.to_owned());
             self.request_image("inbox:scheduled".to_owned(), SCHEDULED_PICTURE.to_owned());
             self.request_image("inbox:wumpus".to_owned(), WUMPUS_AVATAR.to_owned());

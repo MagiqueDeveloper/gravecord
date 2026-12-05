@@ -192,6 +192,7 @@ impl Worker {
 
     pub fn set_bitrate(&self, _bitrate: u32) {}
     pub fn hold(&self, _held: bool) {}
+    pub fn drop_every(&self, _interval: Option<u32>) {}
     pub fn force_keyframe(&self) {}
     pub fn set_local_sink(&self, _sink: Option<LocalSink>) {}
     pub fn take_preview(&self) -> Option<Picture> {

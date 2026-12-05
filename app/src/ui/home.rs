@@ -55,11 +55,88 @@ impl gpui::Asset for RailIcon {
 
 thread_local! {
     static HOME_SIDEBAR_SCROLL: gpui::ScrollHandle = gpui::ScrollHandle::new();
+    /// The conversations whose rows end the home sidebar's list, in the order they were last drawn.
+    static HOME_DM_ROWS: std::cell::RefCell<Vec<Id>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
 /// The scroll handle of the home sidebar's list, shared with the code that asks which DM rows are in view.
 pub(super) fn home_sidebar_scroll() -> gpui::ScrollHandle {
     HOME_SIDEBAR_SCROLL.with(Clone::clone)
+}
+
+/// The rows of the DM list in `ids` that are far from view, each with the height it took when last laid out.
+///
+/// A row is far when both its own last place and the last place of the slot it now takes lie more than a viewport
+/// above or below the visible part of the list. Such rows are drawn as empty boxes of the same height, so the list
+/// keeps its height and scroll position while a long list builds only the rows near the view.
+fn far_dm_rows(ids: &[Id]) -> std::collections::HashMap<Id, gpui::Pixels> {
+    let previous = HOME_DM_ROWS.with(|rows| rows.replace(ids.to_vec()));
+    let scroll = home_sidebar_scroll();
+    let viewport = scroll.bounds();
+    let count = scroll.children_count();
+    // The rows are the children before the list's bottom padding.
+    if previous.is_empty() || count < previous.len() + 1 || viewport.size.height <= px(1.) {
+        return std::collections::HashMap::new();
+    }
+    let start = count - 1 - previous.len();
+    let slots: Vec<gpui::Bounds<gpui::Pixels>> = (0..previous.len())
+        .filter_map(|index| scroll.bounds_for_item(start + index))
+        .collect();
+    if slots.len() != previous.len() {
+        return std::collections::HashMap::new();
+    }
+    far_rows(
+        &previous,
+        &slots,
+        ids,
+        viewport.top() - scroll.offset().y,
+        viewport.size.height,
+    )
+}
+
+/// [`far_dm_rows`] once the last layout is known: `previous` rows were laid out at `slots` (unscrolled), and the
+/// visible part of the list starts at `top` and is `height` tall.
+fn far_rows(
+    previous: &[Id],
+    slots: &[gpui::Bounds<gpui::Pixels>],
+    ids: &[Id],
+    top: gpui::Pixels,
+    height: gpui::Pixels,
+) -> std::collections::HashMap<Id, gpui::Pixels> {
+    let near = |bounds: &gpui::Bounds<gpui::Pixels>| {
+        bounds.bottom() >= top - height && bounds.top() <= top + height + height
+    };
+    let last: std::collections::HashMap<Id, &gpui::Bounds<gpui::Pixels>> =
+        previous.iter().copied().zip(slots).collect();
+    let mut far = std::collections::HashMap::new();
+    for (index, id) in ids.iter().enumerate() {
+        let Some(own) = last.get(id) else {
+            continue;
+        };
+        let slot_near = slots.get(index).is_none_or(near);
+        if !slot_near && !near(own) {
+            far.insert(*id, own.size.height);
+        }
+    }
+    far
+}
+
+/// An empty stand-in for a DM row far from view. Should it come into view before the list is drawn again (a jump
+/// that moves the list without drawing it), it asks for the list to be drawn again at once.
+fn far_dm_row(height: gpui::Pixels) -> AnyElement {
+    gpui::canvas(
+        move |bounds, window, _| {
+            let viewport = home_sidebar_scroll().bounds();
+            if bounds.bottom() > viewport.top() && bounds.top() < viewport.bottom() {
+                window.request_animation_frame();
+            }
+        },
+        |_, _, _, _| {},
+    )
+    .flex_none()
+    .w_full()
+    .h(height)
+    .into_any_element()
 }
 
 impl Root {
@@ -828,12 +905,23 @@ impl Root {
                 }
             }
         }
-        let rows: Vec<AnyElement> = listed
+        // Only conversations that have a row (a group, or a DM whose recipient is known).
+        let listed: Vec<_> = listed
             .into_iter()
             .filter(|channel| {
-                !dm_collapsed && !super::plugin_hooks::hide_messages::is_channel_hidden(channel.id)
+                !dm_collapsed
+                    && !super::plugin_hooks::hide_messages::is_channel_hidden(channel.id)
+                    && (channel.kind == 3 || self.stores.dm_recipient(channel).is_some())
             })
-            .filter_map(|channel| self.dm_row(channel, cx))
+            .collect();
+        let ids: Vec<Id> = listed.iter().map(|channel| channel.id).collect();
+        let far = far_dm_rows(&ids);
+        let rows: Vec<AnyElement> = listed
+            .into_iter()
+            .filter_map(|channel| match far.get(&channel.id) {
+                Some(height) => Some(far_dm_row(*height)),
+                None => self.dm_row(channel, cx),
+            })
             .collect();
         div()
             .parity("sidebar")
@@ -1110,10 +1198,11 @@ impl Root {
                                         .cursor_pointer()
                                         .on_click(cx.listener(|this, _, _, cx| this.open_shop(cx)))
                                         .relative()
-                                        // The NEW pill is gone once the page is open (the Shop capture has none).
-                                        .when(
-                                            !shop_selected && !quests_selected,
-                                            |row| {
+                                        // `fN` of module 596339: the marketing's badge, until the Shop is
+                                        // selected or its version is dismissed (module 352373).
+                                        .when_some(
+                                            self.shop_button_badge(),
+                                            |row, label| {
                                                 row.child(
                                                     div()
                                                         .parity("shop-new-badge")
@@ -1133,7 +1222,7 @@ impl Root {
                                                         .text_color(color(
                                                             "--badge-expressive-text",
                                                         ))
-                                                        .child(dc_intl::tr("NEW")),
+                                                        .child(label),
                                                 )
                                             },
                                         )
@@ -1547,6 +1636,48 @@ mod tests {
         DM_BOLD_FONT_OPACITY, DmRightAccessory, dm_name_display, dm_right_accessory,
         rail_icon_crop, row_look, row_look_with_menu,
     };
+
+    /// `count` rows of 44px from y 0.
+    fn column(count: u64) -> (Vec<dc_state::Id>, Vec<gpui::Bounds<gpui::Pixels>>) {
+        let ids = (0..count).collect();
+        let slots = (0..count)
+            .map(|index| {
+                gpui::Bounds::new(
+                    gpui::point(gpui::px(0.), gpui::px(index as f32 * 44.)),
+                    gpui::size(gpui::px(300.), gpui::px(44.)),
+                )
+            })
+            .collect();
+        (ids, slots)
+    }
+
+    #[test]
+    fn only_rows_a_viewport_away_from_view_are_left_out() {
+        let (ids, slots) = column(100);
+        // Scrolled to 2200 (row 50, showing 2200..2640): rows touching 1760..3080, a view above and below, stay.
+        let far = super::far_rows(&ids, &slots, &ids, gpui::px(2200.), gpui::px(440.));
+        assert!(!far.contains_key(&50));
+        assert!(!far.contains_key(&40), "a view above is kept");
+        assert!(!far.contains_key(&70), "a view below is kept");
+        assert!(far.contains_key(&38));
+        assert!(far.contains_key(&71));
+        assert_eq!(far.get(&0), Some(&gpui::px(44.)));
+        assert_eq!(far.len(), 100 - (70 - 39 + 1));
+    }
+
+    #[test]
+    fn a_row_that_moves_into_view_is_built() {
+        let (previous, slots) = column(100);
+        // Row 99 got a message and moved to the top while the list shows its top: it is built where it now is,
+        // and a row never measured before is built too.
+        let mut ids: Vec<dc_state::Id> = vec![99];
+        ids.extend(0..99);
+        ids.insert(1, 500);
+        let far = super::far_rows(&previous, &slots, &ids, gpui::px(0.), gpui::px(440.));
+        assert!(!far.contains_key(&99));
+        assert!(!far.contains_key(&500));
+        assert!(far.contains_key(&60));
+    }
 
     #[test]
     fn dm_right_accessory_matches_hover_blocked_ignored_pinned_precedence() {

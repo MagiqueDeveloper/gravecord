@@ -898,14 +898,45 @@ pub fn recurring_dismissed(current: &[u8], content: u64, cooldown_ms: u64, now_m
     recurring_dismissed_at_ms(current, content).is_some_and(|at| now_ms < at + cooldown_ms)
 }
 
+/// `last_dismissed_version` (1, `uint32`) of a versioned content's state (`RecurringDismissibleContentState` of module
+/// 873298): `None` when the account holds no state for it, `Some(0)` when the state carries no version.
+pub fn versioned_dismissed_version(current: &[u8], content: u64) -> Option<u32> {
+    recurring_state(current, content)
+        .map(|state| u32::try_from(varint_of(state, 1).unwrap_or(0)).unwrap_or(u32::MAX))
+}
+
 /// `uh` of module 543862 (`N`): the content's state becomes `{lastDismissedVersion: 0, lastDismissedAtMs: now,
 /// lastDismissedObjectId: "0", numTimesDismissed: previous + 1}` (`Y`). The patch carries the whole `user_content`.
 pub fn dismiss_recurring(current: &[u8], content: u64, now_ms: u64) -> (String, Vec<u8>) {
+    put_recurring_state(current, content, 0, now_ms)
+}
+
+/// `$l` of module 543862 (`S`): the content's state becomes `{lastDismissedVersion: version, lastDismissedAtMs: now,
+/// lastDismissedObjectId: "0", numTimesDismissed: previous + 1}`. The patch carries the whole `user_content`.
+pub fn dismiss_versioned(
+    current: &[u8],
+    content: u64,
+    version: u32,
+    now_ms: u64,
+) -> (String, Vec<u8>) {
+    put_recurring_state(current, content, version, now_ms)
+}
+
+fn put_recurring_state(
+    current: &[u8],
+    content: u64,
+    version: u32,
+    now_ms: u64,
+) -> (String, Vec<u8>) {
     let times = recurring_state(current, content)
         .and_then(|state| varint_of(state, 4))
         .unwrap_or(0)
         + 1;
     let mut state = Vec::new();
+    if version != 0 {
+        push_varint(&mut state, 1 << 3 | WIRE_VARINT);
+        push_varint(&mut state, u64::from(version));
+    }
     push_varint(&mut state, 2 << 3 | WIRE_VARINT);
     push_varint(&mut state, now_ms);
     push_varint(&mut state, 4 << 3 | WIRE_VARINT);
@@ -1920,6 +1951,19 @@ mod tests {
             super::fields(&patch).map(|(n, _)| n).collect::<Vec<_>>(),
             [4]
         );
+    }
+
+    #[test]
+    fn a_versioned_dismissal_keeps_the_version_it_dismissed() {
+        let current = Vec::new();
+        assert_eq!(super::versioned_dismissed_version(&current, 422), None);
+        let (_, current) = super::dismiss_recurring(&current, 422, 1_000);
+        assert_eq!(super::versioned_dismissed_version(&current, 422), Some(0));
+        let (_, current) = super::dismiss_versioned(&current, 422, 7, 2_000);
+        assert_eq!(super::versioned_dismissed_version(&current, 422), Some(7));
+        assert_eq!(super::recurring_dismissed_at_ms(&current, 422), Some(2_000));
+        let state = super::recurring_state(&current, 422).unwrap();
+        assert_eq!(super::varint_of(state, 4), Some(2));
     }
 
     #[test]

@@ -1,7 +1,6 @@
 //! Capture-only performance counters for the perf harness steps: process memory, CPU time, thread count, the moments the
 //! first content showed, frame-time statistics and cache sizes. Nothing here is built into a normal build.
 
-use gpui::RenderImage;
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 #[cfg(windows)]
@@ -25,8 +24,8 @@ mod linux;
 pub mod prof;
 #[cfg(not(windows))]
 pub use linux::{
-    committed, cpu_ms, heap_summary, memory, since_process_start_ms, thread_cpu_ms, thread_times,
-    threads, working_set_report,
+    committed, cpu_ms, heap_summary, memory, private_working_set, since_process_start_ms,
+    thread_cpu_ms, thread_times, threads, working_set_report,
 };
 
 /// Milliseconds since the process started when the first messages were in, and when the loading screen was gone.
@@ -890,6 +889,27 @@ pub fn memory() -> (u64, u64, u64) {
     )
 }
 
+/// Bytes of the working set that are private to the process (`PrivateWorkingSetSize`).
+#[cfg(windows)]
+pub fn private_working_set() -> u64 {
+    use windows::Win32::System::ProcessStatus::PROCESS_MEMORY_COUNTERS_EX2;
+    let mut counters = PROCESS_MEMORY_COUNTERS_EX2 {
+        cb: std::mem::size_of::<PROCESS_MEMORY_COUNTERS_EX2>() as u32,
+        ..Default::default()
+    };
+    let read = unsafe {
+        GetProcessMemoryInfo(
+            GetCurrentProcess(),
+            std::ptr::from_mut(&mut counters).cast::<PROCESS_MEMORY_COUNTERS>(),
+            counters.cb,
+        )
+    };
+    if read.is_err() {
+        return 0;
+    }
+    counters.PrivateWorkingSetSize as u64
+}
+
 /// Threads in this process.
 #[cfg(windows)]
 pub fn threads() -> usize {
@@ -913,35 +933,7 @@ pub fn threads() -> usize {
     count
 }
 
-/// Bytes of a decoded picture as the atlas holds it: 4 per pixel and frame.
-pub fn render_bytes(image: &RenderImage) -> usize {
-    (0..image.frame_count())
-        .map(|frame| {
-            let size = image.size(frame);
-            size.width.0.max(0) as usize * size.height.0.max(0) as usize * 4
-        })
-        .sum()
-}
-
-/// The count and byte size of one cache, as one log field.
-#[derive(Default, Clone, Copy)]
-pub struct Size {
-    pub items: usize,
-    pub bytes: usize,
-}
-
-impl Size {
-    pub fn add(&mut self, items: usize, bytes: usize) {
-        self.items += items;
-        self.bytes += bytes;
-    }
-}
-
-impl std::fmt::Display for Size {
-    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(out, "{}/{}", self.items, self.bytes)
-    }
-}
+pub use crate::mem_size::Size;
 
 /// Median, 95th percentile and worst of `samples`, in milliseconds, with the count over `limit`.
 pub fn summary(samples: &mut [f64], limit: f64) -> String {

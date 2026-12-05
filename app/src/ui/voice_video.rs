@@ -70,6 +70,8 @@ type Latest = (u64, Arc<dc_media::Picture>, dc_media::Colour);
 #[derive(Default)]
 pub(super) struct Frames {
     latest: Mutex<HashMap<Key, Latest>>,
+    /// Pictures each source delivered so far and when the last one came, for the tile health log.
+    arrived: Mutex<HashMap<Key, (u64, std::time::Instant)>>,
     dirty: AtomicBool,
     seen: AtomicU64,
     /// Wakes the picture task. A wake with nobody waiting is kept for the next wait, so none is lost.
@@ -79,6 +81,14 @@ pub(super) struct Frames {
 impl Frames {
     fn store(&self, frame: RemoteFrame) {
         let seq = self.seen.fetch_add(1, Ordering::Relaxed) + 1;
+        {
+            let mut arrived = self.arrived.lock().unwrap_or_else(|e| e.into_inner());
+            let entry = arrived
+                .entry((frame.user, frame.source))
+                .or_insert((0, std::time::Instant::now()));
+            entry.0 += 1;
+            entry.1 = std::time::Instant::now();
+        }
         self.latest
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -131,6 +141,10 @@ impl Frames {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clear();
+        self.arrived
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
         if !self.dirty.swap(true, Ordering::AcqRel) {
             self.wake.notify_one();
         }
@@ -142,19 +156,34 @@ impl Frames {
         &self,
         slots: &mut Slots<Arc<RenderImage>>,
         paused: impl Fn(&Key) -> bool,
+        now: std::time::Instant,
     ) -> Vec<(Key, u64, Arc<dc_media::Picture>, dc_media::Colour)> {
         self.latest
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .iter()
-            .filter(|(key, (seq, ..))| !paused(key) && slots.wanted(**key, *seq))
+            .filter(|(key, (seq, ..))| !paused(key) && slots.wanted(**key, *seq, now))
             .map(|(key, (seq, picture, colour))| (*key, *seq, picture.clone(), *colour))
+            .collect()
+    }
+
+    /// Pictures each source delivered so far, and when its last one came.
+    fn arrivals(&self) -> Vec<(Key, u64, std::time::Instant)> {
+        self.arrived
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .map(|(key, (count, at))| (*key, *count, *at))
             .collect()
     }
 
     /// Forgets the pictures of sources `keep` rejects (a camera that went off must not flash its last picture).
     fn retain(&self, keep: impl Fn(&Key) -> bool) {
         self.latest
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|key, _| keep(key));
+        self.arrived
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .retain(|key, _| keep(key));
@@ -194,6 +223,9 @@ struct Live {
     remote_quality: Option<(Option<u32>, u32)>,
     /// Module 773262: DAVE MLS stream epoch authenticator (`StreamEvent::Live { privacy_code }`).
     privacy_code: Option<String>,
+    /// The watched picture has a stream id (`StreamEvent::Video`, `RTC_CONNECTION_VIDEO`): the tile waits for its
+    /// first frame behind the spinner rather than blank.
+    video_known: bool,
 }
 
 static STREAM_GENERATION: AtomicU64 = AtomicU64::new(0);
@@ -270,6 +302,8 @@ pub(super) struct Video {
     was_paused: bool,
     /// Previous `window.is_window_active()` value so returning focus immediately paints the latest decoded picture.
     last_window_active: bool,
+    /// Pictures of each tile from arrival to screen, for the log.
+    pub(super) health: std::cell::RefCell<super::video_health::Health>,
 }
 
 impl Video {
@@ -384,7 +418,7 @@ fn foreground_window_is_opaque(
 /// other-monitor windows continue updating normally.
 #[cfg(windows)]
 #[allow(unsafe_code)]
-fn main_window_video_occluded(hwnd_raw: usize) -> bool {
+pub(super) fn main_window_video_occluded(hwnd_raw: usize) -> bool {
     use windows::Win32::Foundation::{HWND, RECT};
     use windows::Win32::Graphics::Gdi::{MONITOR_DEFAULTTONEAREST, MonitorFromWindow};
     use windows::Win32::UI::WindowsAndMessaging::{
@@ -456,7 +490,7 @@ fn main_window_video_occluded(_hwnd_raw: usize) -> bool {
 }
 
 #[cfg(windows)]
-fn raw_hwnd_of(window: &gpui::Window) -> usize {
+pub(super) fn raw_hwnd_of(window: &gpui::Window) -> usize {
     use raw_window_handle::{HasWindowHandle, RawWindowHandle};
     match HasWindowHandle::window_handle(window)
         .ok()
@@ -528,6 +562,7 @@ impl Root {
                     if root.video.frames.take_dirty() || root.video.was_paused {
                         root.video_convert(cx);
                     }
+                    root.video_health_check();
                     true
                 });
                 if !alive.unwrap_or(false) {
@@ -599,15 +634,47 @@ impl Root {
         let pause_all = client_inactive
             && !self.call_popped_out()
             && main_window_video_occluded(self.video.main_hwnd);
+        let was_paused = self.video.was_paused;
         self.video.was_paused = pause_all || pause_own;
+        let pause = if pause_all {
+            super::video_health::Pause::WindowOccluded
+        } else if pause_own {
+            super::video_health::Pause::OwnPreviewUnfocused
+        } else {
+            super::video_health::Pause::None
+        };
         let paused = |key: &Key| {
             pause_all || (pause_own && Some(key.0) == me && key.1 == VideoSource::Stream(key.0))
         };
+        {
+            let mut health = self.video.health.borrow_mut();
+            if health.pause != pause || was_paused != self.video.was_paused {
+                debug!(from = ?health.pause, to = ?pause, "video tile conversion pause changed");
+            }
+            health.pause = pause;
+            if pause != super::video_health::Pause::None {
+                for key in self
+                    .video
+                    .frames
+                    .latest
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .keys()
+                {
+                    if paused(key) {
+                        health.paused(*key);
+                    }
+                }
+            }
+        }
         for key in self.video.regrow.take() {
             self.video.images.redo(&key);
         }
         let now = std::time::Instant::now();
-        for (key, seq, picture, colour) in self.video.frames.pending(&mut self.video.images, paused)
+        for (key, seq, picture, colour) in
+            self.video
+                .frames
+                .pending(&mut self.video.images, paused, now)
         {
             let fit = self
                 .video
@@ -617,10 +684,24 @@ impl Root {
             cx.spawn(async move |this, cx| {
                 let image = cx
                     .background_executor()
-                    .spawn(async move { render_image_fitted(&picture, fit, colour) })
+                    .spawn(async move {
+                        // A panic here must still free the tile for its next picture.
+                        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            render_image_fitted(&picture, fit, colour)
+                        }))
+                        .unwrap_or_else(|_| {
+                            warn!("video tile: a picture conversion panicked");
+                            None
+                        })
+                    })
                     .await;
                 let _ = this.update(cx, |root, cx| {
                     let had_image = image.is_some();
+                    root.video.health.borrow_mut().converted(
+                        key,
+                        had_image,
+                        std::time::Instant::now(),
+                    );
                     if let Some(old) = root.video.images.finish(key, seq, image) {
                         cx.drop_image(old, None);
                     }
@@ -648,6 +729,7 @@ impl Root {
             Shown::Whole => Shown::Whole,
         };
         let now = std::time::Instant::now();
+        self.video.health.borrow_mut().drawn(key, now);
         let mut sizes = self.video.shown.borrow_mut();
         sizes.note(key, shown, now);
         let (Some((width, height)), Some(image)) = (
@@ -674,6 +756,41 @@ impl Root {
         for image in self.video.images.clear() {
             cx.drop_image(image, None);
         }
+    }
+
+    /// The picture and image of `owner`'s stream belong to one stream session: when it ends or a new one starts, the
+    /// tile must not show the last picture of the old one (it waits for the new stream's first picture instead).
+    pub(super) fn video_forget_stream(&mut self, owner: u64, cx: &mut Context<Self>) {
+        let key: Key = (owner, VideoSource::Stream(owner));
+        self.video.frames.retain(|k| *k != key);
+        for image in self.video.images.retain(|k| *k != key) {
+            cx.drop_image(image, None);
+        }
+        self.video.health.borrow_mut().forget(&key);
+        cx.notify();
+    }
+
+    /// Feeds the tile health log with what arrived and warns about tiles that stopped changing.
+    fn video_health_check(&self) {
+        let now = std::time::Instant::now();
+        let me = self.stores.current_user.as_ref().map(|me| me.id);
+        let mut health = self.video.health.borrow_mut();
+        for (key, count, at) in self.video.frames.arrivals() {
+            health.arrivals(key, count, at);
+        }
+        let pause = health.pause;
+        let images = &self.video.images;
+        health.check(
+            now,
+            |key| match pause {
+                super::video_health::Pause::None => false,
+                super::video_health::Pause::WindowOccluded => true,
+                super::video_health::Pause::OwnPreviewUnfocused => {
+                    Some(key.0) == me && key.1 == VideoSource::Stream(key.0)
+                }
+            },
+            |key| images.pending_for(key, now),
+        );
     }
 
     /// The camera button of the panel and the bar: turns our camera on with the chosen device (`audio.video_device`,
@@ -833,6 +950,7 @@ impl Root {
             return;
         }
         let generation = STREAM_GENERATION.fetch_add(1, Ordering::Relaxed) + 1;
+        self.video_forget_stream(me, cx);
         let controls = StreamControls::new();
         controls.set_previews(self.stream_previews_on());
         let tracker = Tracker::new(key, Role::Send, me, session, Instant::now());
@@ -850,6 +968,7 @@ impl Root {
                 started: Some(started),
                 remote_quality: None,
                 privacy_code: None,
+                video_known: false,
             },
         );
         info!("stream: create");
@@ -860,6 +979,8 @@ impl Root {
         self.stream_watchdog(key, generation, cx);
         self.streamer_mode_on_stream(true);
         self.sync_quest_heartbeats(cx);
+        // `STREAM_START` in the overlay's notifications store: the clips reminder.
+        self.overlay_stream_started(cx);
         cx.notify();
     }
 
@@ -1130,6 +1251,7 @@ impl Root {
                 started: None,
                 remote_quality: watch.then_some((Some(1440), 60)),
                 privacy_code: None,
+                video_known: false,
             },
         );
         if watch {
@@ -1310,6 +1432,7 @@ impl Root {
         };
         info!("stream: stop");
         live.controls.stop();
+        self.video_forget_stream(key.owner(), cx);
         if live.last.role == Role::Send {
             self.streamer_mode_on_stream(false);
             self.sync_quest_heartbeats(cx);
@@ -1331,6 +1454,7 @@ impl Root {
             return;
         }
         let generation = STREAM_GENERATION.fetch_add(1, Ordering::Relaxed) + 1;
+        self.video_forget_stream(key.owner(), cx);
         self.video.watched_owners.insert(key.owner());
         let tracker = Tracker::new(key, Role::Watch, me, session, Instant::now());
         let last = tracker.current();
@@ -1347,6 +1471,7 @@ impl Root {
                 started: None,
                 remote_quality: None,
                 privacy_code: None,
+                video_known: false,
             },
         );
         // The Stream Volume and Mute of this owner, as last chosen.
@@ -1454,6 +1579,25 @@ impl Root {
                 .and_then(|started| started.icon.clone()),
             viewer_ids: live.last.viewer_ids.clone(),
         })
+    }
+
+    /// `getActiveStreamForUser` of module 616356 as a stream tile reads it: `Some` for a stream this client sends or
+    /// watches, and for one whose Watch Stream was pressed while voice still connects (`watchStream` of module 401843
+    /// dispatches `STREAM_WATCH` at once, which sets it `CONNECTING`). The value: its picture has a stream id yet
+    /// (always for our own).
+    pub(super) fn stream_watch_progress(&self, owner: u64) -> Option<bool> {
+        if let Some((_, live)) = self
+            .video
+            .streams
+            .iter()
+            .find(|(key, _)| key.owner() == owner)
+        {
+            return Some(live.last.role == Role::Send || live.video_known);
+        }
+        self.video
+            .pending_watch
+            .filter(|(pending, _)| *pending == owner)
+            .map(|_| false)
     }
 
     /// The stream we send, if any.
@@ -1683,6 +1827,7 @@ impl Root {
                     live.controls = live.controls.renew();
                     live.generation = STREAM_GENERATION.fetch_add(1, Ordering::Relaxed) + 1;
                     live.remote_quality = None;
+                    live.video_known = false;
                     info!("stream: server named again, reconnecting");
                 } else {
                     info!("stream: both dispatches in, connecting");
@@ -1750,6 +1895,13 @@ impl Root {
             }
             _ => {}
         }
+        if matches!(&event, StreamEvent::Video) {
+            if !live.video_known {
+                live.video_known = true;
+                cx.notify();
+            }
+            return;
+        }
         if let StreamEvent::Quality { height, fps } = event {
             live.remote_quality = Some((height, fps));
             cx.notify();
@@ -1771,6 +1923,7 @@ impl Root {
             live.controls = live.controls.renew();
             live.generation = STREAM_GENERATION.fetch_add(1, Ordering::Relaxed) + 1;
             live.remote_quality = None;
+            live.video_known = false;
             let generation = live.generation;
             info!(
                 ?reason,
@@ -1883,10 +2036,9 @@ impl Root {
                     if focused {
                         self.vv.focus.tile = None;
                     }
-                    self.video.frames.retain(|&(user, source)| {
-                        !(user == key.owner() && source == VideoSource::Stream(key.owner()))
-                    });
                 }
+                // Both roles: a stream that starts again shows its new pictures, never the last one of this session.
+                self.video_forget_stream(key.owner(), cx);
                 // `STREAM_DELETE` (module 616356): ENDED unless unavailable or unauthorized; kept only for the
                 // stream on screen (`b !== r && w(r)`), and never in a Stage (module 566331 closes it there).
                 if !tell_gateway

@@ -52,7 +52,7 @@ use tokio::{
     time::{Instant, timeout},
 };
 use tokio_tungstenite::tungstenite::{Message, protocol::frame::coding::CloseCode};
-use tracing::debug;
+use tracing::{debug, info, warn};
 use zeroize::Zeroizing;
 
 const SCREEN_CAPTURE_ENDED: &str = "Screen capture ended";
@@ -128,6 +128,9 @@ pub enum StreamEvent {
     Live { privacy_code: Option<String> },
     /// A JPEG thumbnail of the stream (at most 512 x 288) for `POST /streams/<key>/preview`.
     Preview { jpeg: Vec<u8> },
+    /// The watched stream's owner announced its video (op 12 on the stream connection): its picture has a stream id
+    /// now (`RTC_CONNECTION_VIDEO` of module 803301), though no frame may have arrived yet.
+    Video,
     /// What the watched stream says it sends at most (`max_resolution`, `max_framerate` of its op 12): the height,
     /// `None` for the source's own, and the frames per second.
     Quality { height: Option<u32>, fps: u32 },
@@ -272,6 +275,13 @@ impl Capture {
         #[cfg(feature = "sim")]
         if let Self::Sim(share) = self {
             share.source.set_bitrate(bitrate);
+        }
+    }
+    /// The congestion window drops one picture in `interval` before encoding. The synthetic and simulated sources
+    /// encode every picture.
+    fn drop_every(&self, interval: Option<u32>) {
+        if let Self::Screen(worker) = self {
+            worker.drop_every(interval);
         }
     }
     fn hold(&self, held: bool) {
@@ -677,6 +687,10 @@ pub(crate) async fn run(
     let mut capture_task: Option<tokio::task::JoinHandle<Result<Capture, &'static str>>> = None;
     // The clip buffer's tap while this sender runs; dropping it, on any exit, frees the buffer.
     let mut _clip_guard: Option<dc_clips::TapGuard> = None;
+    // When a keyframe was last asked for the clip buffer's cut points.
+    let mut clip_keyframe_asked: Option<Instant> = None;
+    // One picture in this many the capture drops for the sender's congestion window.
+    let mut cwnd_drop: Option<u32> = None;
     let mut sender: Option<VideoSender> = None;
     let overrides = source_overrides(source);
     // The server's keyframe interval (op 4 or 14) or plugin override, applied to the sender when it starts.
@@ -726,6 +740,9 @@ pub(crate) async fn run(
     let mut tally = [0u32; 4];
     let mut tally_at = Instant::now() + Duration::from_secs(5);
     let mut last_received = receive::ReceiveTally::default();
+    // The sending side's keyframe bookkeeping for the log; see `SendWatch`.
+    let mut send_watch = SendWatch::default();
+    let mut last_keyframes = crate::video::sender::KeyframeTally::default();
     let mut last_tally_at = Instant::now();
     let mut stats_at = Instant::now() + Duration::from_millis(250);
     let mut fps_at = Instant::now() + Duration::from_secs(1);
@@ -883,19 +900,24 @@ pub(crate) async fn run(
                     }
                 }
                 let secure = announced && dave.media_secure() && transport.is_some() && !discovering && !controls.borrow().paused;
+                send_watch.pictures += 1;
                 if !secure {
                     let was_awaiting = awaiting_keyframe;
                     awaiting_keyframe = true;
                     sent_keyframe = false;
+                    send_watch.dropped_unsecure += 1;
                     if !was_awaiting
                         && let Some(capture) = &capture
                     {
+                        send_watch.forced(Force::Unsecure);
                         capture.force_keyframe();
                     }
                     continue;
                 }
                 if awaiting_keyframe && !frame.keyframe && !sent_keyframe {
+                    send_watch.dropped_awaiting += 1;
                     if let Some(capture) = &capture {
+                        send_watch.forced(Force::Awaiting);
                         capture.force_keyframe();
                     }
                     continue;
@@ -906,17 +928,21 @@ pub(crate) async fn run(
                         Ok(false) => {
                             // The pacer's memory bound refused it: the chain is broken until a keyframe.
                             debug!("stream picture refused by the pacer; asking for a keyframe");
+                            send_watch.pacer_refused += 1;
                             awaiting_keyframe = true;
                             sent_keyframe = false;
                             if let Some(capture) = &capture {
+                                send_watch.forced(Force::PacerRefused);
                                 capture.force_keyframe();
                             }
                         }
                         Err(error) => {
                             // A bad picture costs that picture, not the stream.
                             debug!(error, "stream picture dropped");
+                            send_watch.picture_errors += 1;
                             sent_keyframe = false;
                             if let Some(capture) = &capture {
+                                send_watch.forced(Force::PictureError);
                                 capture.force_keyframe();
                             }
                         }
@@ -1072,6 +1098,7 @@ pub(crate) async fn run(
                         let mut video = VideoSender::new(video_ssrc, rtx_ssrc, min_bitrate, start, bitrate);
                         video.set_keyframe_interval(keyframe_interval);
                         video.set_screen_share(true);
+                        video.set_congestion_window(true);
                         video.set_framerate(source.limits().framerate);
                         sender = Some(video);
                         text_or_resume(&mut ws, &mut reconnect, transport.is_some(), signal::video(ssrc, Some((video_ssrc, rtx_ssrc, Context::Stream, Some(source.limits()))))).await?;
@@ -1090,7 +1117,10 @@ pub(crate) async fn run(
                         }
                         awaiting_keyframe = true;
                         sent_keyframe = false;
+                        send_watch.pacer_stalls += 1;
+                        warn!("stream pacer made no progress for half a second; its queue was dropped");
                         if let Some(capture) = &capture {
+                            send_watch.forced(Force::PacerStalled);
                             capture.force_keyframe();
                         }
                     }
@@ -1099,8 +1129,28 @@ pub(crate) async fn run(
                         capture.hold(!overrides.prevent_frame_drop && frames.len() >= HOLD_AT);
                         if dropped.swap(false, Ordering::AcqRel) {
                             debug!("stream picture queue full; asking for a keyframe");
+                            send_watch.queue_full += 1;
+                            send_watch.forced(Force::QueueFull);
                             capture.force_keyframe();
                         }
+                    }
+                    // A stream that waits for a keyframe longer than an encoder needs to make one: warn once with
+                    // the state, and keep asking the encoder every second (each refused picture asks too).
+                    if sending && secure && capture.is_some() && sender.is_some()
+                        && send_watch.awaiting(awaiting_keyframe, now)
+                        && let Some(capture) = &capture
+                    {
+                        let (queued, age) = sender.as_ref().map_or((0, Duration::ZERO), |s| s.queue_state(now));
+                        warn!(
+                            waited_ms = send_watch.awaiting_ms(now),
+                            since_keyframe_ms = sender.as_ref().and_then(|s| s.since_keyframe(now)).map(|d| d.as_millis() as u64),
+                            dropped_awaiting = send_watch.dropped_awaiting,
+                            pacer_queue = queued,
+                            pacer_age_ms = age.as_millis() as u64,
+                            "stream still waits for a keyframe from the encoder; asking again"
+                        );
+                        send_watch.forced(Force::Escalated);
+                        capture.force_keyframe();
                     }
                     if let (Some(sender), Some(capture)) = (sender.as_mut(), &capture)
                         && let Some(bitrate) = sender.tick_rate(now)
@@ -1108,10 +1158,31 @@ pub(crate) async fn run(
                         capture.set_bitrate(bitrate);
                         debug!(bitrate, "stream bit rate steered");
                     }
+                    if let (Some(sender), Some(capture)) = (sender.as_ref(), &capture) {
+                        let interval = sender.cwnd_drop_interval();
+                        if interval != cwnd_drop {
+                            debug!(?interval, "stream congestion window drop interval changed");
+                            cwnd_drop = interval;
+                            capture.drop_every(interval);
+                        }
+                    }
                     if let (Some(sender), Some(capture)) = (sender.as_ref(), &capture)
                         && secure
                         && sender.periodic_keyframe_due(now)
                     {
+                        send_watch.forced(Force::Periodic);
+                        capture.force_keyframe();
+                    }
+                    if let (Some(sender), Some(capture)) = (sender.as_ref(), &capture)
+                        && secure
+                        && clip_keyframe_due(
+                            _clip_guard.as_ref().is_some_and(|guard| guard.0.recording()),
+                            sender.since_keyframe(now),
+                            clip_keyframe_asked.map(|at| now.saturating_duration_since(at)),
+                        )
+                    {
+                        clip_keyframe_asked = Some(now);
+                        send_watch.forced(Force::Clip);
                         capture.force_keyframe();
                     }
                     // System audio: stereo 20 ms frames into Opus, DAVE, soundshare.
@@ -1322,6 +1393,12 @@ pub(crate) async fn run(
                         refused_awaiting_keyframe = received.refused,
                         decoder_queue_drops = received.decoder_dropped,
                         decoder_keyframe_requests = received.decoder_lost,
+                        keyframes_accepted = received.keyframes,
+                        dave_unknown_sender = received.dave_unknown,
+                        freezes = received.freezes,
+                        frozen_ms = received.frozen_ms,
+                        receive_resyncs = received.resyncs,
+                        decoder_restarts = received.decoder_restarts,
                         stream_audio_underruns,
                         stream_audio_trimmed,
                         repairs_sent = sender.as_ref().map_or(0, |sender| sender.repairs),
@@ -1354,7 +1431,39 @@ pub(crate) async fn run(
                             target = estimation.target,
                             encoder_rate = estimation.encoder_rate,
                             dropped_pictures = estimation.dropped_pictures,
+                            last_remb = ?estimation.last_remb,
+                            last_loss_q8 = ?estimation.last_loss,
+                            cuts_delay = estimation.cuts.delay,
+                            cuts_probe = estimation.cuts.probe,
+                            cuts_loss = estimation.cuts.loss,
+                            cuts_remb = estimation.cuts.remb,
                             "stream send-side estimation"
+                        );
+                        let keyframes = sender.keyframes.since(&last_keyframes);
+                        last_keyframes = sender.keyframes;
+                        let (pacer_queue, pacer_age) = sender.queue_state(now);
+                        let watch = send_watch.take();
+                        debug!(
+                            plis_received = keyframes.plis,
+                            rtx_not_in_history = keyframes.rtx_not_in_history,
+                            requests_honored = keyframes.honored,
+                            requests_already_answered = keyframes.answered_already,
+                            requests_rate_limited = keyframes.rate_limited,
+                            keyframes_queued = keyframes.queued,
+                            pictures_queued = keyframes.pictures,
+                            pictures_from_encoder = watch.pictures,
+                            dropped_awaiting_keyframe = watch.dropped_awaiting,
+                            dropped_unsecure = watch.dropped_unsecure,
+                            pacer_refused = watch.pacer_refused,
+                            pacer_stalls = watch.pacer_stalls,
+                            picture_errors = watch.picture_errors,
+                            capture_queue_full = watch.queue_full,
+                            forced = ?watch.forces,
+                            awaiting_keyframe,
+                            since_keyframe_ms = sender.since_keyframe(now).map(|d| d.as_millis() as u64),
+                            pacer_queue,
+                            pacer_age_ms = pacer_age.as_millis() as u64,
+                            "stream keyframe tally"
                         );
                     }
                     tally = [0; 4];
@@ -1654,9 +1763,13 @@ pub(crate) async fn run(
                         if let Some(cum) = feedback.cumulative_lost {
                             video_packets_lost = video_packets_lost.max(cum);
                         }
+                        if let Some(crypto) = transport.as_ref() {
+                            sender.set_in_flight(crypto.sent.in_flight());
+                        }
                         if sender.feedback_resolved(&feedback, &resolved_twcc, now)
                             && let Some(capture) = &capture
                         {
+                            send_watch.forced(Force::Viewer);
                             capture.force_keyframe();
                         }
                     }
@@ -1918,6 +2031,7 @@ pub(crate) async fn run(
                             Some(VoiceOp::Video) => {
                                 let remote = signal::remote_video(data)?;
                                 if !sending && remote.user == owner {
+                                    let _ = events.send(StreamEvent::Video);
                                     if let Some((height, fps)) = remote.quality {
                                         let _ = events.send(StreamEvent::Quality { height, fps });
                                     }
@@ -1959,6 +2073,7 @@ pub(crate) async fn run(
                                 }
                                 // A new viewer needs a keyframe to start from.
                                 if let Some(capture) = &capture {
+                                    send_watch.forced(Force::NewViewer);
                                     capture.force_keyframe();
                                 }
                             }
@@ -2000,6 +2115,7 @@ pub(crate) async fn run(
                                     return Ok(refuse(&mut ws, close::DAVE_DOWNGRADE_REFUSED, DaveAt::Transition.as_str()).await);
                                 }
                                 let id = signal::transition(data)?;
+                                info!(transition = id, protocol = ?version, "stream DAVE protocol transition prepared");
                                 dave.prepare_protocol(id);
                                 if id == 0 {
                                     if dave.session.is_ready() {
@@ -2018,7 +2134,9 @@ pub(crate) async fn run(
                             }
                             Some(VoiceOp::DaveExecuteTransition) => {
                                 let id = signal::transition(data)?;
-                                if dave.execute(id).is_err() {
+                                let executed = dave.execute(id);
+                                info!(transition = id, ok = executed.is_ok(), ready = dave.ready, "stream DAVE transition executed");
+                                if executed.is_err() {
                                     waiting_announced = false;
                                     if id != 0 {
                                         text_or_resume(&mut ws, &mut reconnect, transport.is_some(), signal::invalid_commit_welcome(id)).await?;
@@ -2087,11 +2205,13 @@ pub(crate) async fn run(
                                 waiting_announced = false;
                                 match dave.group_changed(op, frame.payload) {
                                     Ok(id) => {
+                                        info!(op, transition = id, epochs = dave.epochs(), ready = dave.ready, "stream DAVE group changed");
                                         if id != 0 {
                                             text_or_resume(&mut ws, &mut reconnect, transport.is_some(), signal::transition_ready(id)).await?;
                                         }
                                     }
-                                    Err(_) => {
+                                    Err(error) => {
+                                        warn!(op, error, "stream DAVE group change refused; the session starts over");
                                         let [first, second, ..] = *frame.payload else {
                                             return Err("Truncated DAVE transition");
                                         };
@@ -2111,6 +2231,7 @@ pub(crate) async fn run(
                                     sender.clear();
                                 }
                                 if let Some(capture) = &capture {
+                                    send_watch.forced(Force::DaveEpoch);
                                     capture.force_keyframe();
                                 }
                                 if let Some(p) = &playout {
@@ -2132,9 +2253,169 @@ pub(crate) async fn run(
     }
 }
 
+/// How far apart the clip buffer wants keyframes while clipping is on: a clip's window starts on the last keyframe
+/// before it, and the buffer drops nothing newer than the oldest keyframe a clip needs. The screen encoder makes none
+/// of its own, so the stream asks for them. Two seconds, the group of pictures the encoder had before.
+const CLIP_KEYFRAME_INTERVAL: Duration = Duration::from_secs(2);
+
+/// Whether the clip buffer needs a keyframe now: clipping records, the last keyframe left at least
+/// [`CLIP_KEYFRAME_INTERVAL`] ago (or none did), and the last request for one is that old too.
+fn clip_keyframe_due(
+    recording: bool,
+    since_keyframe: Option<Duration>,
+    since_asked: Option<Duration>,
+) -> bool {
+    recording
+        && since_keyframe.is_none_or(|since| since >= CLIP_KEYFRAME_INTERVAL)
+        && since_asked.is_none_or(|since| since >= CLIP_KEYFRAME_INTERVAL)
+}
+
+/// Why the encoder was asked for a keyframe.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Force {
+    Viewer,
+    NewViewer,
+    Periodic,
+    Clip,
+    Awaiting,
+    Escalated,
+    Unsecure,
+    PacerRefused,
+    PacerStalled,
+    QueueFull,
+    PictureError,
+    DaveEpoch,
+}
+
+/// How long a stream may wait for a keyframe from its encoder before it warns and asks again. An encoder answers a
+/// request within a few pictures.
+const KEYFRAME_OVERDUE: Duration = Duration::from_secs(2);
+/// How often an overdue keyframe is asked for again.
+const KEYFRAME_ASK_AGAIN: Duration = Duration::from_secs(1);
+
+/// The sending side's keyframe bookkeeping between two tally lines: pictures the stream dropped and why, keyframe
+/// requests to the encoder by cause, and how long the stream has been waiting for a keyframe.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct SendWatch {
+    pictures: u64,
+    dropped_awaiting: u64,
+    dropped_unsecure: u64,
+    pacer_refused: u64,
+    pacer_stalls: u64,
+    picture_errors: u64,
+    queue_full: u64,
+    forces: Vec<(Force, u64)>,
+    awaiting_since: Option<Instant>,
+    asked_again: Option<Instant>,
+    warned: bool,
+}
+
+impl SendWatch {
+    fn forced(&mut self, force: Force) {
+        match self.forces.iter_mut().find(|(known, _)| *known == force) {
+            Some((_, count)) => *count += 1,
+            None => self.forces.push((force, 1)),
+        }
+    }
+
+    fn awaiting_ms(&self, now: Instant) -> u64 {
+        self.awaiting_since.map_or(0, |since| {
+            now.saturating_duration_since(since).as_millis() as u64
+        })
+    }
+
+    /// Follows the stream's wait for a keyframe; true when the encoder should be asked again now (the wait passed
+    /// [`KEYFRAME_OVERDUE`], then every [`KEYFRAME_ASK_AGAIN`]). The first time also warns, from the caller.
+    fn awaiting(&mut self, awaiting: bool, now: Instant) -> bool {
+        if !awaiting {
+            if let Some(since) = self.awaiting_since.take()
+                && self.warned
+            {
+                info!(
+                    waited_ms = now.saturating_duration_since(since).as_millis() as u64,
+                    "stream keyframe arrived after an overdue wait"
+                );
+            }
+            self.warned = false;
+            self.asked_again = None;
+            return false;
+        }
+        let since = *self.awaiting_since.get_or_insert(now);
+        if now.saturating_duration_since(since) < KEYFRAME_OVERDUE
+            || self
+                .asked_again
+                .is_some_and(|at| now.saturating_duration_since(at) < KEYFRAME_ASK_AGAIN)
+        {
+            return false;
+        }
+        self.asked_again = Some(now);
+        self.warned = true;
+        true
+    }
+
+    /// The counts since the last call; the wait goes on.
+    fn take(&mut self) -> Self {
+        let mut counts = std::mem::take(self);
+        self.awaiting_since = counts.awaiting_since.take();
+        self.asked_again = counts.asked_again.take();
+        self.warned = std::mem::take(&mut counts.warned);
+        counts
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn keyframes_are_asked_for_the_clip_buffer_only_while_clipping_and_at_most_every_two_seconds() {
+        let s = Duration::from_secs;
+        let ms = Duration::from_millis;
+        // Clipping off: the screen encoder's own keyframes (on request only) are all there is.
+        assert!(!clip_keyframe_due(false, Some(s(30)), None));
+        // Clipping on: a keyframe two seconds after the last, and none before.
+        assert!(clip_keyframe_due(true, Some(s(2)), None));
+        assert!(!clip_keyframe_due(true, Some(ms(1999)), None));
+        assert!(clip_keyframe_due(true, None, None));
+        // Asked already: not again on every tick while the encoder makes it.
+        assert!(!clip_keyframe_due(true, Some(ms(2100)), Some(ms(100))));
+        assert!(clip_keyframe_due(true, Some(s(4)), Some(s(2))));
+    }
+
+    #[test]
+    fn an_overdue_keyframe_is_asked_for_again_every_second_and_counted_by_cause() {
+        let start = Instant::now();
+        let at = |ms: u64| start + Duration::from_millis(ms);
+        let mut watch = SendWatch::default();
+        assert!(!watch.awaiting(true, at(0)));
+        assert!(!watch.awaiting(true, at(1_900)));
+        assert!(watch.awaiting(true, at(2_000)), "overdue at two seconds");
+        assert!(!watch.awaiting(true, at(2_500)));
+        assert!(watch.awaiting(true, at(3_000)), "and again a second later");
+        assert_eq!(watch.awaiting_ms(at(3_000)), 3_000);
+        watch.forced(Force::Viewer);
+        watch.forced(Force::Viewer);
+        watch.forced(Force::Escalated);
+        watch.dropped_awaiting = 7;
+        let counts = watch.take();
+        assert_eq!(
+            counts.forces,
+            vec![(Force::Viewer, 2), (Force::Escalated, 1)]
+        );
+        assert_eq!(counts.dropped_awaiting, 7);
+        assert_eq!(watch.dropped_awaiting, 0, "counts start over");
+        assert_eq!(
+            watch.awaiting_ms(at(3_500)),
+            3_500,
+            "the wait goes on across tally lines"
+        );
+        assert!(!watch.awaiting(false, at(3_600)));
+        assert_eq!(watch.awaiting_ms(at(4_000)), 0);
+        assert!(
+            !watch.awaiting(true, at(4_000)),
+            "a new wait starts from zero"
+        );
+    }
 
     #[test]
     fn thumbnails_fit_512_by_288_and_are_jpeg() {

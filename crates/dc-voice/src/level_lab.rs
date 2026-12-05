@@ -374,6 +374,96 @@ fn concealment_and_time_stretching_keep_the_level() {
     assert!(jitter.mean_db.abs() < 1.0, "120 ms bursts: {jitter:?}");
 }
 
+/// One talker speaking in spurts, as a voice-activity sender sends them: `spurt` packets of speech, five Opus silence
+/// frames that close the spurt, then nothing for each of `gaps` (in 20 ms frames). The RTP timestamps run on with the
+/// wall clock across a gap when `wall_clock`, else they continue from the last packet. Per spurt: the jitter buffer's
+/// target delay at its end, and the gain of its first 200 ms and of the rest against a plain decode.
+fn spurts(gaps: &[usize], spurt: usize, wall_clock: bool) -> Vec<(i32, f64, f64)> {
+    const SILENCE: [u8; 3] = [0xF8, 0xFF, 0xFE];
+    let (packets, reference) =
+        talker_at(-20.0, spurt as f32 * 0.02 * (gaps.len() + 1) as f32 + 1.0);
+    let playout = CallPlayout::new(Arc::new(AtomicU32::new(0)));
+    playout.announce(1, 1).unwrap();
+    let (reader, _tap) = playout.open_reader();
+    let mut speaker = TestSpeaker::new(48_000, 2, reader);
+    let mut block = [0.0f32; OUTPUT_SIZE * 2];
+    let mut out: Vec<f32> = Vec::new();
+    let (mut sequence, mut timestamp, mut tick) = (0u16, 0u32, 4usize);
+    let mut results = Vec::new();
+    let mut next_packet = 0usize;
+    let mut run = |until: usize, out: &mut Vec<f32>, tick_now: &mut usize| {
+        while *tick_now < until {
+            speaker.render(&mut block);
+            out.extend(block.as_chunks::<2>().0.iter().map(|pair| pair[0]));
+            *tick_now += 1;
+        }
+    };
+    let mut now = 0usize;
+    for (index, gap) in gaps.iter().copied().chain([0]).enumerate() {
+        let first = next_packet;
+        let start_tick = tick;
+        for _ in 0..spurt {
+            run(tick, &mut out, &mut now);
+            playout.push_packet(1, sequence, timestamp, &packets[next_packet]);
+            next_packet += 1;
+            sequence = sequence.wrapping_add(1);
+            timestamp = timestamp.wrapping_add(960);
+            tick += 2;
+        }
+        for _ in 0..crate::capture::CLOSING_SILENCE {
+            run(tick, &mut out, &mut now);
+            playout.push_packet(1, sequence, timestamp, &SILENCE);
+            sequence = sequence.wrapping_add(1);
+            timestamp = timestamp.wrapping_add(960);
+            tick += 2;
+        }
+        // Let the spurt play out.
+        run(tick + 40, &mut out, &mut now);
+        let report = playout.take_voice_report();
+        // Where the spurt's sound starts in the output: the first 10 ms block after its first packet that is loud.
+        let from = start_tick * OUTPUT_SIZE;
+        let onset = out[from..]
+            .chunks(OUTPUT_SIZE)
+            .position(|b| energy(b) > 1e-6)
+            .map(|b| from + b * OUTPUT_SIZE)
+            .unwrap_or(from);
+        let reference_spurt = &reference[first * FRAME..(first + spurt) * FRAME];
+        let head = 9_600.min(reference_spurt.len());
+        let take = |at: usize, len: usize| -> f64 { energy(out.get(at..at + len).unwrap_or(&[])) };
+        let head_gain = db(take(onset, head) / energy(&reference_spurt[..head]).max(1e-12));
+        let rest = reference_spurt.len() - head;
+        let rest_gain = db(take(onset + head, rest) / energy(&reference_spurt[head..]).max(1e-12));
+        results.push((report.target_delay_ms, head_gain, rest_gain));
+        if index < gaps.len() {
+            tick += 2 * gap;
+            if wall_clock {
+                timestamp = timestamp.wrapping_add(960 * gap as u32);
+            }
+            run(tick, &mut out, &mut now);
+        }
+    }
+    results
+}
+
+/// Spurts of speech after pauses of one to six seconds, timestamped by the sender's clock across the pauses (as this
+/// client's sender and WebRTC's do), keep their level, and the jitter buffer does not raise its delay over the pauses
+/// on a network that delivers every packet on time. (A sender whose timestamps stop during pauses reads to NetEq as a
+/// packet late by the whole pause, and the delay rises to it, as in WebRTC; the report shows it.)
+#[test]
+fn spurts_after_pauses_keep_their_level_and_delay() {
+    let results = spurts(&[50, 100, 300, 75, 200], 100, true);
+    for (index, (target, head, rest)) in results.iter().enumerate() {
+        assert!(*target <= 80, "spurt {index}: target delay {target} ms");
+        // The head may be up to 2.5 dB off: when the timestamps jump, the first packet's FEC copy of the frame before
+        // it plays first (as in WebRTC's NetEq), and here that is a speech frame of the continuous fixture encoding
+        // rather than the sender's closing silence, which shifts the head by 20 ms.
+        assert!(
+            head.abs() < 3.0 && rest.abs() < 1.0,
+            "spurt {index}: first 200 ms {head:+.2} dB, rest {rest:+.2} dB"
+        );
+    }
+}
+
 /// The numbers behind the receive and send gain maps.
 #[test]
 #[ignore = "measurement report; prints numbers"]
@@ -411,6 +501,16 @@ fn report() {
         "3 lost in a row every 3 s",
         receive_gain(&packets, &reference, burst).0,
     );
+    for wall_clock in [true, false] {
+        for (index, (target, head, rest)) in spurts(&[50, 100, 300, 75, 200], 100, wall_clock)
+            .iter()
+            .enumerate()
+        {
+            println!(
+                "spurt {index} after a pause (timestamps on the wall clock {wall_clock}): target delay {target} ms,                  first 200 ms {head:+.2} dB, rest {rest:+.2} dB"
+            );
+        }
+    }
     send::report();
 }
 

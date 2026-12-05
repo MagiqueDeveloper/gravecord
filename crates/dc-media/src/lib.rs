@@ -14,6 +14,7 @@
 pub mod background;
 pub mod camera;
 pub mod decode;
+pub mod gpu;
 pub mod h264;
 pub mod screen;
 #[cfg(feature = "sim")]

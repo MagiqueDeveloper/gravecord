@@ -150,6 +150,8 @@ struct Sent {
     at: Instant,
     size: u16,
     acked: bool,
+    /// A feedback message described it, received or lost: it is no longer in flight.
+    settled: bool,
     probe: Option<ProbeTag>,
 }
 
@@ -181,9 +183,20 @@ pub(crate) struct SentHistory {
     pub acked: u64,
     pub lost: u64,
     pub unknown: u64,
+    /// Bytes sent that no feedback message described yet (`InFlightBytesTracker::GetOutstandingData`).
+    in_flight: usize,
+    /// The packet counter of the newest packet a feedback message described (`last_ack_seq_num_`).
+    last_ack: Option<u64>,
 }
 
 impl SentHistory {
+    /// Bytes on the wire that left and that no feedback has described yet, received or lost: the data in flight
+    /// `TransportFeedbackAdapter` hands the congestion window (`data_in_flight` of `SentPacket` and of
+    /// `TransportPacketsFeedback`).
+    pub fn in_flight(&self) -> usize {
+        self.in_flight
+    }
+
     /// The number the next packet carries; it is taken only by [`Self::sent`].
     pub fn next(&self) -> u16 {
         self.next
@@ -208,11 +221,17 @@ impl SentHistory {
             at: now,
             size: size.min(usize::from(u16::MAX)) as u16,
             acked: false,
+            settled: false,
             probe: self.probe,
         });
+        self.in_flight += size.min(usize::from(u16::MAX));
         self.next = self.next.wrapping_add(1);
         if self.entries.len() > SENT_PACKETS {
-            self.entries.pop_front();
+            if let Some(old) = self.entries.pop_front()
+                && !old.settled
+            {
+                self.in_flight -= usize::from(old.size);
+            }
             self.base = self.base.wrapping_add(1);
         }
     }
@@ -234,10 +253,26 @@ impl SentHistory {
         for (index, arrival) in report.arrivals.iter().enumerate() {
             let sequence = report.base.wrapping_add(index as u16);
             let offset = usize::from(sequence.wrapping_sub(self.base));
-            let Some(sent) = self.entries.get_mut(offset) else {
+            let Some(seq_id) = self.entries.get(offset).map(|sent| sent.seq_id) else {
                 self.unknown += 1;
                 continue;
             };
+            // `RetrievePacketFeedback`: every packet up to the one described leaves flight, described or not (one whose
+            // feedback message was lost included).
+            if self.last_ack.is_none_or(|last| seq_id > last) {
+                let first = self.entries.front().map_or(seq_id, |entry| entry.seq_id);
+                let from = self
+                    .last_ack
+                    .map_or(0, |last| (last + 1).saturating_sub(first) as usize);
+                for entry in self.entries.range_mut(from..=offset) {
+                    if !entry.settled {
+                        entry.settled = true;
+                        self.in_flight -= usize::from(entry.size);
+                    }
+                }
+                self.last_ack = Some(seq_id);
+            }
+            let sent = &mut self.entries[offset];
             match arrival {
                 Some(at) => {
                     if sent.acked {
@@ -1715,10 +1750,199 @@ impl Prober {
     }
 }
 
+/// The default-on congestion window of the pinned engine: its settings string `QueueSize:350,MinBitrate:30000,DropFrame:true`
+/// (`kCongestionWindowDefaultFieldTrialString` of `rtc_base/experiments/rate_control_settings.cc`, present in
+/// `discord_voice.node`): the window is the round trip plus `QueueSize`, pushback is on, and it drops pictures rather
+/// than lower the encoder's rate per picture.
+const CWND_QUEUE: Duration = Duration::from_millis(350);
+const CWND_MIN_PUSHBACK_BITRATE: u32 = 30_000;
+/// `kMinCwnd` and `kMaxFeedbackRttWindow` of `goog_cc_network_control.cc`.
+const CWND_MIN_BYTES: f64 = 2.0 * 1500.0;
+const FEEDBACK_RTT_WINDOW: usize = 32;
+
+/// Congestion window pushback (`CongestionWindowPushbackController`, with `GoogCcNetworkController`'s
+/// `UpdateCongestionWindowSize`): when more data is in flight than the round trip and 350 ms carry at the target, the
+/// encoder's share is pushed back step by step, and up again once the data in flight falls.
+#[derive(Debug)]
+pub(crate) struct CongestionWindow {
+    /// The longest feedback round trip of each of the last [`FEEDBACK_RTT_WINDOW`] feedback messages.
+    feedback_max_rtts: VecDeque<Duration>,
+    /// `current_data_window_`, in bytes.
+    data_window: Option<f64>,
+    /// `outstanding_bytes_`.
+    outstanding: usize,
+    /// `encoding_rate_ratio_`.
+    ratio: f64,
+}
+
+impl Default for CongestionWindow {
+    fn default() -> Self {
+        Self {
+            feedback_max_rtts: VecDeque::new(),
+            data_window: None,
+            outstanding: 0,
+            ratio: 1.0,
+        }
+    }
+}
+
+impl CongestionWindow {
+    /// `UpdateOutstandingData`.
+    pub fn set_outstanding(&mut self, bytes: usize) {
+        self.outstanding = bytes;
+    }
+
+    /// One feedback message (`OnTransportPacketsFeedback`): its longest feedback round trip joins the window, and
+    /// the data window follows the loss-based target (`UpdateCongestionWindowSize`).
+    pub fn feedback(&mut self, packets: &[PacketResult], target: u32, now: Instant) {
+        let Some(rtt) = packets
+            .iter()
+            .filter(|packet| packet.received.is_some())
+            .map(|packet| now.saturating_duration_since(packet.sent))
+            .max()
+        else {
+            return;
+        };
+        self.feedback_max_rtts.push_back(rtt);
+        if self.feedback_max_rtts.len() > FEEDBACK_RTT_WINDOW {
+            self.feedback_max_rtts.pop_front();
+        }
+        let Some(min_rtt) = self.feedback_max_rtts.iter().min() else {
+            return;
+        };
+        let window = (*min_rtt + CWND_QUEUE).as_secs_f64() * f64::from(target) / 8.0;
+        self.data_window = Some(match self.data_window {
+            Some(current) => ((window + current) / 2.0).max(CWND_MIN_BYTES),
+            None => window.max(CWND_MIN_BYTES),
+        });
+    }
+
+    /// `UpdateTargetBitrate` on the loss-based target, floored at the estimate's minimum as
+    /// `MaybeTriggerOnNetworkChanged` floors it: the pushed-back rate.
+    pub fn pushback(&mut self, target: u32, minimum: u32) -> u32 {
+        let Some(window) = self.data_window.filter(|window| *window > 0.0) else {
+            return target;
+        };
+        let fill = self.outstanding as f64 / window;
+        if fill > 1.5 {
+            self.ratio *= 0.9;
+        } else if fill > 1.0 {
+            self.ratio *= 0.95;
+        } else if fill < 0.1 {
+            self.ratio = 1.0;
+        } else {
+            self.ratio = (self.ratio * 1.05).min(1.0);
+        }
+        let adjusted = (f64::from(target) * self.ratio) as u32;
+        let pushed = if adjusted < CWND_MIN_PUSHBACK_BITRATE {
+            target.min(CWND_MIN_PUSHBACK_BITRATE)
+        } else {
+            adjusted
+        };
+        pushed.max(minimum)
+    }
+}
+
+/// `VideoStreamEncoder::UpdateTargetBitrate` with the window's reduction (`cwnd_reduce_ratio`): every `interval`-th
+/// picture is dropped, at most every second one, and the encoder's rate falls by the share dropped, so each picture
+/// keeps its size. `None` when nothing is dropped.
+pub(crate) fn cwnd_drop_interval(target: u32, reduce_ratio: f64, minimum: u32) -> Option<u32> {
+    if reduce_ratio <= 0.01 || target == 0 || target <= minimum {
+        return None;
+    }
+    let reduce = (f64::from(target) * reduce_ratio).min(f64::from(target - minimum)) as u32;
+    (reduce > 0).then(|| (target / reduce).max(2))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::transport_cc::TransportFeedback;
+
+    #[test]
+    fn data_in_flight_falls_once_feedback_describes_a_packet_received_or_lost() {
+        let now = Instant::now();
+        let mut history = SentHistory::default();
+        let first = history.next();
+        for _ in 0..4 {
+            history.sent(1000, now);
+        }
+        assert_eq!(history.in_flight(), 4000);
+        // Two received, one lost, one not described yet.
+        history.feedback(&TransportCc {
+            base: first,
+            reference: 0,
+            arrivals: vec![Some(0), None, Some(1000)],
+            ..Default::default()
+        });
+        assert_eq!(history.in_flight(), 1000);
+        // The lost one turns up after all: it was out of flight already.
+        history.feedback(&TransportCc {
+            base: first.wrapping_add(1),
+            reference: 0,
+            arrivals: vec![Some(2000), None, Some(3000)],
+            ..Default::default()
+        });
+        assert_eq!(history.in_flight(), 0);
+        // A feedback message that never arrived: the next one, describing only later packets, still takes everything
+        // before them out of flight.
+        let next = history.next();
+        for _ in 0..4 {
+            history.sent(1000, now);
+        }
+        history.feedback(&TransportCc {
+            base: next.wrapping_add(3),
+            reference: 0,
+            arrivals: vec![Some(4000)],
+            ..Default::default()
+        });
+        assert_eq!(history.in_flight(), 0);
+    }
+
+    #[test]
+    fn the_congestion_window_pushes_back_while_overfilled_and_recovers() {
+        let start = Instant::now();
+        let mut window = CongestionWindow::default();
+        // No window before feedback: nothing is pushed back.
+        assert_eq!(window.pushback(2_000_000, 500_000), 2_000_000);
+        // A 50 ms round trip at 2 Mb/s: (50 + 350) ms is 100 kB.
+        let packet = PacketResult {
+            seq_id: 0,
+            ssrc: 0,
+            sent: start,
+            size: 1200,
+            received: Some(0),
+            probe: None,
+        };
+        window.feedback(&[packet], 2_000_000, start + Duration::from_millis(50));
+        assert!((window.data_window.unwrap() - 100_000.0).abs() < 1.0);
+        // Twice the window in flight: 0.9 a step, down to the minimum.
+        window.set_outstanding(200_000);
+        assert_eq!(window.pushback(2_000_000, 500_000), 1_800_000);
+        assert_eq!(window.pushback(2_000_000, 500_000), 1_620_000);
+        for _ in 0..50 {
+            window.pushback(2_000_000, 500_000);
+        }
+        assert_eq!(window.pushback(2_000_000, 500_000), 500_000);
+        // Half full: up 5% a step; almost empty: whole again.
+        window.set_outstanding(50_000);
+        let up = window.pushback(2_000_000, 500_000);
+        assert!(up >= 500_000 && window.ratio < 1.0);
+        window.set_outstanding(5_000);
+        assert_eq!(window.pushback(2_000_000, 500_000), 2_000_000);
+    }
+
+    #[test]
+    fn the_window_drops_at_most_every_second_picture_and_never_below_the_minimum() {
+        // A tenth off: one picture in ten.
+        assert_eq!(cwnd_drop_interval(2_000_000, 0.1, 500_000), Some(10));
+        // Three quarters off: every second picture at most.
+        assert_eq!(cwnd_drop_interval(2_000_000, 0.75, 500_000), Some(2));
+        // Near the minimum only the share above it can go.
+        assert_eq!(cwnd_drop_interval(600_000, 0.5, 500_000), Some(6));
+        assert_eq!(cwnd_drop_interval(500_000, 0.5, 500_000), None);
+        assert_eq!(cwnd_drop_interval(2_000_000, 0.005, 500_000), None);
+    }
 
     #[test]
     fn our_own_feedback_parses_back_with_loss_wrap_and_negative_deltas() {

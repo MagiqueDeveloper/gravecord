@@ -301,6 +301,19 @@ impl Default for ClipsSettings {
     }
 }
 
+/// `MEETS_AUTO_ENABLE` of the hardware classification (`classifyAndApplyHardware`, module 516130): some GPU that is
+/// not a hybrid integrated one has at least 6e9 bytes of memory and its vendor's hardware H.264 encoder
+/// (`Nvidia/NVENC`, `AMD/AMF`, `Intel/QSV`). Only then does a fresh install turn Enable Clipping on by itself
+/// (`CLIPS_APPLY_DEFAULT_SETTINGS`, module 419490). The memory floor stands in for the hybrid test (an integrated GPU
+/// has next to no memory of its own), and the vendor list for the codec survey, which lists those encoders for every
+/// such card.
+pub(super) fn meets_auto_enable(gpus: &[dc_media::gpu::Gpu]) -> bool {
+    const VENDORS: [u32; 3] = [0x10de, 0x1002, 0x8086];
+    gpus.iter().any(|gpu| {
+        !gpu.software && gpu.dedicated_memory >= 6_000_000_000 && VENDORS.contains(&gpu.vendor_id)
+    })
+}
+
 /// `clipsDefaultSettingsState.clipsEnabledSource` (`$D` in module 696016).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum EnabledSource {
@@ -673,6 +686,7 @@ impl ClipsState {
             && !storage::is_capture_run()
             && !cfg!(test)
             && store.enabled_source == EnabledSource::Unset
+            && meets_auto_enable(&dc_media::gpu::gpus())
         {
             store.settings.clips_enabled = true;
             store.enabled_source = EnabledSource::Default;
@@ -2040,6 +2054,27 @@ impl Root {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn clipping_turns_itself_on_only_for_a_gpu_with_six_gigabytes_and_a_hardware_encoder() {
+        use dc_media::gpu::Gpu;
+        let gpu = |vendor_id, gigabytes: u64| Gpu {
+            vendor_id,
+            dedicated_memory: gigabytes * 1_000_000_000,
+            software: false,
+        };
+        // An RTX 5070 Ti (16 GB).
+        assert!(meets_auto_enable(&[gpu(0x10de, 16)]));
+        assert!(meets_auto_enable(&[gpu(0x8086, 0), gpu(0x1002, 8)]));
+        // Integrated graphics, a 4 GB card, the software adapter, no adapter at all.
+        assert!(!meets_auto_enable(&[gpu(0x8086, 0)]));
+        assert!(!meets_auto_enable(&[gpu(0x10de, 4)]));
+        assert!(!meets_auto_enable(&[Gpu {
+            software: true,
+            ..gpu(0x1414, 8)
+        }]));
+        assert!(!meets_auto_enable(&[]));
+    }
 
     #[test]
     fn defaults_are_the_stores() {

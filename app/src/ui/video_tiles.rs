@@ -24,45 +24,76 @@ struct Slot<T> {
     image: Option<T>,
     /// The picture sequence number `image` was made from.
     shown: u64,
-    /// A conversion of a newer picture is running.
-    pending: bool,
+    /// A conversion of a newer picture is running, since then.
+    pending: Option<std::time::Instant>,
 }
+
+/// A conversion that has not come back after this long is given up, so one lost conversion cannot hold a tile on its
+/// last picture for the rest of the stream. A 2560x1440 conversion takes under 10 ms.
+pub(super) const CONVERSION_LOST: std::time::Duration = std::time::Duration::from_secs(2);
 
 /// The image of every source, with the lifetime rules in one place so they can be tested without a window.
 pub(super) struct Slots<T> {
     slots: HashMap<Key, Slot<T>>,
+    /// Conversions given up after [`CONVERSION_LOST`].
+    pub reclaimed: u64,
 }
 
 impl<T> Default for Slots<T> {
     fn default() -> Self {
         Self {
             slots: HashMap::new(),
+            reclaimed: 0,
         }
     }
 }
 
 impl<T> Slots<T> {
     /// A picture with sequence number `latest` exists: whether a conversion should start now. At most one conversion
-    /// runs per source, so a slow worker never queues work.
-    pub fn wanted(&mut self, key: Key, latest: u64) -> bool {
+    /// runs per source, so a slow worker never queues work; one that never came back is given up after
+    /// [`CONVERSION_LOST`].
+    pub fn wanted(&mut self, key: Key, latest: u64, now: std::time::Instant) -> bool {
         let slot = self.slots.entry(key).or_insert(Slot {
             image: None,
             shown: 0,
-            pending: false,
+            pending: None,
         });
-        if slot.pending || latest <= slot.shown {
+        if let Some(since) = slot.pending {
+            if now.saturating_duration_since(since) < CONVERSION_LOST {
+                return false;
+            }
+            self.reclaimed += 1;
+            tracing::warn!(
+                waited_ms = now.saturating_duration_since(since).as_millis() as u64,
+                "video tile: a picture conversion never finished; converting the latest picture again"
+            );
+        }
+        if latest <= slot.shown {
+            slot.pending = None;
             return false;
         }
-        slot.pending = true;
+        slot.pending = Some(now);
         true
     }
 
+    /// How long the conversion of `key` has been running, if one is.
+    pub fn pending_for(&self, key: &Key, now: std::time::Instant) -> Option<std::time::Duration> {
+        let since = self.slots.get(key)?.pending?;
+        Some(now.saturating_duration_since(since))
+    }
+
     /// The conversion of picture `seq` is done (`None` when the picture was invalid). The image it replaces comes
-    /// back, to be released.
+    /// back, to be released; so does the new one when a newer picture is shown already (a conversion that was given
+    /// up and came back late).
     pub fn finish(&mut self, key: Key, seq: u64, image: Option<T>) -> Option<T> {
-        let slot = self.slots.get_mut(&key)?;
-        slot.pending = false;
+        let Some(slot) = self.slots.get_mut(&key) else {
+            return image;
+        };
+        slot.pending = None;
         let image = image?;
+        if seq < slot.shown {
+            return Some(image);
+        }
         slot.shown = seq;
         slot.image.replace(image)
     }
@@ -324,6 +355,10 @@ impl Focus {
 mod tests {
     use super::*;
 
+    fn now() -> std::time::Instant {
+        std::time::Instant::now()
+    }
+
     fn user(id: u64, name: &str, video: bool) -> Candidate {
         Candidate {
             user: id,
@@ -370,17 +405,20 @@ mod tests {
         let mut slots: Slots<&'static str> = Slots::default();
         let key = (1, VideoSource::Camera);
         assert!(
-            slots.wanted(key, 1),
+            slots.wanted(key, 1, now()),
             "the first picture starts a conversion"
         );
-        assert!(!slots.wanted(key, 2), "a second one waits while one runs");
+        assert!(
+            !slots.wanted(key, 2, now()),
+            "a second one waits while one runs"
+        );
         assert_eq!(slots.finish(key, 1, Some("a")), None);
         assert_eq!(slots.image(&key), Some(&"a"));
         assert!(
-            !slots.wanted(key, 1),
+            !slots.wanted(key, 1, now()),
             "a picture already shown is not converted again"
         );
-        assert!(slots.wanted(key, 5));
+        assert!(slots.wanted(key, 5, now()));
         assert_eq!(
             slots.finish(key, 5, Some("b")),
             Some("a"),
@@ -390,15 +428,46 @@ mod tests {
     }
 
     #[test]
+    fn a_lost_conversion_is_given_up_and_a_late_one_never_replaces_a_newer_picture() {
+        let start = std::time::Instant::now();
+        let mut slots: Slots<&'static str> = Slots::default();
+        let key = (1, VideoSource::Stream(1));
+        assert!(slots.wanted(key, 1, start));
+        assert_eq!(slots.finish(key, 1, Some("a")), None);
+        // The conversion of picture 2 never comes back: the tile would hold "a" for the rest of the stream.
+        assert!(slots.wanted(key, 2, start));
+        let later = start + std::time::Duration::from_millis(500);
+        assert!(
+            !slots.wanted(key, 9, later),
+            "a running conversion is waited for"
+        );
+        assert_eq!(
+            slots.pending_for(&key, later),
+            Some(std::time::Duration::from_millis(500))
+        );
+        let lost = start + CONVERSION_LOST + std::time::Duration::from_millis(1);
+        assert!(
+            slots.wanted(key, 9, lost),
+            "past the limit the latest picture goes"
+        );
+        assert_eq!(slots.reclaimed, 1);
+        assert_eq!(slots.finish(key, 9, Some("c")), Some("a"));
+        // The lost conversion comes back after all: its older picture is handed back, not shown.
+        assert_eq!(slots.finish(key, 2, Some("b")), Some("b"));
+        assert_eq!(slots.image(&key), Some(&"c"));
+        assert_eq!(slots.pending_for(&key, lost), None);
+    }
+
+    #[test]
     fn an_invalid_picture_keeps_the_old_image_and_frees_the_slot() {
         let mut slots: Slots<u8> = Slots::default();
         let key = (1, VideoSource::Camera);
-        assert!(slots.wanted(key, 1));
+        assert!(slots.wanted(key, 1, now()));
         slots.finish(key, 1, Some(1));
-        assert!(slots.wanted(key, 2));
+        assert!(slots.wanted(key, 2, now()));
         assert_eq!(slots.finish(key, 2, None), None);
         assert_eq!(slots.image(&key), Some(&1));
-        assert!(slots.wanted(key, 3), "the next picture is tried");
+        assert!(slots.wanted(key, 3, now()), "the next picture is tried");
     }
 
     #[test]
@@ -407,7 +476,7 @@ mod tests {
         let key = (1, VideoSource::Stream(1));
         let mut released = 0;
         for seq in 1..=1000 {
-            if slots.wanted(key, seq) && slots.finish(key, seq, Some(seq as u32)).is_some() {
+            if slots.wanted(key, seq, now()) && slots.finish(key, seq, Some(seq as u32)).is_some() {
                 released += 1;
             }
         }
@@ -420,7 +489,7 @@ mod tests {
         let mut slots: Slots<u8> = Slots::default();
         for user in 1..=3 {
             let key = (user, VideoSource::Camera);
-            slots.wanted(key, 1);
+            slots.wanted(key, 1, now());
             slots.finish(key, 1, Some(user as u8));
         }
         let gone = slots.retain(|(user, _)| *user == 2);

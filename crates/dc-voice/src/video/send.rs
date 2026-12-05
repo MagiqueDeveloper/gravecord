@@ -152,6 +152,13 @@ impl Pacer {
     pub fn stale(&self, now: Instant) -> bool {
         !self.is_empty() && now.duration_since(self.progress) >= Duration::from_millis(500)
     }
+    /// Packets waiting and the age of the oldest.
+    pub fn state(&self, now: Instant) -> (usize, Duration) {
+        let age = self.packets.front().map_or(Duration::ZERO, |(_, queued)| {
+            now.saturating_duration_since(*queued)
+        });
+        (self.packets.len(), age)
+    }
     pub fn queue(&mut self, packets: Vec<Packet>, now: Instant, bitrate: u32) {
         if self.packets.is_empty() {
             // The pacer processed while idle (`kPausedProcessInterval`): its clock is now, and idle time paid the debt
@@ -321,6 +328,19 @@ pub(crate) struct Rate {
     delay: Option<u32>,
     /// The target last handed to the encoder.
     reported: u32,
+    /// For the log: the last REMB (wire rate) and loss fraction taken, and how often each limit lowered the target.
+    pub last_remb: Option<u32>,
+    pub last_loss: Option<u8>,
+    pub cuts: RateCuts,
+}
+
+/// How often each limit lowered the target, for the log.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct RateCuts {
+    pub delay: u64,
+    pub probe: u64,
+    pub loss: u64,
+    pub remb: u64,
 }
 /// Fractions lost over 256: libwebrtc's low (2%) and high (10%) loss thresholds.
 const LOW_LOSS: u8 = 5;
@@ -337,6 +357,9 @@ impl Rate {
             estimate: None,
             delay: None,
             reported: maximum,
+            last_remb: None,
+            last_loss: None,
+            cuts: RateCuts::default(),
         }
     }
     /// No delay-based estimate any more: only the loss-based control and REMB bound the target.
@@ -352,13 +375,17 @@ impl Rate {
     /// only as the loss-based control lets it.
     pub fn delay_based(&mut self, estimate: u32) {
         self.delay = Some(estimate);
-        self.target = self.target.min(estimate).clamp(self.minimum, self.maximum);
+        let target = self.target.min(estimate).clamp(self.minimum, self.maximum);
+        self.cuts.delay += u64::from(target < self.target);
+        self.target = target;
     }
     /// A probe's result (`SetSendBitrate`, then `UpdateDelayBasedEstimate` with the same rate): the target is set to it
     /// at once, up or down, and it caps the target from then on.
     pub fn set_send_bitrate(&mut self, bitrate: u32) {
         self.delay = Some(bitrate);
-        self.target = bitrate.clamp(self.minimum, self.maximum);
+        let target = bitrate.clamp(self.minimum, self.maximum);
+        self.cuts.probe += u64::from(target < self.target);
+        self.target = target;
     }
     /// The delay-based estimate, for the log.
     pub fn delay_limit(&self) -> Option<u32> {
@@ -367,8 +394,10 @@ impl Rate {
     pub fn observe(&mut self, loss: Option<u8>, estimate: Option<u32>) {
         if let Some(loss) = loss {
             self.loss = Some(self.loss.map_or(loss, |old| old.max(loss)));
+            self.last_loss = Some(loss);
         }
         if let Some(estimate) = estimate {
+            self.last_remb = Some(estimate);
             // REMB describes the wire rate; leave room for RTP/AEAD and bounded repairs.
             let estimate = (u64::from(estimate) * 4 / 5) as u32;
             self.estimate = Some(self.estimate.map_or(estimate, |old| old.min(estimate)));
@@ -398,9 +427,15 @@ impl Rate {
             .map_or(self.maximum, |(limit, _)| limit.min(self.maximum))
             .min(self.delay.unwrap_or(u32::MAX))
             .max(self.minimum);
+        let remb_ceiling = self
+            .limit
+            .filter(|(_, at)| now.duration_since(*at) < Duration::from_secs(5))
+            .is_some_and(|(limit, _)| limit < self.target);
+        self.cuts.remb += u64::from(remb_ceiling);
         let mut target = self.target.min(ceiling);
         match loss {
             Some(loss) if loss > HIGH_LOSS => {
+                self.cuts.loss += 1;
                 // bitrate * (1 - loss / 2), loss over 256.
                 target = (u64::from(target) * (512 - u64::from(loss)) / 512) as u32;
             }

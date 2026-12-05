@@ -140,6 +140,12 @@ pub(super) struct VoiceUserTarget {
     pub user: Id,
 }
 
+/// Whether a press on a voice user row is the double click that watches: the second press of a pair (a browser's
+/// `dblclick` has `detail` 2), on a streaming row (`isStreaming`), and `eS` bails out unless the stream can be watched.
+fn double_click_watches(click_count: usize, streaming: bool, can_watch: bool) -> bool {
+    click_count == 2 && streaming && can_watch
+}
+
 /// An Activity running in the channel that the person is in (module 685399 `Ay` and `Rz`).
 struct EmbeddedApp {
     application: String,
@@ -706,6 +712,47 @@ impl Root {
             dc_intl::t("7Xq/nV")
         };
         (action, can_watch, own, watching)
+    }
+
+    /// The row's `onDoubleClick` (`eS` of module 340851): on the second press of a streaming row whose stream this
+    /// account may watch, watch it as the popout's Watch Stream does. Returns whether it did, so the caller leaves
+    /// the profile popout alone otherwise (a browser sends click, click, dblclick: the two clicks toggle the row's
+    /// popout shut before `eS` runs).
+    pub(super) fn voice_row_double_click(
+        &mut self,
+        target: VoiceUserTarget,
+        click_count: usize,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let VoiceUserTarget {
+            guild,
+            channel,
+            user,
+        } = target;
+        let Some(known_channel) = self
+            .stores
+            .guild(guild)
+            .and_then(|data| data.channels.iter().find(|known| known.id == channel))
+            .cloned()
+        else {
+            return false;
+        };
+        let stream = self
+            .voice_stream_of(guild, user)
+            .filter(|stream| stream.channel == channel);
+        // `x.eo(...)[0]`: Connect (or already in the channel), a free seat, and no age gate.
+        let can_watch = stream.is_some_and(|stream| {
+            self.voice_watch_state(stream, &known_channel).1
+                && !self.age_gated_channel(guild, &known_channel)
+        });
+        if !double_click_watches(click_count, stream.is_some(), can_watch) {
+            return false;
+        }
+        if self.profile.as_ref().is_some_and(|open| open.user == user) {
+            self.profile = None;
+        }
+        self.voice_watch_stream(guild, channel, user, cx);
+        true
     }
 
     /// `eS` of module 340851: select the stream's channel (joining it, unless the stream is one's own) and watch.
@@ -1301,8 +1348,20 @@ impl Root {
 
 #[cfg(test)]
 mod tests {
-    use super::{listed_activities, streamable_game, voice_activity_shown};
+    use super::{double_click_watches, listed_activities, streamable_game, voice_activity_shown};
     use serde_json::json;
+
+    #[test]
+    fn only_the_second_press_on_a_watchable_stream_watches() {
+        assert!(double_click_watches(2, true, true));
+        // A single press opens the profile popout and nothing else.
+        assert!(!double_click_watches(1, true, true));
+        assert!(!double_click_watches(3, true, true));
+        // Not streaming, or a stream that cannot be watched (no Connect, full channel, age gate).
+        assert!(!double_click_watches(2, false, true));
+        assert!(!double_click_watches(2, true, false));
+        assert!(!double_click_watches(2, false, false));
+    }
 
     #[test]
     fn games_and_watching_need_something_listening_needs_nothing() {

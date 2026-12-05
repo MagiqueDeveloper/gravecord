@@ -482,6 +482,11 @@ impl Tap {
         inner.track(track).ring.evict(now, keep);
     }
 
+    /// Whether clipping is on and this tap's stream is the live one: its pictures are kept.
+    pub fn recording(&self) -> bool {
+        self.recorder.recording(self.generation)
+    }
+
     /// Whether the stream this tap belongs to is still the live one.
     pub fn is_live(&self) -> bool {
         self.recorder.live.load(Ordering::Acquire) == self.generation

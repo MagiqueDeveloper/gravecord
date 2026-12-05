@@ -68,6 +68,8 @@ struct State {
     frames: ScreenFrames,
     /// The network side is behind: frames are skipped before they are encoded, never after.
     held: AtomicBool,
+    /// One picture in this many is not encoded (the sender's congestion window); 0 drops none.
+    drop_every: AtomicU32,
     /// System audio capture (`AudioCapture`) failed to start while video capture kept running.
     soundshare_failed: AtomicBool,
     origin: Instant,
@@ -224,6 +226,7 @@ impl Worker {
             #[cfg(target_os = "macos")]
             frames: ScreenFrames::default(),
             held: AtomicBool::new(false),
+            drop_every: AtomicU32::new(0),
             soundshare_failed: AtomicBool::new(false),
             origin: Instant::now(),
         });
@@ -325,6 +328,14 @@ impl Worker {
     /// keyframe, one never encoded costs nothing but a lower rate for a moment.
     pub fn hold(&self, held: bool) {
         self.state.held.store(held, Ordering::Release);
+    }
+
+    /// Drops one picture in `interval` before it is encoded, at most every second one, for the sender's congestion
+    /// window: the encoder's rate falls by the same share, so the pictures that go keep their quality. `None` drops
+    /// none.
+    pub fn drop_every(&self, interval: Option<u32>) {
+        let interval = interval.map_or(0, |interval| interval.max(2));
+        self.state.drop_every.store(interval, Ordering::Release);
     }
 
     /// Makes the next picture a keyframe: a viewer asked for one, or joined.
@@ -516,7 +527,7 @@ fn drain_pending_outputs(
 ) -> Result<()> {
     while let Some(out) = encoder.take_pending_output()? {
         state.encoded.fetch_add(1, Ordering::AcqRel);
-        stats.drained(out.data.len());
+        stats.drained(out.data.len(), out.keyframe, Instant::now());
         // Stamped with the capture time of the picture it encodes, never the time it came out: a drained output
         // stamped "now" sits a frame or two late against its neighbours and the viewer's playout judders.
         video(EncodedFrame {
@@ -648,10 +659,10 @@ fn run(
     #[cfg(target_os = "macos")]
     let mut epoch = 0;
     // The last fresh frame and the stale-source steps taken since.
-    #[cfg(any(windows, target_os = "linux"))]
     let mut last_fresh = Instant::now();
     #[cfg(any(windows, target_os = "linux"))]
     let mut stale_taken = 0u32;
+    let mut window = WindowDrop::default();
 
     while !state.stop.load(Ordering::Acquire) {
         capture.pump_events();
@@ -707,6 +718,9 @@ fn run(
                     stale_taken = 0;
                 }
                 last_frame = Some(frame);
+                if !window.fresh(state.drop_every.load(Ordering::Acquire)) {
+                    continue;
+                }
                 last_frame.as_mut()
             }
             None => {
@@ -738,7 +752,10 @@ fn run(
                 }
                 // A still desktop: repeat the last picture for a keyframe request or to keep the stream alive.
                 let wanted = state.keyframe.load(Ordering::Acquire);
-                let due = if wanted {
+                let frame_interval = Duration::from_secs(1) / settings.fps.max(1);
+                let due = if window.idle(last_fresh.elapsed(), frame_interval) {
+                    true
+                } else if wanted {
                     let since = *keyframe_wait.get_or_insert_with(Instant::now);
                     since.elapsed() >= KEYFRAME_WAIT
                 } else if state.held.load(Ordering::Acquire) {
@@ -759,6 +776,7 @@ fn run(
             }
         };
         let Some(frame) = frame else { continue };
+        window.encoding();
         let (frame_w, frame_h) = (frame.width, frame.height);
 
         let taken = state.preview_taken.load(Ordering::Acquire);
@@ -807,6 +825,45 @@ fn run(
             &mut yuv,
         )?;
         let force = state.keyframe.swap(false, Ordering::AcqRel);
+        if force {
+            stats.keyframes.asked(Instant::now());
+        }
+        // An encoder that keeps ignoring keyframe requests (the viewers wait for one, and every picture until it is
+        // dropped) is opened again, and after a second time handed to openh264, which always answers.
+        if let Some(step) = stats.keyframes.overdue(Instant::now()) {
+            tracing::warn!(
+                ?step,
+                waited_ms = stats.keyframes.waited_ms(Instant::now()),
+                backend = ?encoder.backend(),
+                "screen share encoder does not answer keyframe requests"
+            );
+            match encoder.restart(step == KeyframeStep::Software) {
+                Ok(()) => {
+                    tracing::info!(backend = ?encoder.backend(), "screen share encoder restarted")
+                }
+                Err(error) => tracing::warn!("screen share encoder restart failed: {error}"),
+            }
+        }
+        let chroma = if chroma == encoder.chroma() {
+            chroma
+        } else {
+            // The restart moved to the other backend: convert again in its layout.
+            let chroma = encoder.chroma();
+            to_yuv420_vec(
+                &mut frame.data,
+                SourceMeta {
+                    width: frame_w as usize,
+                    height: frame_h as usize,
+                    stride: frame_w as usize * 4,
+                    order: PixelOrder::Bgra,
+                },
+                settings.width as usize,
+                settings.height as usize,
+                chroma,
+                &mut yuv,
+            )?;
+            chroma
+        };
         let encoding = Instant::now();
         let at = rising(captured_at.saturating_duration_since(state.origin), last_at);
         last_at = Some(at);
@@ -827,6 +884,9 @@ fn run(
             .fell_back
             .store(encoder.fell_back(), Ordering::Release);
         last_encoded = Instant::now();
+        if let Some(output) = &output {
+            stats.keyframes.output(output.keyframe, Instant::now());
+        }
         match output {
             Some(output) => {
                 if force && !output.keyframe {
@@ -918,6 +978,84 @@ struct ShareStats {
     bytes: usize,
     convert: Duration,
     encode: Duration,
+    /// Kept across reports.
+    keyframes: KeyframeWatch,
+}
+
+/// A keyframe asked of the encoder that has not come after this long, while this many pictures went through it, is
+/// overdue: an encoder answers within a picture or two. Our own rule.
+const KEYFRAME_OVERDUE: Duration = Duration::from_millis(1500);
+const KEYFRAME_OVERDUE_PICTURES: u32 = 10;
+/// A second overdue keyframe this soon after a restart hands the stream to openh264.
+const KEYFRAME_RESTART_GRACE: Duration = Duration::from_secs(60);
+
+/// What to do about an encoder that does not answer keyframe requests.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum KeyframeStep {
+    Reopen,
+    Software,
+}
+
+/// Keyframes asked of the encoder and given back, and whether one is overdue.
+#[derive(Default)]
+struct KeyframeWatch {
+    asked: Option<Instant>,
+    pictures: u32,
+    restarted: Option<Instant>,
+    requested: u64,
+    produced: u64,
+    restarts: u64,
+    last_keyframe: Option<Instant>,
+    /// Counts at the last report.
+    reported: (u64, u64),
+}
+
+impl KeyframeWatch {
+    fn asked(&mut self, now: Instant) {
+        self.requested += 1;
+        if self.asked.is_none() {
+            self.asked = Some(now);
+            self.pictures = 0;
+        }
+    }
+
+    fn output(&mut self, keyframe: bool, now: Instant) {
+        if keyframe {
+            self.produced += 1;
+            self.last_keyframe = Some(now);
+            self.asked = None;
+        } else if self.asked.is_some() {
+            self.pictures += 1;
+        }
+    }
+
+    fn waited_ms(&self, now: Instant) -> u64 {
+        self.asked
+            .map_or(0, |at| now.saturating_duration_since(at).as_millis() as u64)
+    }
+
+    /// The step to take now when a requested keyframe is overdue; the wait then starts again.
+    fn overdue(&mut self, now: Instant) -> Option<KeyframeStep> {
+        let asked = self.asked?;
+        if now.saturating_duration_since(asked) < KEYFRAME_OVERDUE
+            || self.pictures < KEYFRAME_OVERDUE_PICTURES
+        {
+            return None;
+        }
+        let step = if self
+            .restarted
+            .is_some_and(|at| now.saturating_duration_since(at) < KEYFRAME_RESTART_GRACE)
+        {
+            KeyframeStep::Software
+        } else {
+            KeyframeStep::Reopen
+        };
+        self.restarted = Some(now);
+        self.restarts += 1;
+        self.asked = Some(now);
+        self.pictures = 0;
+        Some(step)
+    }
 }
 
 impl ShareStats {
@@ -930,6 +1068,7 @@ impl ShareStats {
             bytes: 0,
             convert: Duration::ZERO,
             encode: Duration::ZERO,
+            keyframes: KeyframeWatch::default(),
         }
     }
 
@@ -941,8 +1080,9 @@ impl ShareStats {
     }
 
     /// An output that came out after its own picture's encode call: its bytes count, it is not another picture.
-    fn drained(&mut self, bytes: usize) {
+    fn drained(&mut self, bytes: usize, keyframe: bool, now: Instant) {
         self.bytes += bytes;
+        self.keyframes.output(keyframe, now);
     }
 
     fn report(&mut self, source: (u32, u32), sent: (u32, u32), backend: Backend, target: u32) {
@@ -952,6 +1092,23 @@ impl ShareStats {
         }
         let seconds = elapsed.as_secs_f64();
         let per_frame = |total: Duration| total.as_secs_f64() * 1000. / f64::from(self.frames);
+        let now = Instant::now();
+        let watch = &mut self.keyframes;
+        let (requested, produced) = (
+            watch.requested - watch.reported.0,
+            watch.produced - watch.reported.1,
+        );
+        watch.reported = (watch.requested, watch.produced);
+        tracing::debug!(
+            keyframes_requested = requested,
+            keyframes_encoded = produced,
+            since_keyframe_ms = watch
+                .last_keyframe
+                .map(|at| now.saturating_duration_since(at).as_millis() as u64),
+            keyframe_waited_ms = watch.waited_ms(now),
+            encoder_restarts = watch.restarts,
+            "screen share keyframes"
+        );
         tracing::debug!(
             source = %format!("{}x{}", source.0, source.1),
             sent = %format!("{}x{}", sent.0, sent.1),
@@ -963,7 +1120,9 @@ impl ShareStats {
             encode_ms = %format!("{:.2}", per_frame(self.encode)),
             "screen share"
         );
+        let keyframes = std::mem::take(&mut self.keyframes);
         *self = Self::new();
+        self.keyframes = keyframes;
     }
 }
 
@@ -1011,8 +1170,61 @@ fn publish_local(sink: &LocalSink, width: u32, height: u32, chroma: Chroma, plan
     });
 }
 
+/// The sender's congestion window drops one fresh picture in `every`, as libwebrtc's `VideoStreamEncoder::OnFrame` does
+/// with `cwnd_frame_counter_++ % cwnd_frame_drop_interval_ == 0`. A dropped picture is still read back and kept as the
+/// last one: a capturer that only delivers changes sends nothing more on a still screen, so the change that was
+/// dropped goes out once two picture intervals pass without a newer one.
+#[derive(Default)]
+struct WindowDrop {
+    counter: u32,
+    unsent: bool,
+}
+
+impl WindowDrop {
+    /// Whether a fresh picture is encoded under a window that drops one in `every` (0 drops none).
+    fn fresh(&mut self, every: u32) -> bool {
+        let dropped = every != 0 && self.counter.is_multiple_of(every);
+        self.counter = self.counter.wrapping_add(1);
+        self.unsent = dropped;
+        !dropped
+    }
+
+    /// Whether the last picture, dropped by the window `since_fresh` ago, is due: no newer one came in two picture
+    /// intervals, so the source has gone still.
+    fn idle(&self, since_fresh: Duration, frame_interval: Duration) -> bool {
+        self.unsent && since_fresh >= frame_interval * 2
+    }
+
+    fn encoding(&mut self) {
+        self.unsent = false;
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_change_dropped_by_the_congestion_window_goes_out_once_the_screen_is_still() {
+        let interval = Duration::from_millis(16);
+        let mut window = WindowDrop::default();
+        // One in two: the first, third and fifth pictures are dropped, as libwebrtc counts.
+        let encoded: Vec<bool> = (0..6).map(|_| window.fresh(2)).collect();
+        assert_eq!(encoded, [false, true, false, true, false, true]);
+        assert!(
+            !window.idle(Duration::from_secs(10), interval),
+            "the last one was sent"
+        );
+        // The last change before a still screen is dropped: it waits while newer pictures may still come, then goes.
+        assert!(!window.fresh(2));
+        assert!(!window.idle(interval, interval));
+        assert!(window.idle(interval * 2, interval));
+        window.encoding();
+        assert!(!window.idle(Duration::from_secs(10), interval), "sent once");
+        // No window drops nothing.
+        let mut window = WindowDrop::default();
+        assert!((0..100).all(|_| window.fresh(0)));
+        assert!(!window.idle(Duration::from_secs(10), interval));
+    }
+
     use super::*;
     use crate::screen::{AudioMode, AudioSelection};
 
@@ -1100,6 +1312,42 @@ mod tests {
                 pixel[..3].iter().all(|&channel| channel <= 24) && pixel[3] == 255
             })
         );
+    }
+
+    #[test]
+    fn an_ignored_keyframe_request_reopens_the_encoder_then_falls_back() {
+        let start = Instant::now();
+        let at = |ms: u64| start + Duration::from_millis(ms);
+        let mut watch = KeyframeWatch::default();
+        watch.asked(at(0));
+        for n in 0..9 {
+            watch.output(false, at(100 + n * 16));
+        }
+        assert_eq!(
+            watch.overdue(at(2_000)),
+            None,
+            "too few pictures went through"
+        );
+        watch.output(false, at(2_000));
+        assert_eq!(watch.overdue(at(1_400)), None, "not yet overdue");
+        assert_eq!(watch.overdue(at(2_000)), Some(KeyframeStep::Reopen));
+        for n in 0..10 {
+            watch.output(false, at(2_100 + n * 16));
+        }
+        assert_eq!(
+            watch.overdue(at(3_600)),
+            Some(KeyframeStep::Software),
+            "ignored again soon after"
+        );
+        watch.output(true, at(3_700));
+        assert_eq!(watch.overdue(at(9_000)), None, "answered");
+        assert_eq!((watch.requested, watch.produced, watch.restarts), (1, 1, 2));
+        // Much later another ignored request reopens first again.
+        watch.asked(at(100_000));
+        for n in 0..10 {
+            watch.output(false, at(100_000 + n * 16));
+        }
+        assert_eq!(watch.overdue(at(101_500)), Some(KeyframeStep::Reopen));
     }
 
     #[test]

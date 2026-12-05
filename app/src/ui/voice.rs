@@ -302,6 +302,7 @@ impl Root {
         }
         self.sync_dm_call_idle_timer(cx);
         self.status_while_active_sync(cx);
+        self.update_power_mode(cx);
         cx.notify();
     }
 
@@ -497,6 +498,7 @@ impl Root {
             ever_multi: true,
             used_background: false,
         });
+        self.update_power_mode(cx);
         self.start_voice_tick(cx);
         self.sync_dm_call_idle_timer(cx);
     }
@@ -639,7 +641,7 @@ impl Root {
         // The layout chosen in a call is that call's: the next one starts with its chat, its people and the grid.
         self.dmc.no_chat = false;
         self.vv.members_hidden = false;
-        self.vv.hovered_controls.clear();
+        self.call_controls_moved();
         self.vv.focus.tile = None;
         // The popped-out window and what was dragged belong to the call, whether or not the main window draws.
         self.call_popout_frame(cx);
@@ -1989,7 +1991,21 @@ impl Root {
                             cx.stop_propagation();
                         }),
                     )
-                    .on_click(cx.listener(move |this, _, _, cx| {
+                    .on_click(cx.listener(move |this, event: &gpui::ClickEvent, _, cx| {
+                        // Module 340851 `onDoubleClick`: the second press on a streaming row watches its stream.
+                        if event.click_count() >= 2
+                            && this.voice_row_double_click(
+                                VoiceUserTarget {
+                                    guild,
+                                    channel,
+                                    user: member,
+                                },
+                                event.click_count(),
+                                cx,
+                            )
+                        {
+                            return;
+                        }
                         // A left click opens the person's profile popout to the right of the row.
                         let anchor = this
                             .tip_anchors

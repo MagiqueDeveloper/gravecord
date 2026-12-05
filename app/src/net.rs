@@ -32,8 +32,9 @@ pub enum Update {
     Rpc(dc_rpc::Event),
     /// One pass of the game scan (`games`).
     Games(Box<crate::games::GameScan>),
-    /// The foreground window changed (`dc_overlay::platform::watch`): the overlay follows the focused game.
-    OverlayFocus(Option<dc_overlay::decision::Foreground>),
+    /// The foreground window changed, or a window was moved (`dc_overlay::platform::watch`): the overlay follows the
+    /// focused game.
+    OverlayFocus(dc_overlay::decision::Watch),
     NotificationClicked(u64),
     Tray(crate::tray::Action),
     /// The updater's state changed (`updater::state`): the title bar button follows it.
@@ -605,12 +606,12 @@ pub enum Request {
         limit: u64,
         user_ids: Vec<u64>,
     },
-    /// Saves a file (a CDN URL, no authorization) into the user's Downloads folder under a free name.
-    Download {
+    /// Saves a file (a CDN URL, no authorization) at the path chosen in Save As, replacing a file there (the dialog
+    /// asked first). The outcome comes back as `Update::Fetched { key: done, body: {"ok": bool} }`.
+    SaveTo {
         url: String,
-        filename: String,
-        /// When set, the outcome comes back as `Update::Fetched { key, body: {"ok": bool} }`.
-        done: Option<String>,
+        path: std::path::PathBuf,
+        done: String,
     },
     /// Not in the pinned client: DownloadAllAttachments (`app/src/ui/plugin_hooks/download_all.rs`). Each file is
     /// fetched from its first source that answers (four at a time); one file is saved as it is, several as a stored
@@ -1143,6 +1144,11 @@ fn is_settings_write(request: &Request) -> bool {
 /// (`signed-in`), so a check stops instead of signing in again and again with a dead token.
 static LOGIN_REFUSED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+/// The gateway connection as the health line reports it (`ui::render_health`): 0 not yet connected, 1 connected
+/// (READY or RESUMED seen), 2 reconnecting or closed. And how many dispatches it has delivered.
+pub static GATEWAY_STATE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+pub static GATEWAY_DISPATCHES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 #[cfg_attr(not(feature = "capture"), allow(dead_code))]
 pub(crate) fn login_refused() -> bool {
     LOGIN_REFUSED.load(std::sync::atomic::Ordering::Relaxed)
@@ -1452,7 +1458,7 @@ impl Request {
             Request::RestWithContext { .. } => "RestWithContext",
             Request::SoundboardSounds { .. } => "SoundboardSounds",
             Request::GuildMembers { .. } => "GuildMembers",
-            Request::Download { .. } => "Download",
+            Request::SaveTo { .. } => "SaveTo",
             Request::DownloadAll { .. } => "DownloadAll",
             Request::BearerGet { .. } => "BearerGet",
             Request::Interaction { .. } => "Interaction",
@@ -1563,7 +1569,7 @@ impl Request {
             | Request::Save { .. }
             | Request::GuildSettings { .. }
             | Request::DmSettings { .. }
-            | Request::Download { .. }
+            | Request::SaveTo { .. }
             | Request::DownloadAll { .. }
             | Request::Interaction { .. }
             | Request::Pin { .. } => Inert::Deny,
@@ -2615,6 +2621,7 @@ fn dispatch_rest_request(
             None
         };
         let method_name = method.to_string();
+        let expected_method = method.clone();
         let outcome = match (captcha.as_ref(), context.as_ref()) {
             (Some(headers), Some(ctx)) => {
                 client
@@ -2655,7 +2662,9 @@ fn dispatch_rest_request(
                 let captcha_keys: Option<Vec<&str>> = body["captcha_key"]
                     .as_array()
                     .map(|arr| arr.iter().filter_map(Value::as_str).collect());
-                if let Some(code) = body["code"].as_u64() {
+                if expected_empty_reply(&expected_method, &route, status.as_u16()) {
+                    debug!("{} found nothing: {status}", dc_http::redact::url(&route));
+                } else if let Some(code) = body["code"].as_u64() {
                     warn!(
                         "{} failed: {status} (code {code}, msg={safe_msg:?})",
                         dc_http::redact::url(&route)
@@ -2785,8 +2794,10 @@ pub async fn run(token: Token, updates: mpsc::UnboundedSender<Update>, requests:
                         disconnected = false;
                         ever_ready = true;
                     }
+                    GATEWAY_DISPATCHES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     let _ = forward.send(Update::Dispatch { name, data });
                     if connected {
+                        GATEWAY_STATE.store(1, std::sync::atomic::Ordering::Relaxed);
                         let _ = forward.send(Update::GatewayConnected(true));
                     }
                 }
@@ -2798,6 +2809,7 @@ pub async fn run(token: Token, updates: mpsc::UnboundedSender<Update>, requests:
                 Event::Reconnecting { delay } => {
                     warn!("gateway reconnecting in {delay:?}");
                     disconnected = true;
+                    GATEWAY_STATE.store(2, std::sync::atomic::Ordering::Relaxed);
                     let _ = forward.send(Update::GatewayConnected(false));
                 }
                 Event::Connected => crate::start_trace::mark("gw_hello"),
@@ -2806,6 +2818,7 @@ pub async fn run(token: Token, updates: mpsc::UnboundedSender<Update>, requests:
                 }
                 Event::Closed { .. } => {
                     disconnected = true;
+                    GATEWAY_STATE.store(2, std::sync::atomic::Ordering::Relaxed);
                     let _ = forward.send(Update::GatewayConnected(false));
                 }
             }
@@ -3349,23 +3362,21 @@ pub async fn run(token: Token, updates: mpsc::UnboundedSender<Update>, requests:
                     let _ = updates.send(Update::Fetched { key, body: report });
                 });
             }
-            Request::Download {
-                url,
-                filename,
-                done,
-            } => {
+            Request::SaveTo { url, path, done } => {
                 let updates = updates.clone();
                 tokio::spawn(async move {
-                    let saved = save_download(&url, &filename).await;
-                    if let Some(key) = done {
-                        let _ = updates.send(Update::Fetched {
-                            key,
-                            body: json!({
-                                "ok": saved.is_some(),
-                                "filename": saved,
-                            }),
-                        });
+                    let fetched = dc_http::download::get(&url, dc_http::download::Fetch::default())
+                        .await
+                        .map(|file| file.bytes)
+                        .map_err(|error| error.to_string());
+                    let saved = write_saved(&path, fetched);
+                    if let Err(error) = &saved {
+                        warn!("save failed: {error}");
                     }
+                    let _ = updates.send(Update::Fetched {
+                        key: done,
+                        body: json!({"ok": saved.is_ok()}),
+                    });
                 });
             }
             Request::DownloadAll {
@@ -3497,7 +3508,20 @@ pub async fn run(token: Token, updates: mpsc::UnboundedSender<Update>, requests:
                             let _ = updates.send(Update::Fetched { key, body });
                         }
                         Err(error) => {
-                            warn!("fetch failed: {error}");
+                            let empty = matches!(
+                                &error,
+                                dc_http::Error::Status { status, .. }
+                                    if expected_empty_reply(
+                                        &reqwest::Method::GET,
+                                        &route,
+                                        status.as_u16(),
+                                    )
+                            );
+                            if empty {
+                                debug!("fetch found nothing: {error}");
+                            } else {
+                                warn!("fetch failed: {error}");
+                            }
                             let body = fetch_failure(&key, &error);
                             let _ = updates.send(Update::Fetched { key, body });
                         }
@@ -4639,6 +4663,29 @@ pub async fn run(token: Token, updates: mpsc::UnboundedSender<Update>, requests:
 /// The body of an `Update::Fetched` for a failed `Request::Fetch`, one shape for every key: `fetch_failed` marks
 /// it, `status` is the HTTP status (0 for a transport error), `body` the response. The invite lookup and the two
 /// feeds that read their own flags keep them beside it.
+/// A 404 the official client takes as an empty result and does not report: a user with no note
+/// (`USER_NOTE_UPDATE` with no note), a guild with no welcome screen, an application command index that is not
+/// there, and the saved messages of an account without them (`SAVED_MESSAGES_UPDATE` with nothing).
+pub(crate) fn expected_empty_reply(method: &reqwest::Method, route: &str, status: u16) -> bool {
+    if status != 404 || method != reqwest::Method::GET {
+        return false;
+    }
+    let path = route.split('?').next().unwrap_or(route);
+    let segments: Vec<&str> = path.trim_start_matches('/').split('/').collect();
+    matches!(
+        segments.as_slice(),
+        ["users", "@me", "notes", _]
+            | ["users", "@me", "saved-messages"]
+            | ["users", "@me", "application-command-index"]
+            | ["guilds", _, "welcome-screen"]
+            | [
+                "guilds" | "channels" | "applications",
+                _,
+                "application-command-index"
+            ]
+    )
+}
+
 pub(crate) fn fetch_failure(key: &str, error: &dc_http::Error) -> Value {
     let (status, body) = match error {
         dc_http::Error::Status { status, body, .. } => (status.as_u16(), body.clone()),
@@ -4764,31 +4811,10 @@ pub fn is_fetch_failure(body: &Value) -> bool {
     body["fetch_failed"] == true
 }
 
-/// Fetches `url` and writes it into the Downloads folder under a free name; returns the saved file name on success.
-async fn save_download(url: &str, filename: &str) -> Option<String> {
-    let folder = crate::storage::home_dir().map(|home| home.join("Downloads"))?;
-    let _ = std::fs::create_dir_all(&folder);
-    let bytes = match dc_http::download::get(url, dc_http::download::Fetch::default()).await {
-        Ok(file) => file.bytes,
-        Err(error) => {
-            warn!("download failed: {error}");
-            return None;
-        }
-    };
-    let target = free_name(&folder, filename, |path| path.exists());
-    match std::fs::write(&target, &bytes) {
-        Ok(()) => {
-            let name = target
-                .file_name()
-                .map(|n| n.to_string_lossy().into_owned())
-                .unwrap_or_else(|| filename.to_owned());
-            Some(name)
-        }
-        Err(error) => {
-            warn!("download not saved: {error}");
-            None
-        }
-    }
+/// Writes a fetched body at the path Save As returned, replacing what is there.
+fn write_saved(path: &std::path::Path, fetched: Result<Vec<u8>, String>) -> Result<(), String> {
+    let bytes = fetched?;
+    std::fs::write(path, bytes).map_err(|error| error.to_string())
 }
 
 /// The first source of a file that answers with success.
@@ -6011,6 +6037,49 @@ async fn song_spotlight_http(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn missing_notes_screens_and_indexes_are_not_failures() {
+        use super::expected_empty_reply as empty;
+        let get = reqwest::Method::GET;
+        assert!(empty(&get, "/users/@me/notes/1", 404));
+        assert!(empty(&get, "/guilds/1/welcome-screen", 404));
+        assert!(empty(&get, "/channels/1/application-command-index", 404));
+        assert!(empty(&get, "/guilds/1/application-command-index", 404));
+        assert!(empty(
+            &get,
+            "/users/@me/saved-messages?bookmark_ids=true",
+            404
+        ));
+        assert!(!empty(&get, "/users/@me/notes/1", 500));
+        assert!(!empty(&get, "/users/@me/notes/1", 403));
+        assert!(!empty(&get, "/channels/1/messages", 404));
+        assert!(!empty(
+            &reqwest::Method::PATCH,
+            "/guilds/1/welcome-screen",
+            404
+        ));
+    }
+
+    /// Save As writes the body at the chosen path, replacing an older file, and writes nothing when the fetch failed.
+    #[test]
+    fn save_to_writes_the_chosen_path_only_after_a_fetch() {
+        let dir = std::env::temp_dir().join(format!("gv-save-to-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("notes.txt");
+        std::fs::write(&path, b"old").unwrap();
+        super::write_saved(&path, Ok(b"new body".to_vec())).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"new body");
+
+        let missing = dir.join("never.txt");
+        assert!(super::write_saved(&missing, Err("404".into())).is_err());
+        assert!(!missing.exists());
+
+        let unwritable = dir.join("no-such-folder").join("a.txt");
+        assert!(super::write_saved(&unwritable, Ok(vec![1])).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// DownloadAllAttachments' path: first source that answers, the stored ZIP of what came, one file alone.
     #[test]
     fn download_all_saves_what_answered_as_a_zip_or_one_file() {

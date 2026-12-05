@@ -152,6 +152,14 @@ pub struct Position {
 
 pub const PINNED_BLOCK_OFFSET: u32 = 0x1000_0000;
 pub const SEARCH_BLOCK_OFFSET: u32 = 0x2000_0000;
+/// The lines of a text attachment's preview card in the chat: `(attachment id, FILE_PREVIEW_BLOCK_OFFSET + line)`.
+pub const FILE_PREVIEW_BLOCK_OFFSET: u32 = 0x3000_0000;
+/// The lines of a text attachment in the whole-file dialog: `(attachment id, FILE_VIEWER_BLOCK_OFFSET + line)`.
+pub const FILE_VIEWER_BLOCK_OFFSET: u32 = 0x3800_0000;
+/// The surface of [`FILE_PREVIEW_BLOCK_OFFSET`] lines.
+pub const FILE_PREVIEW_SCOPE: u8 = 3;
+/// The surface of [`FILE_VIEWER_BLOCK_OFFSET`] lines.
+pub const FILE_VIEWER_SCOPE: u8 = 4;
 const CARD_BLOCK_SHIFT: u32 = 14;
 const MAX_SCOPED_CARD: usize = 16_383;
 
@@ -161,19 +169,35 @@ pub fn scoped_block_offset(scope_base: u32, card_index: usize) -> u32 {
     scope_base + ((card_index.min(MAX_SCOPED_CARD) as u32) << CARD_BLOCK_SHIFT)
 }
 
-/// Identifies the selection surface a block key belongs to: `0` main timeline, `1` pins popout, `2` search pane.
+/// Identifies the selection surface a block key belongs to: `0` main timeline, `1` pins popout, `2` search pane,
+/// `3` a text attachment's preview card, `4` the whole-file dialog.
 pub fn block_scope(block: u32) -> u8 {
     if (PINNED_BLOCK_OFFSET..SEARCH_BLOCK_OFFSET).contains(&block) {
         1
-    } else if (SEARCH_BLOCK_OFFSET..COMPACT_TIMESTAMP_BLOCK).contains(&block) {
+    } else if (SEARCH_BLOCK_OFFSET..FILE_PREVIEW_BLOCK_OFFSET).contains(&block) {
         2
+    } else if (FILE_PREVIEW_BLOCK_OFFSET..FILE_VIEWER_BLOCK_OFFSET).contains(&block) {
+        FILE_PREVIEW_SCOPE
+    } else if (FILE_VIEWER_BLOCK_OFFSET..COMPACT_TIMESTAMP_BLOCK).contains(&block) {
+        FILE_VIEWER_SCOPE
     } else {
         0
     }
 }
 
+/// A text file's lines are one document each: a drag stays in the file it started in.
+fn same_document(anchor: (u64, u32), key: (u64, u32)) -> bool {
+    let scope = block_scope(anchor.1);
+    block_scope(key.1) == scope
+        && (!matches!(scope, FILE_PREVIEW_SCOPE | FILE_VIEWER_SCOPE) || anchor.0 == key.0)
+}
+
 fn document_key((message, block): (u64, u32)) -> (u8, u64, u64) {
     let scope = block_scope(block);
+    // Every text file numbers its lines from the same base, so a file's lines sort together, file by file.
+    if matches!(scope, FILE_PREVIEW_SCOPE | FILE_VIEWER_SCOPE) {
+        return (scope, message, u64::from(block));
+    }
     if scope != 0 {
         return (scope, u64::from(block), message);
     }
@@ -304,6 +328,11 @@ impl Selection {
         self.dragging
     }
 
+    /// Where the selection started, empty or not.
+    pub fn anchor(&self) -> Option<Position> {
+        self.anchor
+    }
+
     pub fn begin(&mut self, at: Position) {
         self.anchor = Some(at);
         self.head = Some(at);
@@ -397,13 +426,13 @@ impl Selection {
             return false;
         }
         let has_current = self.blocks.values().any(|block| block.epoch == self.epoch);
-        let anchor_scope = self.anchor.map(|anchor| block_scope(anchor.key.1));
+        let anchor = self.anchor.map(|anchor| anchor.key);
         let mut active: Vec<((u64, u32), &SelectableBlock)> = self
             .blocks
             .iter()
             .filter(|(key, block)| {
                 (!has_current || block.epoch == self.epoch)
-                    && anchor_scope.is_none_or(|scope| block_scope(key.1) == scope)
+                    && anchor.is_none_or(|anchor| same_document(anchor, **key))
             })
             .map(|(key, block)| (*key, block))
             .collect();
@@ -1260,6 +1289,8 @@ pub struct Inline {
     selectable: Option<Selectable>,
     fill_width: bool,
     truncate: bool,
+    /// `white-space: pre`: one line however wide, overflowing the box.
+    nowrap: bool,
     /// `-webkit-line-clamp`, and where to say whether lines were left out.
     clamp: Option<(usize, Rc<std::cell::Cell<bool>>)>,
     on_piece_click: Option<PieceClick>,
@@ -1346,6 +1377,7 @@ pub fn inline(pieces: Vec<Piece>, line_height: Pixels) -> Inline {
         selectable: None,
         fill_width: false,
         truncate: false,
+        nowrap: false,
         clamp: None,
         on_piece_click: None,
         on_piece_click_at: None,
@@ -1443,6 +1475,12 @@ impl Inline {
     /// One line, cut with an ellipsis.
     pub fn truncate(mut self) -> Self {
         self.truncate = true;
+        self
+    }
+
+    /// Never wraps: the text runs past the right edge (`white-space: pre`).
+    pub fn nowrap(mut self) -> Self {
+        self.nowrap = true;
         self
     }
 
@@ -1833,6 +1871,7 @@ impl Element for Inline {
         let line_height = self.line_height;
         let fill_width = self.fill_width;
         let truncate = self.truncate;
+        let nowrap = self.nowrap;
         let clamp = self.clamp.clone();
         let indent = self.first_line_indent.clone();
         let direction = self.direction;
@@ -1842,15 +1881,16 @@ impl Element for Inline {
                     gpui::AvailableSpace::Definite(width) => Some(width),
                     _ => None,
                 });
+                let wrap_at = if nowrap { None } else { limit };
                 let indent = indent
                     .as_ref()
                     .map_or(px(0.), |indent| indent(window).max(px(0.)));
-                let mut result = lay_out(&pieces, limit, truncate, indent, direction, window);
+                let mut result = lay_out(&pieces, wrap_at, truncate, indent, direction, window);
                 if let Some((lines, cut)) = &clamp {
-                    clamp_lines(&mut result, *lines, &pieces, limit, window);
+                    clamp_lines(&mut result, *lines, &pieces, wrap_at, window);
                     cut.set(result.cut);
                 }
-                order_lines(&mut result, &pieces, limit, direction);
+                order_lines(&mut result, &pieces, wrap_at, direction);
                 let width = if fill_width || result.right_aligned {
                     limit.map_or(result.width, |w| result.width.max(w))
                 } else {
@@ -1963,7 +2003,7 @@ impl Element for Inline {
                     // Chromium snaps replaced images to whole pixels.
                     let area =
                         Bounds::new(point(left.round(), top.round()), gpui::size(*size, *size));
-                    let frame = crate::ui::frame_clock::frame_index(&data, window);
+                    let frame = crate::ui::frame_clock::frame_index(&data, window, cx);
                     let _ = window.paint_image(area, area, Corners::default(), data, frame, false);
                 }
                 continue;
@@ -2088,7 +2128,7 @@ impl Element for Inline {
                             (top + style.top + (style.height - *image_size) / 2.).round(),
                         );
                         let area = Bounds::new(at, gpui::size(*image_size, *image_size));
-                        let frame = crate::ui::frame_clock::frame_index(&data, window);
+                        let frame = crate::ui::frame_clock::frame_index(&data, window, cx);
                         let _ =
                             window.paint_image(area, area, Corners::default(), data, frame, false);
                     }
@@ -2454,6 +2494,72 @@ mod tests {
         spread_ligatures, visible_width, words,
     };
     use gpui::px;
+
+    /// Text file lines sit in their own surfaces, apart from search cards and the timeline's own blocks, and a drag
+    /// that starts in one file never reaches another file or the other surface of the same file.
+    #[test]
+    fn text_file_lines_are_their_own_documents() {
+        use super::{
+            AUTHOR_BLOCK, COMPACT_TIMESTAMP_BLOCK, FILE_PREVIEW_BLOCK_OFFSET, FILE_PREVIEW_SCOPE,
+            FILE_VIEWER_BLOCK_OFFSET, FILE_VIEWER_SCOPE, SEARCH_BLOCK_OFFSET, TIMESTAMP_BLOCK,
+            block_scope, same_document, scoped_block_offset,
+        };
+        let last_search = scoped_block_offset(SEARCH_BLOCK_OFFSET, usize::MAX) + 16_383;
+        assert_eq!(block_scope(last_search), 2);
+        assert_eq!(block_scope(FILE_PREVIEW_BLOCK_OFFSET), FILE_PREVIEW_SCOPE);
+        assert_eq!(
+            block_scope(FILE_VIEWER_BLOCK_OFFSET - 1),
+            FILE_PREVIEW_SCOPE
+        );
+        assert_eq!(
+            block_scope(FILE_VIEWER_BLOCK_OFFSET + 50_000),
+            FILE_VIEWER_SCOPE
+        );
+        for block in [TIMESTAMP_BLOCK, AUTHOR_BLOCK, COMPACT_TIMESTAMP_BLOCK, 0, 7] {
+            assert_eq!(block_scope(block), 0);
+        }
+
+        let card = |file: u64, line: u32| (file, FILE_PREVIEW_BLOCK_OFFSET + line);
+        let dialog = |file: u64, line: u32| (file, FILE_VIEWER_BLOCK_OFFSET + line);
+        assert!(same_document(card(1, 0), card(1, 5)));
+        assert!(!same_document(card(1, 0), card(2, 0)));
+        assert!(!same_document(card(1, 0), dialog(1, 0)));
+        assert!(same_document(dialog(1, 0), dialog(1, 900)));
+        assert!(!same_document(dialog(1, 0), (1, 0)));
+        // Messages of the timeline still select across one another.
+        assert!(same_document((10, 0), (11, 3)));
+
+        let mut selection = Selection::default();
+        let (start, end) = (
+            Position {
+                key: dialog(1, 0),
+                offset: 0,
+            },
+            Position {
+                key: dialog(1, 59),
+                offset: 4,
+            },
+        );
+        selection.select_range(start, end);
+        assert_eq!(selection.anchor(), Some(start));
+
+        // Lines 2 to 5 of one card never paint the same lines of another card.
+        selection.select_range(
+            Position {
+                key: card(1, 2),
+                offset: 0,
+            },
+            Position {
+                key: card(1, 5),
+                offset: 3,
+            },
+        );
+        assert_eq!(selection.range_in(card(1, 3), 10), Some((0, 10)));
+        assert_eq!(selection.range_in(card(1, 5), 10), Some((0, 3)));
+        assert_eq!(selection.range_in(card(2, 3), 10), None);
+        assert_eq!(selection.range_in(card(0, 3), 10), None);
+        assert_eq!(selection.range_in(dialog(1, 3), 10), None);
+    }
 
     #[test]
     fn one_line_turns_line_breaks_into_spaces_and_keeps_the_byte_length() {

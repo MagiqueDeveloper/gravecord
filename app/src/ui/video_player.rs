@@ -799,6 +799,16 @@ impl VideoHub {
         })
     }
 
+    /// Whether a video plays that can be seen or heard: a lightbox or full-screen one, a message's video the latest
+    /// frame drew while `window_shown`, or any playing one while the sound is on (a video scrolled away or in a hidden
+    /// window keeps playing aloud). GIFVs and every other animation stop while the client is unfocused.
+    pub(super) fn media_playing(&self, window_shown: bool) -> bool {
+        let audible = !self.muted && self.volume > 0.0;
+        self.fullscreen_or_lightbox_playing()
+            || (window_shown && self.any_shown_playing())
+            || (audible && self.entries.values().any(|entry| entry.player.playing()))
+    }
+
     pub(super) fn pause_all(&mut self) {
         for entry in self.entries.values_mut() {
             if entry.player.playing() {
@@ -897,6 +907,9 @@ fn error_overlay_detail(reason: &str) -> String {
 
 impl Root {
     pub(super) fn prepare_videos(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // A video started, paused, ended or scrolled away: EcoQoS follows (`crate::power`). Read before the players
+        // are ticked, while what is shown is still the latest frame's.
+        self.update_power_mode(cx);
         let now = Instant::now();
         let (retired, deadline, playing) = {
             let mut hub = self.video_hub.borrow_mut();
@@ -3312,6 +3325,69 @@ mod tests {
         hub.play_or_toggle("att:1", now);
         assert!(!hub.any_shown_playing());
         assert!(!hub.playing_redraw_due(now + PLAYING_REDRAW_MAX * 4));
+    }
+
+    /// A message's video counts as playing media (no EcoQoS) while it plays on screen in a shown window, or anywhere
+    /// with the sound on; muted and scrolled away or in a hidden window, or paused, it does not.
+    #[test]
+    fn a_video_is_playing_media_only_while_it_can_be_seen_or_heard() {
+        let mp4 = Arc::new(
+            synthetic_mp4(64, 64, 10, &[[220, 40, 40], [40, 220, 40]], 1).expect("synthetic mp4"),
+        );
+        let src = "https://example.test/media.mp4";
+        let mut hub = VideoHub::new();
+        hub.building_view = fake_building_view;
+        hub.view_frame = fake_view_frame;
+        hub.seed_bytes(src, mp4);
+        let t0 = Instant::now();
+        hub.prepare(t0);
+        render(&mut hub, ROOT, 1, None);
+        render(&mut hub, MESSAGES, 1, Some(src));
+        // After the build: building a player reads the stored volume.
+        hub.muted = true;
+        assert!(!hub.media_playing(true), "not started");
+        hub.play_or_toggle("att:1", t0);
+        assert!(hub.media_playing(true));
+        assert!(!hub.media_playing(false), "muted in a hidden window");
+
+        let now = t0 + Duration::from_millis(16);
+        hub.prepare(now);
+        render(&mut hub, ROOT, 2, None);
+        render(&mut hub, MESSAGES, 2, None);
+        assert!(!hub.media_playing(true), "muted and scrolled away");
+        hub.muted = false;
+        hub.volume = 0.5;
+        assert!(hub.media_playing(true), "heard while scrolled away");
+        assert!(hub.media_playing(false), "heard in a hidden window");
+
+        hub.play_or_toggle("att:1", now);
+        assert!(!hub.media_playing(true), "paused");
+    }
+
+    /// The render reads the signal before it ticks the players: a player built in the main view's own tree (no cached
+    /// region) is still shown then, as the latest frame drew it.
+    #[test]
+    fn a_player_of_the_main_view_counts_until_the_next_frame_is_built() {
+        let mp4 = Arc::new(
+            synthetic_mp4(64, 64, 10, &[[220, 40, 40], [40, 220, 40]], 1).expect("synthetic mp4"),
+        );
+        let src = "https://example.test/root.mp4";
+        let mut hub = VideoHub::new();
+        hub.building_view = || None;
+        hub.view_frame = fake_view_frame;
+        hub.seed_bytes(src, mp4);
+        let t0 = Instant::now();
+        hub.prepare(t0);
+        hub.ensure_entry("att:1", src, (64, 64), false);
+        hub.muted = true;
+        hub.play_or_toggle("att:1", t0);
+        // The next render: the signal is read first, then the players are ticked and built again.
+        assert!(hub.media_playing(true));
+        assert!(!hub.media_playing(false), "muted in a hidden window");
+        hub.prepare(t0 + Duration::from_millis(16));
+        hub.ensure_entry("att:1", src, (64, 64), false);
+        hub.muted = true;
+        assert!(hub.media_playing(true));
     }
 
     /// Built in the main view's own tree (no cached region: the default), a player is shown when the latest frame

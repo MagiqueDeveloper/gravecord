@@ -378,6 +378,10 @@ impl Root {
                 .zip(engine.capture_quality)
                 .map(|(capture, quality)| (&capture.game, quality, ended)),
             starting: engine.capture_starting,
+            exclusive_fullscreen: !engine.test_game
+                && game
+                    .as_ref()
+                    .is_some_and(|game| crate::clips_capture::exclusive_fullscreen(game.window)),
         });
         if let Some(why) = plan.stop
             && let Some(capture) = engine.capture.take()
@@ -685,6 +689,9 @@ impl Root {
         self.clips
             .engine
             .note("notification \"Saving clip\" (not drawn: no capture of it)");
+        if !crate::storage::is_capture_run() {
+            self.overlay_clip_notice("NBMK9m", cx);
+        }
         let me = self
             .stores
             .current_user
@@ -755,7 +762,6 @@ impl Root {
                 self.clips_after_save(cx);
                 if !crate::storage::is_capture_run() {
                     self.show_success_toast("Clip saved".to_owned(), cx);
-                    self.overlay_clip_notice("Clip saved".to_owned(), None, cx);
                 }
             }
             Err(SaveFailure::WarmingUp) => {
@@ -768,11 +774,6 @@ impl Root {
                 ));
                 if !crate::storage::is_capture_run() {
                     self.show_app_toast("Clip buffer is still warming up", cx);
-                    self.overlay_clip_notice(
-                        "Clip buffer is still warming up".to_owned(),
-                        None,
-                        cx,
-                    );
                 }
             }
             Err(SaveFailure::Error(message)) => {
@@ -789,11 +790,7 @@ impl Root {
                     .note("notification \"Unable to save clip\" (not drawn: no capture of it)");
                 if !crate::storage::is_capture_run() {
                     self.show_app_toast("Unable to save clip", cx);
-                    self.overlay_clip_notice(
-                        "Unable to save clip".to_owned(),
-                        Some(message.clone()),
-                        cx,
-                    );
+                    self.overlay_clip_notice("1ZbZuh", cx);
                 }
                 self.clips.engine.last_error = Some(message);
             }
